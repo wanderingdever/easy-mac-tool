@@ -33,6 +33,9 @@
     "%lld 条" : {
 
     },
+    "%lld 秒" : {
+
+    },
     "°C" : {
 
     },
@@ -65,6 +68,94 @@
         }
       }
     },
+    "toolbarSettingsFootnote" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "工具栏会根据选区位置自动切换为上下或左右布局"
+          }
+        }
+      }
+    },
+    "toolbarSettingsHiddenHint" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖到这里的工具不会出现在任何工具栏中"
+          }
+        }
+      }
+    },
+    "toolbarSettingsHiddenTitle" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隐藏的工具"
+          }
+        }
+      }
+    },
+    "toolbarSettingsPrimaryHint" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "工具会在选区上方或下方显示"
+          }
+        }
+      }
+    },
+    "toolbarSettingsPrimaryTitle" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "主工具栏"
+          }
+        }
+      }
+    },
+    "toolbarSettingsReset" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置为默认"
+          }
+        }
+      }
+    },
+    "toolbarSettingsSideHint" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "工具会在选区左侧或右侧显示"
+          }
+        }
+      }
+    },
+    "toolbarSettingsSideTitle" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "侧工具栏"
+          }
+        }
+      }
+    },
     "仅当前桌面窗口" : {
 
     },
@@ -75,6 +166,12 @@
 
     },
     "从左侧选择一个快捷键进行编辑" : {
+
+    },
+    "倒计时截图快捷键触发后等待秒数，Esc 可取消。" : {
+
+    },
+    "倒计时秒数" : {
 
     },
     "全部（移出分组）" : {
@@ -102,6 +199,9 @@
 
     },
     "最小化和隐藏的窗口无法实时捕获，将显示最后已知预览或应用图标和窗口标题" : {
+
+    },
+    "最新崩溃报告" : {
 
     },
     "分组名称" : {
@@ -179,6 +279,9 @@
     "大小" : {
 
     },
+    "完成拼接" : {
+
+    },
     "将删除创建时间超过7天的所有剪切板记录。" : {
 
     },
@@ -199,6 +302,9 @@
 
     },
     "展示模式" : {
+
+    },
+    "崩溃日志" : {
 
     },
     "已安装应用" : {
@@ -238,6 +344,9 @@
     "录制快捷键" : {
 
     },
+    "录制格式" : {
+
+    },
     "快捷键" : {
 
     },
@@ -263,6 +372,9 @@
 
     },
     "按住修饰键后松开以确认" : {
+
+    },
+    "捕获下一帧" : {
 
     },
     "授权并移到废纸篓" : {
@@ -304,6 +416,9 @@
     "显示隐藏窗口" : {
 
     },
+    "暂无崩溃记录" : {
+
+    },
     "有 %lld 项未能移除，可能被占用或管理员清理 helper 不可用。" : {
 
     },
@@ -311,6 +426,9 @@
 
     },
     "未选择快捷键" : {
+
+    },
+    "查看" : {
 
     },
     "标签页" : {
@@ -367,7 +485,13 @@
     "版本 %@" : {
 
     },
+    "生成二维码" : {
+
+    },
     "确认移至废纸篓" : {
+
+    },
+    "移到另一侧" : {
 
     },
     "移至废纸篓" : {
@@ -392,6 +516,9 @@
 
     },
     "自动使用" : {
+
+    },
+    "自动滚动" : {
 
     },
     "获取链接预览" : {
@@ -469,6 +596,9 @@
 
     },
     "键盘触发" : {
+
+    },
+    "长截图" : {
 
     },
     "需要以下权限才能正常运行，点击「请求权限」后会同时调用系统 API 并打开系统设置，让应用出现在列表中，再开启开关。授权后约 2 秒状态自动刷新。" : {

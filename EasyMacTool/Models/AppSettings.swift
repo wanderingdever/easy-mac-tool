@@ -43,6 +43,10 @@ final class AppSettings: ObservableObject {
     /// 是否用三指左右滑动呼出/切换窗口。
     @Published var trackpadSwipeEnabled: Bool = false { didSet { debouncePersist() } }
 
+    // MARK: - 截图录屏
+    /// 截图/录屏模块设置：快捷键、录制输出、编辑器工具栏布局。
+    @Published var captureSettings = CaptureSettings() { didSet { debouncePersist() } }
+
     // MARK: - 系统监控
     /// 系统监控总开关。关闭时不采样、不启动定时器、菜单栏不渲染指标块（零开销）。
     @Published var systemMonitorEnabled: Bool = false { didSet { debouncePersist() } }
@@ -187,6 +191,30 @@ final class AppSettings: ObservableObject {
             excludingAction: excludingAction,
             shortcuts: windowLayoutShortcuts
         )
+    }
+
+    /// Conflict check for capture-module shortcuts, including all existing
+    /// global shortcuts plus the other capture shortcuts.
+    func captureShortcutConflictMessage(keyCode: CGKeyCode,
+                                        modifiers: CGEventFlags,
+                                        excluding action: CaptureHotkeyAction) -> String? {
+        if let message = Self.globalShortcutConflictDescription(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            switcherShortcuts: shortcuts,
+            clipboardShortcut: clipboardShortcut,
+            layoutShortcuts: windowLayoutShortcuts,
+            excludingWindowShortcutID: nil
+        ) {
+            return message
+        }
+        for candidate in CaptureHotkeyAction.allCases where candidate != action {
+            let shortcut = captureSettings.shortcut(for: candidate)
+            if shortcut.keyCode == keyCode && shortcut.modifiers == modifiers {
+                return "已被\(candidate.displayName)快捷键使用"
+            }
+        }
+        return nil
     }
 
     /// Shared layout-shortcut conflict check, used by both the switcher and
@@ -344,6 +372,7 @@ final class AppSettings: ObservableObject {
         var mouseHoverSelects: Bool?
         var switcherStyle: SwitcherStyle?
         var trackpadSwipeEnabled: Bool?
+        var captureSettings: CaptureSettings?
 
         // 系统监控
         var systemMonitorEnabled: Bool?
@@ -382,6 +411,7 @@ final class AppSettings: ObservableObject {
             mouseHoverSelects: mouseHoverSelects,
             switcherStyle: switcherStyle,
             trackpadSwipeEnabled: trackpadSwipeEnabled,
+            captureSettings: captureSettings,
             systemMonitorEnabled: systemMonitorEnabled,
             monitorInterval: monitorInterval,
             temperatureUnit: temperatureUnit,
@@ -449,6 +479,9 @@ final class AppSettings: ObservableObject {
             }
             if let trackpadSwipeEnabled = snapshot.trackpadSwipeEnabled {
                 self.trackpadSwipeEnabled = trackpadSwipeEnabled
+            }
+            if let captureSettings = snapshot.captureSettings {
+                self.captureSettings = captureSettings
             }
             if let v = snapshot.systemMonitorEnabled { systemMonitorEnabled = v }
             if let v = snapshot.monitorInterval {

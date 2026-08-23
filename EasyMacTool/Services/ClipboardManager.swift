@@ -15,6 +15,24 @@ final class ClipboardManager: ObservableObject {
     static let shared = ClipboardManager()
     nonisolated private static let logger = Logger(subsystem: "com.easymactool", category: "ClipboardManager")
 
+    static func copyColorToClipboard(hex: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(hex, forType: .string)
+    }
+
+    static func copyToClipboard(text: String, skipHistory: Bool = false) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    static func copyToClipboard(image: NSImage) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects([image])
+    }
+
     /// metadata.json 的 schema 版本号。结构变更时递增，并在 loadFromDisk
     /// 中提供迁移路径。v0 = 旧格式（裸 [ClipboardItem] 数组，无版本字段）；
     /// v1 = { schemaVersion: 1, items: [...] }；v2 = 增加 groups（分组取代置顶）。

@@ -68,7 +68,7 @@ struct PermissionsSettingsView: View {
     private var permissionsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(title: "权限", systemImage: "checkmark.shield")
-            Text("需要以下权限才能正常运行，点击「请求权限」后会同时调用系统 API 并打开系统设置，让应用出现在列表中，再开启开关。授权后约 2 秒状态自动刷新。")
+            Text("需要以下权限才能正常运行，点击「请求权限」后会同时调用系统 API 并打开系统设置；也可直接将弹出的应用图标拖入系统设置列表完成授权。授权后约 2 秒状态自动刷新。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -114,10 +114,12 @@ struct PermissionsSettingsView: View {
                     .scaledSystemFont(DesignTokens.SettingsTypography.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: DesignTokens.Settings.permActionsGap + 2) {
-                    // 「请求权限」：品牌渐变主按钮，同时调请求 API + 跳转系统设置。
+                    // 「请求权限」：品牌渐变主按钮，同时调请求 API + 跳转系统设置
+                    // + 弹可拖拽应用图标浮窗（ChatGPT 式）。
                     Button("请求权限") {
                         onRequest()
                         openSystemSettings(settingsURL)
+                        PermissionDragPanel.present()
                     }
                     .buttonStyle(AuroraPrimaryButtonStyle())
                     borderlessLinkButton("打开系统设置") {

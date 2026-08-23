@@ -14,6 +14,7 @@ enum HotkeyEvent {
     case minimize              // Cmd+W while open
     case clipboard             // summon the clipboard history panel
     case layoutAction(WindowLayoutAction)  // a window-layout shortcut fired
+    case capture(CaptureHotkeyAction)      // screenshot / recording / color picker / pin / merge
 }
 
 /// Virtual key codes (from Carbon/HIToolbook Events.h) — inlined to avoid the
@@ -52,8 +53,11 @@ private final class RouteMirror: @unchecked Sendable {
     private nonisolated(unsafe) var _switcherCombos: [(keyCode: CGKeyCode, mods: CGEventFlags)] = []
     private nonisolated(unsafe) var _layoutEnabled = false
     private nonisolated(unsafe) var _layoutCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: WindowLayoutAction)] = []
+    private nonisolated(unsafe) var _captureEnabled = false
+    private nonisolated(unsafe) var _captureCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: CaptureHotkeyAction)] = []
     private nonisolated(unsafe) var _switcherPermissionsReady = false
     private nonisolated(unsafe) var _layoutPermissionReady = false
+    private nonisolated(unsafe) var _capturePermissionsReady = false
     private nonisolated(unsafe) var _syntheticMarker: Int64 = 0
 
     nonisolated init() {}
@@ -84,8 +88,13 @@ private final class RouteMirror: @unchecked Sendable {
     nonisolated var layoutCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: WindowLayoutAction)] {
         lock.lock(); defer { lock.unlock() }; return _layoutCombos
     }
+    nonisolated var captureEnabled: Bool { lock.lock(); defer { lock.unlock() }; return _captureEnabled }
+    nonisolated var captureCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: CaptureHotkeyAction)] {
+        lock.lock(); defer { lock.unlock() }; return _captureCombos
+    }
     nonisolated var switcherPermissionsReady: Bool { lock.lock(); defer { lock.unlock() }; return _switcherPermissionsReady }
     nonisolated var layoutPermissionReady: Bool { lock.lock(); defer { lock.unlock() }; return _layoutPermissionReady }
+    nonisolated var capturePermissionsReady: Bool { lock.lock(); defer { lock.unlock() }; return _capturePermissionsReady }
 
     nonisolated func setRecording(_ value: Bool) { lock.lock(); defer { lock.unlock() }; _isRecording = value }
     nonisolated func setSessionActive(_ value: Bool) {
@@ -121,10 +130,16 @@ private final class RouteMirror: @unchecked Sendable {
         _layoutEnabled = enabled
         _layoutCombos = combos
     }
-    nonisolated func setPermissions(switcherReady: Bool, layoutReady: Bool) {
+    nonisolated func setCapture(enabled: Bool, combos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: CaptureHotkeyAction)]) {
+        lock.lock(); defer { lock.unlock() }
+        _captureEnabled = enabled
+        _captureCombos = combos
+    }
+    nonisolated func setPermissions(switcherReady: Bool, layoutReady: Bool, captureReady: Bool) {
         lock.lock(); defer { lock.unlock() }
         _switcherPermissionsReady = switcherReady
         _layoutPermissionReady = layoutReady
+        _capturePermissionsReady = captureReady
     }
 }
 
@@ -265,16 +280,30 @@ final class HotkeyManager {
     func syncRouteMirror() {
         guard let settings else { return }
         Self.routeMirror.setSyntheticMarker(Self.syntheticMarker)
-        Self.routeMirror.setClipboard(enabled: settings.clipboardCapturingEnabled,
-                                 keyCode: settings.clipboardShortcut.keyCode,
-                                 modifiers: settings.clipboardShortcut.modifiers)
+        // 未设置的快捷键（keyCode 0）不写入镜像，避免与普通按键（如 A 键）匹配。
+        let clipboard = settings.clipboardShortcut
+        Self.routeMirror.setClipboard(enabled: settings.clipboardCapturingEnabled && !clipboard.isUnset,
+                                 keyCode: clipboard.keyCode,
+                                 modifiers: clipboard.modifiers)
         Self.routeMirror.setSwitcher(enabled: settings.windowSwitcherEnabled,
-                                combos: settings.shortcuts.map { ($0.keyCode, $0.modifiers) })
+                                combos: settings.shortcuts.filter { !$0.isUnset }.map { ($0.keyCode, $0.modifiers) })
         Self.routeMirror.setLayout(enabled: settings.windowLayoutEnabled,
-                              combos: settings.windowLayoutShortcuts.map { ($0.keyCode, $0.modifiers, $0.action) })
+                              combos: settings.windowLayoutShortcuts.filter { !$0.isUnset }.map { ($0.keyCode, $0.modifiers, $0.action) })
+        let captureCombos = CaptureHotkeyAction.allCases.compactMap { action -> (CGKeyCode, CGEventFlags, CaptureHotkeyAction)? in
+            let shortcut = settings.captureSettings.shortcut(for: action)
+            guard !shortcut.isUnset else { return nil }
+            return (shortcut.keyCode, shortcut.modifiers, action)
+        }
+        Self.routeMirror.setCapture(
+            enabled: settings.captureSettings.screenshotEnabled
+                || settings.captureSettings.recordingEnabled
+                || !captureCombos.isEmpty,
+            combos: captureCombos
+        )
         Self.routeMirror.setPermissions(
             switcherReady: AccessibilityChecker.missingPermissions.isEmpty,
-            layoutReady: AccessibilityChecker.isTrusted
+            layoutReady: AccessibilityChecker.isTrusted,
+            captureReady: AccessibilityChecker.missingPermissions.isEmpty
         )
     }
 
@@ -299,6 +328,9 @@ final class HotkeyManager {
             .sink { [weak self] _ in self?.syncRouteMirror() }
             .store(in: &cancellables)
         settings.$windowLayoutShortcuts
+            .sink { [weak self] _ in self?.syncRouteMirror() }
+            .store(in: &cancellables)
+        settings.$captureSettings
             .sink { [weak self] _ in self?.syncRouteMirror() }
             .store(in: &cancellables)
     }
@@ -484,13 +516,16 @@ final class HotkeyManager {
                 && Self.routeMirror.switcherCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
             let layoutMatch = Self.routeMirror.layoutEnabled
                 && Self.routeMirror.layoutCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
+            let captureMatch = Self.routeMirror.captureEnabled
+                && Self.routeMirror.captureCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
             let permittedSwitcherMatch = switcherMatch && Self.routeMirror.switcherPermissionsReady
             let permittedLayoutMatch = layoutMatch && Self.routeMirror.layoutPermissionReady
-            if clipMatch || permittedSwitcherMatch || permittedLayoutMatch {
+            let permittedCaptureMatch = captureMatch && Self.routeMirror.capturePermissionsReady
+            if clipMatch || permittedSwitcherMatch || permittedLayoutMatch || permittedCaptureMatch {
                 // Mark the switcher session in-flight before returning from the
                 // tap. Otherwise a very fast modifier release can arrive before
                 // the main actor handles this keyDown and would be missed.
-                if permittedSwitcherMatch && !clipMatch && !permittedLayoutMatch
+                if permittedSwitcherMatch && !clipMatch && !permittedLayoutMatch && permittedCaptureMatch == false
                     && !payload.isAutorepeat {
                     Self.routeMirror.beginSpeculativeSession(
                         timeoutNanoseconds: Self.speculativeSessionTimeoutNanoseconds
@@ -572,6 +607,7 @@ final class HotkeyManager {
         // 剪贴板快捷键优先检测（独立于窗口切换器）。
         if settings?.clipboardCapturingEnabled == true,
            let cs = settings?.clipboardShortcut,
+           !cs.isUnset,
            cs.keyCode == keyCode && cs.modifiers == modifiers {
             if isAutorepeat { return }
             onEvent?(.clipboard)
@@ -588,6 +624,16 @@ final class HotkeyManager {
                 return
             }
             onEvent?(.layoutAction(action))
+            return
+        }
+
+        if !isSwitcherOpen,
+           let action = settings?.captureSettings.action(for: keyCode, modifiers: modifiers) {
+            if isAutorepeat { return }
+            if !AccessibilityChecker.missingPermissions.isEmpty {
+                return
+            }
+            onEvent?(.capture(action))
             return
         }
 
@@ -652,7 +698,7 @@ final class HotkeyManager {
         if AppSettings.isReservedSystemCombo(keyCode: keyCode, modifiers: modifiers) {
             return nil
         }
-        return shortcuts.first { $0.keyCode == keyCode && $0.modifiers == modifiers }
+        return shortcuts.first { !$0.isUnset && $0.keyCode == keyCode && $0.modifiers == modifiers }
     }
 
     /// Returns the window-layout action whose shortcut matches the event, or nil.
@@ -661,8 +707,23 @@ final class HotkeyManager {
         if AppSettings.isReservedSystemCombo(keyCode: keyCode, modifiers: modifiers) {
             return nil
         }
-        return shortcuts.first { $0.keyCode == keyCode && $0.modifiers == modifiers }?.action
+        return shortcuts.first { !$0.isUnset && $0.keyCode == keyCode && $0.modifiers == modifiers }?.action
     }
+
+    // MARK: - EasyMacTool editor compatibility
+
+    static func currentFileSaveDisplayString() -> String {
+        "⌘S"
+    }
+
+    static func currentClipboardDisplayString() -> String {
+        "未设置"
+    }
+
+    static func eventMatchesClipboardHotkey(_ event: NSEvent) -> Bool { false }
+    static func eventMatchesFileSaveHotkey(_ event: NSEvent) -> Bool { false }
+    static func eventMatchesPreviousHistoryImageHotkey(_ event: NSEvent) -> Bool { false }
+    static func eventMatchesNextHistoryImageHotkey(_ event: NSEvent) -> Bool { false }
 }
 
 // `@convention(c)` bridge: cannot capture `self`, so we pass it via `userInfo`.

@@ -1484,6 +1484,22 @@ private struct ClipboardCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(item.typeLabel)，\(item.title)，来源 \(item.sourceAppName ?? "未知应用")")
         .accessibilityValue(item.footerText)
+        // 文本卡片右键菜单：生成二维码（EasyMacTool TextQRCodeWindowController）。
+        // 仅文本 kind 且未超过二维码 M 级载荷上限时可用。
+        .contextMenu {
+            if case .text(let text) = item.kind,
+               TextQRCodeWindowController.canGenerateQRCode(for: text) {
+                Button("生成二维码") {
+                    let cursor = NSEvent.mouseLocation
+                    let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) })
+                        ?? NSScreen.main
+                        ?? NSScreen.screens.first
+                    if let screen {
+                        TextQRCodeWindowController.present(text: text, screen: screen)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Top header

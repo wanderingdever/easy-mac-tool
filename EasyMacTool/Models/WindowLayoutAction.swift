@@ -116,6 +116,9 @@ struct LayoutShortcut: Codable, Identifiable, Hashable {
         set { modifiersRaw = newValue.rawValue }
     }
 
+    /// 未设置：keyCode 为 0 时该快捷键不参与全局拦截。
+    var isUnset: Bool { keyCode == 0 }
+
     init(action: WindowLayoutAction,
          keyCode: CGKeyCode,
          modifiers: CGEventFlags) {

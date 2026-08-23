@@ -26,7 +26,12 @@ struct KeyRecorderView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            button
+            HStack(spacing: 6) {
+                button
+                if !isUnset && !isRecording {
+                    clearButton
+                }
+            }
             if let rejectionMessage {
                 Text(rejectionMessage)
                     .font(.caption)
@@ -56,7 +61,7 @@ struct KeyRecorderView: View {
                     Text(KeyComboFormatter.format(keyCode: keyCode, modifiers: modifiers))
                         .scaledSystemFont(DesignTokens.SettingsTypography.kbd, design: .monospaced)
                         .tracking(0.6)
-                        .foregroundStyle(DesignTokens.Colors.foreground)
+                        .foregroundStyle(isUnset ? Color.secondary : DesignTokens.Colors.foreground)
                 }
             }
             .frame(minWidth: 90)
@@ -99,6 +104,36 @@ struct KeyRecorderView: View {
         }
     }
 
+    /// 当前是否未设置快捷键（keyCode 0 即表示清除/从未设置）。
+    private var isUnset: Bool { keyCode == 0 }
+
+    /// 清除按钮：已设置快捷键时显示，点击后取消该功能快捷键。
+    private var clearButton: some View {
+        Button {
+            clearShortcut()
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(DesignTokens.Colors.foreground.opacity(0.45))
+        }
+        .buttonStyle(.plain)
+        .help("清除快捷键")
+        .accessibilityLabel("清除快捷键")
+        .onHover { hovering in
+            if hovering {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+    }
+
+    private func clearShortcut() {
+        stopRecording()
+        keyCode = 0
+        modifiers = []
+    }
+
     private func startRecording() {
         // 防重入守卫：SwiftUI 重绘是异步的，用户在按钮变为「取消」前可能连点
         // 两次，导致旧 monitor 引用被覆盖而永久泄漏。泄漏的 monitor 会持续
@@ -126,8 +161,10 @@ struct KeyRecorderView: View {
             }
 
             let nsFlags = event.modifierFlags.intersection([.command, .option, .shift, .control])
-            // Require at least one modifier (otherwise it's a normal keypress).
-            guard !nsFlags.isEmpty else {
+            // Require at least one modifier unless the key is a function key.
+            // Function keys are the only bare keys safe as global shortcuts.
+            let keyCode = CGKeyCode(event.keyCode)
+            guard !nsFlags.isEmpty || KeyComboFormatter.isFunctionKey(keyCode) else {
                 NSSound.beep()
                 return nil
             }
@@ -137,7 +174,6 @@ struct KeyRecorderView: View {
             if nsFlags.contains(.option)  { cgFlags.insert(.maskAlternate) }
             if nsFlags.contains(.shift)  { cgFlags.insert(.maskShift) }
             if nsFlags.contains(.control) { cgFlags.insert(.maskControl) }
-            let keyCode = CGKeyCode(event.keyCode)
             if let message = validationMessage(keyCode, cgFlags) {
                 rejectionMessage = message
                 NSSound.beep()

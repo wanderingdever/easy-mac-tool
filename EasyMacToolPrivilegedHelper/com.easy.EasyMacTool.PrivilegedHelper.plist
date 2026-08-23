@@ -4,6 +4,11 @@
 <dict>
 	<key>Label</key>
 	<string>com.easy.EasyMacTool.PrivilegedHelper</string>
+	<key>SMPrivilegedExecutables</key>
+	<dict>
+		<key>com.easy.EasyMacTool.PrivilegedHelper</key>
+		<string>identifier "com.easy.EasyMacTool" and certificate leaf[subject.OU] = P6CRPNUN2U</string>
+	</dict>
 	<key>MachServices</key>
 	<dict>
 		<key>com.easy.EasyMacTool.PrivilegedCleanup</key>

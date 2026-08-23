@@ -47,6 +47,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SystemMonitor.prewarmHardwareCapabilities()
+        // TEMP-DEBUG: pin 编辑链路验证。设置 EMTDebugPinEdit=true 后自动触发一次。
+        if UserDefaults.standard.bool(forKey: "EMTDebugPinEdit") {
+            Task { @MainActor in
+                pinEditTrace("DEBUG trigger scheduled")
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                pinEditTrace("DEBUG wake, capturing screen")
+                guard let screen = NSScreen.main,
+                      let displayID = screen.deviceDescription[
+                        NSDeviceDescriptionKey("NSScreenNumber")
+                      ] as? CGDirectDisplayID else {
+                    pinEditTrace("DEBUG no screen")
+                    return
+                }
+                let bounds = CGDisplayBounds(displayID)
+                guard let image = ScreenCapturer.capture(rect: bounds, screen: screen) else {
+                    pinEditTrace("DEBUG capture failed")
+                    return
+                }
+                pinEditTrace("DEBUG captured \(image.size), calling openEditorFromPin")
+                CaptureCoordinator.shared.openEditorFromPin(image: image) {
+                    pinEditTrace("DEBUG openEditorFromPin completion called")
+                }
+                pinEditTrace("DEBUG openEditorFromPin returned")
+            }
+        }
         // 直接用 AppSettings.shared 创建 coordinator，无需等用户交互。
         coordinator = AppCoordinator(settings: AppSettings.shared)
         // 替代 macOS 15+ 的 .defaultLaunchBehavior(.suppressed)：
@@ -427,6 +452,8 @@ final class AppCoordinator {
             }
         case .clipboard:
             toggleClipboard()
+        case .capture(let action):
+            CaptureCoordinator.shared.handle(action)
         case .layoutAction(let action):
             RadialLayoutController.shared.clearActiveAction()
             _ = WindowLayoutManager.shared.apply(action)

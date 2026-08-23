@@ -10,6 +10,7 @@ struct SettingsRootView: View {
         case windowSwitcher = "窗口切换"
         case windowLayout = "窗口布局"
         case clipboard = "剪切板"
+        case capture = "截图录屏"
         case systemMonitor = "系统监控"
         case uninstaller = "卸载器"
         case permissions = "权限"
@@ -110,6 +111,8 @@ struct SettingsRootView: View {
             WindowLayoutSettingsView()
         case .clipboard:
             ClipboardSettingsView()
+        case .capture:
+            CaptureSettingsView()
         case .systemMonitor:
             SystemMonitorSettingsView()
         case .uninstaller:
@@ -126,6 +129,7 @@ struct SettingsRootView: View {
         case .windowSwitcher: return "square.grid.2x2"
         case .windowLayout: return "rectangle.split.2x2"
         case .clipboard: return "list.clipboard"
+        case .capture: return "camera.viewfinder"
         case .systemMonitor: return "gauge"
         case .uninstaller: return "trash"
         case .permissions: return "shield"
