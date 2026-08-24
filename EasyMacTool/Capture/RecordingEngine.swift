@@ -598,10 +598,20 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
     }
 
     private func writeMP4Frame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        guard let input = videoInput,
-              let adaptor = adaptor,
-              input.isReadyForMoreMediaData
-        else { return }
+        guard let input = videoInput, let adaptor = adaptor else { return }
+
+        // 编码器短暂繁忙（高分辨率 + 高码率 H.264 软编下
+        // isReadyForMoreMediaData 常短时为 false）时，原实现直接 return
+        // 永久丢弃视频帧，致录制画面周期性卡顿/跳帧。短暂自旋等待编码器
+        // 就绪（≤24ms），超限再丢帧（P0-4）。期间若捕获已停止/暂停则放弃。
+        if !input.isReadyForMoreMediaData {
+            for _ in 0..<8 {
+                guard captureActive.get(), !capturePaused.get() else { return }
+                Thread.sleep(forTimeInterval: 0.003)
+                if input.isReadyForMoreMediaData { break }
+            }
+            guard input.isReadyForMoreMediaData else { return }
+        }
 
         if !sessionStarted {
             startWriterSession(at: presentationTime)

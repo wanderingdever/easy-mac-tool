@@ -60,7 +60,31 @@ final class RecordingController {
                 }
             }
         }
-        engine.startRecording(rect: rect, screen: screen, audioOptions: audioOptions)
+        // 订阅音频失败回调（此前无人订阅，麦克风权限被拒/设备拔出/系统音频
+        // 配置失败时用户零感知，成片全程无声）。回调来自后台录音线程，
+        // 派发主线程弹 toast（P0-7）。
+        engine.onMicrophoneCaptureFailed = {
+            Task { @MainActor in
+                ToastWindow.show(message: "麦克风不可用，本次录制无声音", duration: 3)
+            }
+        }
+        engine.onSystemAudioConfigurationFailed = { _ in
+            Task { @MainActor in
+                ToastWindow.show(message: "系统音频不可用，本次录制无声音", duration: 3)
+            }
+        }
+        // HUD 面板需排除入镜：录制区域覆盖屏幕顶部中央时 HUD 会被录进
+        // 视频（P0-6）。
+        var excludedWindowNumbers: [CGWindowID] = []
+        if let hud, hud.windowNumber > 0 {
+            excludedWindowNumbers = [CGWindowID(hud.windowNumber)]
+        }
+        engine.startRecording(
+            rect: rect,
+            screen: screen,
+            excludeWindowNumbers: excludedWindowNumbers,
+            audioOptions: audioOptions
+        )
     }
 
     func stop() {
@@ -108,7 +132,11 @@ final class RecordingController {
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: sourceURL, to: destination)
             if requestedGIF {
+                // GIF 导出管线（RecordingExporter.exportGIF）尚未接线，静默
+                // 落盘 MP4 属功能违约。短期方案：明确 toast 告知用户"GIF 暂
+                // 不可用，已存 MP4"，完整 GIF 实装作为独立后续任务（P0-5）。
                 Self.logger.info("GIF 导出暂不可用，已保存为 MP4: \(destination.path, privacy: .public)")
+                ToastWindow.show(message: "GIF 导出暂不可用，已保存为 MP4", duration: 3)
             }
             if Defaults.autoRevealSavedFiles {
                 NSWorkspace.shared.activateFileViewerSelecting([destination])

@@ -95,6 +95,10 @@ final class RecordingHUDPanel {
         panel.contentView = container
     }
 
+    /// HUD 面板的 windowNumber，供 RecordingController 传入 SCContentFilter
+    /// 排除列表，避免录制区域覆盖屏幕顶部中央时 HUD 入镜。
+    var windowNumber: Int { panel.windowNumber }
+
     func show(on screen: NSScreen? = nil) {
         let target = screen ?? NSScreen.main ?? NSScreen.screens.first
         guard let target else { return }
