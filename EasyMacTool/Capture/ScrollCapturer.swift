@@ -39,6 +39,10 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
 
     private var frames: [CapturedFrame] = []
     private var overlaps: [Int] = []
+    /// 已接受帧总数。`frames` 退化为"仅末帧"（见 captureFrame），故不能
+    /// 再用 `frames.count` 做帧预算判断；该计数器替代它。最终 stitch
+    /// 直接复用 previewBitmap，不再需要早期帧的像素。
+    private var acceptedFrameCount: Int = 0
 
     // MARK: - Sticky element exclusion state
     //
@@ -83,6 +87,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         {
             let firstFrame = CapturedFrame(image: image, bitmap: bitmap)
             frames.append(firstFrame)
+            acceptedFrameCount = 1
             initPreview(from: firstFrame)
         }
     }
@@ -94,7 +99,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
             // One last frame so the final scrolled state is never missed.
             self.captureFrame(expectedShiftPoints: 0)
 
-            guard !self.frames.isEmpty else {
+            guard self.acceptedFrameCount > 0 else {
                 result = nil
                 Task { @MainActor in
                     completion(result)
@@ -102,7 +107,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
                 return
             }
 
-            if self.frames.count == 1 {
+            if self.acceptedFrameCount == 1 {
                 result = self.frames[0].image
                 Task { @MainActor in
                     completion(result)
@@ -197,7 +202,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
 
     @discardableResult
     private func captureFrame(expectedShiftPoints _: CGFloat) -> FrameOutcome {
-        guard frames.count < maxFrames else {
+        guard acceptedFrameCount < maxFrames else {
             return .atFrameLimit
         }
         guard
@@ -216,6 +221,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
 
         guard let previousFrame = frames.last else {
             frames.append(candidateFrame)
+            acceptedFrameCount = 1
             initPreview(from: candidateFrame)
             return .appended
         }
@@ -231,7 +237,11 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
             return .noNewContent
         }
 
-        frames.append(candidateFrame)
+        // 帧像素已 stitch 进 previewBitmap；原 CapturedFrame 不再需要。
+        // 只保留末帧供下一次 findOverlap（overlaps[] 已记录所有偏移）。
+        // 原实现累积全部帧，Retina 全屏长截图峰值可达数 GB。
+        frames = [candidateFrame]
+        acceptedFrameCount += 1
         overlaps.append(overlap)
         appendToPreview(candidateFrame.bitmap, overlapPixels: overlap)
         return .appended
@@ -316,43 +326,23 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
     // MARK: - Final Stitch
 
     private func stitchAcceptedFrames() -> NSImage? {
-        guard let firstFrame = frames.first else { return nil }
-
-        let bitmapHeight = firstFrame.bitmap.height
-        let scale = CGFloat(bitmapHeight) / max(firstFrame.image.size.height, 1)
-
-        let totalHeightPixels = overlaps.reduce(bitmapHeight) { partialResult, overlap in
-            partialResult + (bitmapHeight - overlap)
+        // previewBitmap 已含全部已接受帧按 overlaps 拼接的结果：
+        // initPreview 写入首帧，appendToPreview 逐帧 stitch 新内容行。
+        // 原实现二次分配 totalHeightPixels 全高图并遍历 frames 重建，与
+        // frames 并存峰值翻倍（Retina 全屏长截图可达数 GB）。现直接截取
+        // previewBitmap 前 previewHeightPixels 行返回——previewHeightPixels
+        // 的累加公式（首帧高 + Σ(帧高 - overlap)）与原 totalHeightPixels 等价，
+        // 像素内容一致。previewBitmap 容量可能 > previewHeightPixels（预分配
+        // 与扩容），makeImage(pixelHeight:) 只取前 previewHeightPixels 行。
+        guard let previewBitmap, previewHeightPixels > 0 else {
+            // 兜底：仅 initPreview 分配失败（系统内存不足）时到达，
+            // 此时无法重建完整拼接，降级返回当前末帧。
+            return frames.first?.image
         }
-        let totalHeightPoints = CGFloat(totalHeightPixels) / scale
-
-        guard let stitchedBitmap = makeOutputBitmap(
-            from: firstFrame.bitmap,
-            totalHeightPixels: totalHeightPixels
-        ) else {
-            return firstFrame.image
-        }
-
-        var destinationRow = 0
-
-        for index in frames.indices {
-            let sourceStartRow = index == 0 ? 0 : overlaps[index - 1]
-            let rowsToCopy = bitmapHeight - sourceStartRow
-
-            copyRows(
-                from: frames[index].bitmap,
-                sourceStartRow: sourceStartRow,
-                rowCount: rowsToCopy,
-                to: stitchedBitmap,
-                destinationStartRow: destinationRow
-            )
-
-            destinationRow += rowsToCopy
-        }
-
-        return stitchedBitmap.makeImage(
-            pointSize: NSSize(width: firstFrame.image.size.width, height: totalHeightPoints),
-            pixelHeight: totalHeightPixels
+        let totalHeightPoints = CGFloat(previewHeightPixels) / previewScale
+        return previewBitmap.makeImage(
+            pointSize: NSSize(width: previewPointWidth, height: totalHeightPoints),
+            pixelHeight: previewHeightPixels
         )
     }
 
