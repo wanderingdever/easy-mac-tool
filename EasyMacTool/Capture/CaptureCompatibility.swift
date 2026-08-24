@@ -1529,17 +1529,3 @@ private final class AdaptiveTextScrollView: NSScrollView {
         )
     }
 }
-
-@MainActor
-final class HistoryManager {
-    static let shared = HistoryManager()
-    func imageEntries() -> [HistoryEntry] { [] }
-    func image(for entry: HistoryEntry) -> NSImage? { nil }
-    func addColor(hex: String) {}
-    func add(image: NSImage, cloudURL: URL? = nil) {}
-}
-
-struct HistoryEntry {
-    let fileURL: URL
-    let createdAt: Date
-}

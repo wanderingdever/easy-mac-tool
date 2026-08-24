@@ -80,50 +80,21 @@ enum L10n {
     private static func s(_ key: String) -> String { Localizer.string(key) }
 
     // Settings
-    static var settingsTitle: String { s("settingsTitle") }
-    static var showMenuBarIcon: String { s("showMenuBarIcon") }
-    static var permissionsHeader: String { s("permissionsHeader") }
-    static var accessibilityPermission: String { s("accessibilityPermission") }
-    static var accessibilityDescription: String { s("accessibilityDescription") }
-    static var screenRecordingPermission: String { s("screenRecordingPermission") }
-    static var screenRecordingDescription: String { s("screenRecordingDescription") }
-    static var launchApp: String { s("launchApp") }
-    static var launchAtLogin: String { s("launchAtLogin") }
     static var pinAcrossSpaces: String { s("pinAcrossSpaces") }
     static var pinAcrossSpacesHint: String { s("pinAcrossSpacesHint") }
-    static var historyCacheToggleLabel: String { s("historyCacheToggleLabel") }
-    static var historyCacheToggleHint: String { s("historyCacheToggleHint") }
-    static var clipboardTextCacheToggleLabel: String { s("clipboardTextCacheToggleLabel") }
-    static var clipboardTextCacheToggleHint: String { s("clipboardTextCacheToggleHint") }
-    static var clipboardTextHistoryLimitLabel: String { s("clipboardTextHistoryLimitLabel") }
-    static var historyCacheLabel: String { s("historyCacheLabel") }
-    static var historyPanelDisplayModeLabel: String { s("historyPanelDisplayModeLabel") }
-    static var historyPanelDisplayModeHint: String { s("historyPanelDisplayModeHint") }
-    static var historyPanelDialogMode: String { s("historyPanelDialogMode") }
-    static var historyPanelDialogModeHint: String { s("historyPanelDialogModeHint") }
-    static var historyPanelNotchMode: String { s("historyPanelNotchMode") }
-    static var historyPanelNotchModeHint: String { s("historyPanelNotchModeHint") }
-    static var countdownLabel: String { s("countdownLabel") }
-    static var countdownHint: String { s("countdownHint") }
-    static var countdownSecondsSuffix: String { s("countdownSecondsSuffix") }
     static var windowShadowToggleLabel: String { s("windowShadowToggleLabel") }
     static var windowShadowToggleHint: String { s("windowShadowToggleHint") }
     static var windowCaptureFailed: String { s("windowCaptureFailed") }
     static var windowShadowSizeLabel: String { s("windowShadowSizeLabel") }
     static var windowShadowSizeHint: String { s("windowShadowSizeHint") }
-    static var savePathTitle: String { s("savePathTitle") }
-    static var savePathSubtitle: String { s("savePathSubtitle") }
     static var askSaveLocationLabel: String { s("askSaveLocationLabel") }
     static var askSaveLocationHint: String { s("askSaveLocationHint") }
     static var autoRevealSavedFilesLabel: String { s("autoRevealSavedFilesLabel") }
     static var autoRevealSavedFilesHint: String { s("autoRevealSavedFilesHint") }
     static var recordingSavePathLabel: String { s("recordingSavePathLabel") }
-    static var recordingSaveFormatSettingLabel: String { s("recordingSaveFormatSettingLabel") }
     static var screenshotSavePathLabel: String { s("screenshotSavePathLabel") }
     static var savePathChoose: String { s("savePathChoose") }
     static var savePathReveal: String { s("savePathReveal") }
-    static var chooseRecordingSavePathTitle: String { s("chooseRecordingSavePathTitle") }
-    static var chooseScreenshotSavePathTitle: String { s("chooseScreenshotSavePathTitle") }
     static var screenshotQualityTitle: String { s("screenshotQualityTitle") }
     static var screenshotQualitySubtitle: String { s("screenshotQualitySubtitle") }
     static var screenshotQualitySaveLabel: String { s("screenshotQualitySaveLabel") }
@@ -133,30 +104,11 @@ enum L10n {
     static var screenshotQualityCompressed: String { s("screenshotQualityCompressed") }
     static var screenshotQualityCompressedHint: String { s("screenshotQualityCompressedHint") }
     static var screenshotQualityCompressingSave: String { s("screenshotQualityCompressingSave") }
-    static var screenshotQualityCompressingClipboard: String { s("screenshotQualityCompressingClipboard") }
     static var screenshotCompressionFailed: String { s("screenshotCompressionFailed") }
 
     // Screenshot shortcut
-    static var shortcutHeader: String { s("shortcutHeader") }
-    static var shortcutHint: String { s("shortcutHint") }
-    static var shortcutDefaultDisplay: String { s("shortcutDefaultDisplay") }
-    static var shortcutSet: String { s("shortcutSet") }
-    static var shortcutCancel: String { s("shortcutCancel") }
-    static var shortcutWaiting: String { s("shortcutWaiting") }
-    static var shortcutNeedsModifierTitle: String { s("shortcutNeedsModifierTitle") }
-    static var shortcutNeedsModifier: String { s("shortcutNeedsModifier") }
-    static var shortcutRestore: String { s("shortcutRestore") }
 
     // Pin-image shortcut
-    static var selectedImagePinShortcutHeader: String { s("selectedImagePinShortcutHeader") }
-    static var selectedImagePinShortcutDefaultDisplay: String { s("selectedImagePinShortcutDefaultDisplay") }
-    static var selectedImagePinShortcutClear: String { s("selectedImagePinShortcutClear") }
-    static var clipboardImagePinShortcutHeader: String { s("clipboardImagePinShortcutHeader") }
-    static var clipboardImagePinShortcutDefaultDisplay: String { s("clipboardImagePinShortcutDefaultDisplay") }
-    static var clipboardImagePinShortcutClear: String { s("clipboardImagePinShortcutClear") }
-    static var clipboardTextPinShortcutHeader: String { s("clipboardTextPinShortcutHeader") }
-    static var clipboardTextPinShortcutDefaultDisplay: String { s("clipboardTextPinShortcutDefaultDisplay") }
-    static var clipboardTextPinShortcutClear: String { s("clipboardTextPinShortcutClear") }
     static var selectedImagePinNoImage: String { s("selectedImagePinNoImage") }
     static var clipboardImagePinNoImage: String { s("clipboardImagePinNoImage") }
     static var clipboardTextPinNoText: String { s("clipboardTextPinNoText") }
@@ -172,31 +124,10 @@ enum L10n {
     static var pinToolbarEditText: String { s("pinToolbarEditText") }
 
     // Image-edit shortcuts
-    static var selectedImageEditShortcutHeader: String { s("selectedImageEditShortcutHeader") }
-    static var selectedImageEditShortcutHint: String { s("selectedImageEditShortcutHint") }
-    static var selectedImageEditShortcutDefaultDisplay: String { s("selectedImageEditShortcutDefaultDisplay") }
-    static var clipboardImageEditShortcutHeader: String { s("clipboardImageEditShortcutHeader") }
-    static var clipboardImageEditShortcutHint: String { s("clipboardImageEditShortcutHint") }
-    static var clipboardImageEditShortcutDefaultDisplay: String { s("clipboardImageEditShortcutDefaultDisplay") }
-    static var textRecognitionShortcutHeader: String { s("textRecognitionShortcutHeader") }
-    static var textRecognitionShortcutDefaultDisplay: String { s("textRecognitionShortcutDefaultDisplay") }
-    static var copyImageTextShortcutHeader: String { s("copyImageTextShortcutHeader") }
-    static var copyImageTextShortcutDefaultDisplay: String { s("copyImageTextShortcutDefaultDisplay") }
-    static var recordShortcutHeader: String { s("recordShortcutHeader") }
-    static var recordShortcutDefaultDisplay: String { s("recordShortcutDefaultDisplay") }
-    static var imageMergeShortcutHeader: String { s("imageMergeShortcutHeader") }
-    static var imageMergeShortcutDefaultDisplay: String { s("imageMergeShortcutDefaultDisplay") }
-    static var fullScreenScreenshotShortcutHeader: String { s("fullScreenScreenshotShortcutHeader") }
-    static var fullScreenScreenshotShortcutDefaultDisplay: String { s("fullScreenScreenshotShortcutDefaultDisplay") }
-    static var colorPickerShortcutHeader: String { s("colorPickerShortcutHeader") }
-    static var colorPickerShortcutDefaultDisplay: String { s("colorPickerShortcutDefaultDisplay") }
 
     // Magnifier lens panel (overlay magnifier lens panel)
     static var magnifierLensPanelCoordinatesLabel: String { s("magnifierLensPanelCoordinatesLabel") }
     static var magnifierLensPanelColorValueLabel: String { s("magnifierLensPanelColorValueLabel") }
-    static var magnifierLensPanelCoordinates: String { s("magnifierLensPanelCoordinates") }
-    static var magnifierLensPanelHex: String { s("magnifierLensPanelHex") }
-    static var magnifierLensPanelRgb: String { s("magnifierLensPanelRgb") }
     static var magnifierLensPanelCopyHint: String { s("magnifierLensPanelCopyHint") }
     static var magnifierLensPanelFormatHint: String { s("magnifierLensPanelFormatHint") }
     static var magnifierLensPanelAspectFree: String { s("magnifierLensPanelAspectFree") }
@@ -206,106 +137,16 @@ enum L10n {
     }
 
     // Copy-to-clipboard shortcut (editor confirm)
-    static var clipboardShortcutHeader: String { s("clipboardShortcutHeader") }
-    static var clipboardShortcutHint: String { s("clipboardShortcutHint") }
 
     // History navigation shortcuts (editor)
-    static var previousHistoryImageShortcutHeader: String { s("previousHistoryImageShortcutHeader") }
-    static var nextHistoryImageShortcutHeader: String { s("nextHistoryImageShortcutHeader") }
-    static var historyPanelShortcutHeader: String { s("historyPanelShortcutHeader") }
-    static var historyPanelShortcutDefaultDisplay: String { s("historyPanelShortcutDefaultDisplay") }
 
     // Save-to-file shortcut (editor save)
-    static var fileSaveShortcutHeader: String { s("fileSaveShortcutHeader") }
-    static var fileSaveShortcutHint: String { s("fileSaveShortcutHint") }
 
     // Shortcut conflict
-    static var shortcutConflictTitle: String { s("shortcutConflictTitle") }
-    static var shortcutConflictScreenshot: String { s("shortcutConflictScreenshot") }
-    static var shortcutConflictCountdown: String { s("shortcutConflictCountdown") }
-    static var shortcutConflictSelectedImagePin: String { s("shortcutConflictSelectedImagePin") }
-    static var shortcutConflictClipboardImagePin: String { s("shortcutConflictClipboardImagePin") }
-    static var shortcutConflictClipboardTextPin: String { s("shortcutConflictClipboardTextPin") }
-    static var shortcutConflictClipboard: String { s("shortcutConflictClipboard") }
-    static var shortcutConflictFileSave: String { s("shortcutConflictFileSave") }
-    static var shortcutConflictPreviousHistoryImage: String { s("shortcutConflictPreviousHistoryImage") }
-    static var shortcutConflictNextHistoryImage: String { s("shortcutConflictNextHistoryImage") }
-    static var shortcutConflictHistoryPanel: String { s("shortcutConflictHistoryPanel") }
-    static var shortcutConflictSelectedImageEdit: String { s("shortcutConflictSelectedImageEdit") }
-    static var shortcutConflictClipboardImageEdit: String { s("shortcutConflictClipboardImageEdit") }
-    static var shortcutConflictTextRecognition: String { s("shortcutConflictTextRecognition") }
-    static var shortcutConflictCopyImageText: String { s("shortcutConflictCopyImageText") }
-    static var shortcutConflictRecord: String { s("shortcutConflictRecord") }
-    static var shortcutConflictImageMerge: String { s("shortcutConflictImageMerge") }
-    static var shortcutConflictFullScreenScreenshot: String { s("shortcutConflictFullScreenScreenshot") }
-    static var shortcutConflictColorPicker: String { s("shortcutConflictColorPicker") }
 
     // Menu bar
-    static var takeScreenshot: String { s("takeScreenshot") }
-    static var takeFullScreenScreenshot: String { s("takeFullScreenScreenshot") }
-    static var record: String { s("record") }
-    static var mergeImages: String { s("mergeImages") }
-    static var colorPicker: String { s("colorPicker") }
-    static var settings: String { s("settings") }
-    static var quitApp: String { s("quitApp") }
-    static var historyMenu: String { s("historyMenu") }
-    static var historyClear: String { s("historyClear") }
-    static var historyCleared: String { s("historyCleared") }
-    static var historyShowInFinder: String { s("historyShowInFinder") }
-    static var historyPanelMenu: String { s("historyPanelMenu") }
-    static var historyPanelDeleteAll: String { s("historyPanelDeleteAll") }
-    static func historyPanelDeleteSelected(_ count: Int) -> String {
-        let key = count == 1 ? "historyPanelDeleteSelectedOne" : "historyPanelDeleteSelected"
-        return String(format: s(key), count)
-    }
-    static func historyPanelDeletedSelected(_ count: Int) -> String {
-        let key = count == 1 ? "historyPanelDeletedSelectedOne" : "historyPanelDeletedSelected"
-        return String(format: s(key), count)
-    }
-    static var historyPanelFilterAll: String { s("historyPanelFilterAll") }
-    static var historyPanelFilterScreenshots: String { s("historyPanelFilterScreenshots") }
-    static var historyPanelFilterGIF: String { s("historyPanelFilterGIF") }
-    static var historyPanelFilterMP4: String { s("historyPanelFilterMP4") }
-    static var historyPanelFilterColors: String { s("historyPanelFilterColors") }
-    static var historyPanelFilterText: String { s("historyPanelFilterText") }
-    static var historyPanelSearchColorsAndText: String { s("historyPanelSearchColorsAndText") }
-    static var historyPanelSearchColors: String { s("historyPanelSearchColors") }
-    static var historyPanelSearchText: String { s("historyPanelSearchText") }
-    static var historyPanelClearSearch: String { s("historyPanelClearSearch") }
-    static var historyPanelSearchNoResults: String { s("historyPanelSearchNoResults") }
-    static var historyPreviewCopyText: String { s("historyPreviewCopyText") }
-    static var historyPreviewTranslateText: String { s("historyPreviewTranslateText") }
-    static var historyPreviewConvertToQRCode: String { s("historyPreviewConvertToQRCode") }
-    static var historyPreviewQRCodeTooLong: String { s("historyPreviewQRCodeTooLong") }
     static var historyPreviewOriginalText: String { s("historyPreviewOriginalText") }
     static var historyPreviewQRCodeTitle: String { s("historyPreviewQRCodeTitle") }
-    static var historyPanelCopyHint: String { s("historyPanelCopyHint") }
-    static var historyPanelCopyDragHint: String { s("historyPanelCopyDragHint") }
-    static var historyPanelCopyMarkdownLink: String { s("historyPanelCopyMarkdownLink") }
-    static var historyPanelCopyPlainLink: String { s("historyPanelCopyPlainLink") }
-    static var historyPanelEmpty: String { s("historyPanelEmpty") }
-    static var historyPanelShortcutGuide: String { s("historyPanelShortcutGuide") }
-    static var historyPanelShortcutGuideHide: String { s("historyPanelShortcutGuideHide") }
-    static var historyPanelShortcutKeyClick: String { s("historyPanelShortcutKeyClick") }
-    static var historyPanelShortcutKeyDrag: String { s("historyPanelShortcutKeyDrag") }
-    static var historyPanelShortcutKeySpace: String { s("historyPanelShortcutKeySpace") }
-    static var historyPanelShortcutSearch: String { s("historyPanelShortcutSearch") }
-    static var historyPanelShortcutSwitchFilter: String { s("historyPanelShortcutSwitchFilter") }
-    static var historyPanelShortcutToggleSelection: String { s("historyPanelShortcutToggleSelection") }
-    static var historyPanelShortcutRangeSelection: String { s("historyPanelShortcutRangeSelection") }
-    static var historyPanelShortcutSelectAll: String { s("historyPanelShortcutSelectAll") }
-    static var historyPanelShortcutCancel: String { s("historyPanelShortcutCancel") }
-    static var historyPanelShortcutCopyItem: String { s("historyPanelShortcutCopyItem") }
-    static var historyPanelShortcutDragItem: String { s("historyPanelShortcutDragItem") }
-    static var historyPanelShortcutOpenPreview: String { s("historyPanelShortcutOpenPreview") }
-    static var historyPanelShortcutBrowsePreview: String { s("historyPanelShortcutBrowsePreview") }
-    static var historyPanelShortcutClosePreview: String { s("historyPanelShortcutClosePreview") }
-    static var historyPanelShortcutCopyPreview: String { s("historyPanelShortcutCopyPreview") }
-    static var historyPanelShortcutEditImage: String { s("historyPanelShortcutEditImage") }
-    static var historyPanelShortcutPinImage: String { s("historyPanelShortcutPinImage") }
-    static var historyPanelShortcutTranslateText: String { s("historyPanelShortcutTranslateText") }
-    static var historyPanelShortcutQRCode: String { s("historyPanelShortcutQRCode") }
-    static var historyPanelShortcutToggleGuide: String { s("historyPanelShortcutToggleGuide") }
 
     // Cursor chip
     static var dragToScreenshot: String { s("dragToScreenshot") }
@@ -322,7 +163,6 @@ enum L10n {
     }
 
     // Toast
-    static var copiedToClipboard: String { s("copiedToClipboard") }
     static var mergedLongScreenshot: String { s("mergedLongScreenshot") }
     static var autoScrollPermissionNeeded: String { s("autoScrollPermissionNeeded") }
     static var cropLongScreenshotHint: String { s("cropLongScreenshotHint") }
@@ -332,61 +172,29 @@ enum L10n {
     static var clipboardEditExitHint: String { s("clipboardEditExitHint") }
     static var pinEditExitHint: String { s("pinEditExitHint") }
     static var fullScreenEditExitHint: String { s("fullScreenEditExitHint") }
-    static var editSuspendedToast: String { s("editSuspendedToast") }
     static var editSuspendedResumeToast: String { s("editSuspendedResumeToast") }
     static var fullScreenScreenshotFailed: String { s("fullScreenScreenshotFailed") }
-    static var openImageNoImage: String { s("openImageNoImage") }
-    static var selectedImageEditNoImage: String { s("selectedImageEditNoImage") }
-    static var clipboardImageEditNoImage: String { s("clipboardImageEditNoImage") }
     static var mergeEditExitHint: String { s("mergeEditExitHint") }
     static var imageMergeNeedTwoImages: String { s("imageMergeNeedTwoImages") }
     static var imageMergeSomeImagesSkipped: String { s("imageMergeSomeImagesSkipped") }
     static var imageMergeNoClipboardImage: String { s("imageMergeNoClipboardImage") }
     static var imageMergeFailed: String { s("imageMergeFailed") }
     static var imageMergeSaved: String { s("imageMergeSaved") }
-    static func recordingSaved(to path: String) -> String {
-        String(format: s("recordingSaved"), path)
-    }
-    static var recordingCancelled: String { s("recordingCancelled") }
-    static var recordingExportingGIF: String { s("recordingExportingGIF") }
-    static var saveRecording: String { s("saveRecording") }
-    static var saveRecordingPrompt: String { s("saveRecordingPrompt") }
-    static var recordingFormatLabel: String { s("recordingFormatLabel") }
     static var recordingFormatManual: String { s("recordingFormatManual") }
     static var recordingFormatMP4: String { s("recordingFormatMP4") }
     static var recordingFormatGIF: String { s("recordingFormatGIF") }
-    static var recordingFormatChoiceTitle: String { s("recordingFormatChoiceTitle") }
-    static var recordingFormatChoiceMessage: String { s("recordingFormatChoiceMessage") }
 
     // Recording audio
     static var recordingSystemAudioLabel: String { s("recordingSystemAudioLabel") }
     static var recordingSystemAudioHint: String { s("recordingSystemAudioHint") }
     static var recordingMicrophoneLabel: String { s("recordingMicrophoneLabel") }
     static var recordingMicrophoneHint: String { s("recordingMicrophoneHint") }
-    static var recordingMicrophoneDeniedTitle: String { s("recordingMicrophoneDeniedTitle") }
-    static var recordingMicrophoneDeniedMessage: String { s("recordingMicrophoneDeniedMessage") }
-    static var recordingMicrophoneOpenSettings: String { s("recordingMicrophoneOpenSettings") }
-    static var recordingMicrophoneTooltipOn: String { s("recordingMicrophoneTooltipOn") }
-    static var recordingMicrophoneTooltipOff: String { s("recordingMicrophoneTooltipOff") }
-    static var recordingSystemAudioTooltipOn: String { s("recordingSystemAudioTooltipOn") }
-    static var recordingSystemAudioTooltipOff: String { s("recordingSystemAudioTooltipOff") }
     static var recordingMicrophoneDeviceLabel: String { s("recordingMicrophoneDeviceLabel") }
     static var recordingMicrophoneDeviceDefault: String { s("recordingMicrophoneDeviceDefault") }
-    static var recordingMicrophoneDeviceMenuHint: String { s("recordingMicrophoneDeviceMenuHint") }
-    static var recordingSystemAudioChangeFailed: String { s("recordingSystemAudioChangeFailed") }
-    static var recordingMicrophoneStartFailed: String { s("recordingMicrophoneStartFailed") }
 
     // Microphone permission row
-    static var microphonePermission: String { s("microphonePermission") }
-    static var microphoneDescription: String { s("microphoneDescription") }
     static func screenshotSaved(to path: String) -> String {
         String(format: s("screenshotSaved"), path)
-    }
-    static var recordingStop: String { s("recordingStop") }
-    static var recordingPause: String { s("recordingPause") }
-    static var recordingResume: String { s("recordingResume") }
-    static func recordingFailed(_ message: String) -> String {
-        String(format: s("recordingFailed"), message)
     }
     static func screenshotSaveFailed(_ message: String) -> String {
         String(format: s("screenshotSaveFailed"), message)
@@ -433,7 +241,6 @@ enum L10n {
     static var copyQRCodeContent: String { s("copyQRCodeContent") }
 
     // Beautify
-    static var beautify: String { s("beautify") }
     static var beautifyPresetTransparent: String { s("beautifyPresetTransparent") }
     static var beautifyPresetPeachBlue: String { s("beautifyPresetPeachBlue") }
     static var beautifyPresetMintTeal: String { s("beautifyPresetMintTeal") }
@@ -486,15 +293,8 @@ enum L10n {
     static var scrollCaptureManualScroll: String { s("scrollCaptureManualScroll") }
 
     // Language
-    static var languageHeader: String { s("languageHeader") }
 
     // Settings sidebar tabs
-    static var settingsTabGeneral: String { s("settingsTabGeneral") }
-    static var settingsTabShortcuts: String { s("settingsTabShortcuts") }
-    static var settingsTabPermissions: String { s("settingsTabPermissions") }
-    static var settingsTabAbout: String { s("settingsTabAbout") }
-    static var settingsTabToolbar: String { s("settingsTabToolbar") }
-    static var settingsQuit: String { s("settingsQuit") }
 
     // Toolbar settings
     static var toolbarSettingsPrimaryTitle: String { s("toolbarSettingsPrimaryTitle") }
@@ -505,92 +305,20 @@ enum L10n {
     static var toolbarSettingsHiddenHint: String { s("toolbarSettingsHiddenHint") }
     static var toolbarSettingsFootnote: String { s("toolbarSettingsFootnote") }
     static var toolbarSettingsReset: String { s("toolbarSettingsReset") }
-    static var toolbarSettingsCancel: String { s("toolbarSettingsCancel") }
-    static var toolbarSettingsApply: String { s("toolbarSettingsApply") }
 
     // About pane
-    static var aboutTagline: String { s("aboutTagline") }
-    static var aboutLicense: String { s("aboutLicense") }
-    static var aboutSourceCode: String { s("aboutSourceCode") }
-    static var aboutStarOnGitHub: String { s("aboutStarOnGitHub") }
-    static var aboutFeatureRequest: String { s("aboutFeatureRequest") }
-    static var aboutBugReport: String { s("aboutBugReport") }
-    static var aboutUpdateTitle: String { s("aboutUpdateTitle") }
 
     // Error log — About pane
-    static var aboutErrorLog: String { s("aboutErrorLog") }
-    static var aboutErrorLogNoCrash: String { s("aboutErrorLogNoCrash") }
-    static func aboutErrorLogLastCrash(_ date: String) -> String {
-        String(format: s("aboutErrorLogLastCrash"), date)
-    }
-    static var aboutErrorLogCopy: String { s("aboutErrorLogCopy") }
-    static var aboutErrorLogCopied: String { s("aboutErrorLogCopied") }
-    static var aboutErrorLogReveal: String { s("aboutErrorLogReveal") }
-    static var aboutErrorLogRefresh: String { s("aboutErrorLogRefresh") }
-    static var aboutErrorLogClear: String { s("aboutErrorLogClear") }
-    static var aboutErrorLogEmptyBody: String { s("aboutErrorLogEmptyBody") }
 
     // Updates — About pane
-    static var checkForUpdates: String { s("checkForUpdates") }
-    static var updateChecking: String { s("updateChecking") }
-    static var updateUpToDateStatus: String { s("updateUpToDateStatus") }
-    static func updateNewVersionStatus(_ v: String) -> String {
-        String(format: s("updateNewVersionStatus"), v)
-    }
-    static var updateFailedStatus: String { s("updateFailedStatus") }
-    static var updateDownloadButton: String { s("updateDownloadButton") }
-    static var updateRetryButton: String { s("updateRetryButton") }
-    static var updateInstallNowButton: String { s("updateInstallNowButton") }
-    static func updateDownloadingStatus(_ percent: Int) -> String {
-        String(format: s("updateDownloadingStatus"), percent)
-    }
-    static var updateInstallingStatus: String { s("updateInstallingStatus") }
-    static var updateInstallFailedStatus: String { s("updateInstallFailedStatus") }
 
     // Updates — menu bar
-    static var checkForUpdatesMenu: String { s("checkForUpdatesMenu") }
-    static var checkingForUpdatesMenu: String { s("checkingForUpdatesMenu") }
-    static func updateAvailableMenu(_ v: String) -> String {
-        String(format: s("updateAvailableMenu"), v)
-    }
-    static func updateDownloadingMenu(_ percent: Int) -> String {
-        String(format: s("updateDownloadingMenu"), percent)
-    }
-    static var updateInstallingMenu: String { s("updateInstallingMenu") }
-    static var updateInstallFailedMenu: String { s("updateInstallFailedMenu") }
 
     // Updates — progress HUD
-    static var updateCheckingHUD: String { s("updateCheckingHUD") }
-    static func updateDownloadingHUD(_ percent: Int) -> String {
-        String(format: s("updateDownloadingHUD"), percent)
-    }
-    static var updateVerifyingHUD: String { s("updateVerifyingHUD") }
-    static var updateUnzippingHUD: String { s("updateUnzippingHUD") }
-    static var updateInstallingHUD: String { s("updateInstallingHUD") }
 
     // Updates — manual check result alert
-    static func updateAvailableTitle(_ v: String) -> String {
-        String(format: s("updateAvailableTitle"), v)
-    }
-    static var updateAvailableBody: String { s("updateAvailableBody") }
-    static var updateUpToDateTitle: String { s("updateUpToDateTitle") }
-    static func updateUpToDateBody(_ v: String) -> String {
-        String(format: s("updateUpToDateBody"), v)
-    }
-    static var updateFailedTitle: String { s("updateFailedTitle") }
-    static var updateFailedBody: String { s("updateFailedBody") }
-    static var updateInstallFailedTitle: String { s("updateInstallFailedTitle") }
-    static var updateInstallFailedBody: String { s("updateInstallFailedBody") }
-    static var updateOpenPageButton: String { s("updateOpenPageButton") }
-    static var updateSkipButton: String { s("updateSkipButton") }
-    static var updateLaterButton: String { s("updateLaterButton") }
-    static var updateOKButton: String { s("updateOKButton") }
 
     // Quit confirmation dialog
-    static var quitConfirmTitle: String { s("quitConfirmTitle") }
-    static var quitConfirmMessage: String { s("quitConfirmMessage") }
-    static var quitConfirmAction: String { s("quitConfirmAction") }
-    static var quitConfirmCancel: String { s("quitConfirmCancel") }
 
     // Filename rules
     static var filenameRuleTitle: String { s("filenameRuleTitle") }
@@ -605,22 +333,7 @@ enum L10n {
     static var filenameRuleImageLabel: String { s("filenameRuleImageLabel") }
     static var filenameRuleRecordingLabel: String { s("filenameRuleRecordingLabel") }
     static var filenameRuleVariablesLabel: String { s("filenameRuleVariablesLabel") }
-    static var filenameRuleVariableDate: String { s("filenameRuleVariableDate") }
-    static var filenameRuleVariableTime: String { s("filenameRuleVariableTime") }
-    static var filenameRuleVariableDaily: String { s("filenameRuleVariableDaily") }
-    static var filenameRuleVariableRandom: String { s("filenameRuleVariableRandom") }
-    static var filenameRuleVariableSize: String { s("filenameRuleVariableSize") }
-    static func filenameRulePreview(_ value: String) -> String {
-        String(format: s("filenameRulePreview"), value)
-    }
-
-    static func missingField(_ key: String) -> String {
-        String(format: s("missingField"), key)
-    }
-
     // Permissions — status label
-    static var permissionGranted: String { s("permissionGranted") }
-    static var permissionNotGranted: String { s("permissionNotGranted") }
 
     // OCR — result panel
     static var ocrTextHeader: String { s("ocrTextHeader") }
@@ -635,7 +348,6 @@ enum L10n {
 
     // Image Merge workbench
     static var imageMergeWindowTitle: String { s("imageMergeWindowTitle") }
-    static var imageMergeSources: String { s("imageMergeSources") }
     static var imageMergeAddFiles: String { s("imageMergeAddFiles") }
     static var imageMergeAddFromClipboard: String { s("imageMergeAddFromClipboard") }
     static var imageMergeImageList: String { s("imageMergeImageList") }
@@ -651,7 +363,6 @@ enum L10n {
     static var imageMergeBackground: String { s("imageMergeBackground") }
     static var imageMergeTransparent: String { s("imageMergeTransparent") }
     static var imageMergeSolid: String { s("imageMergeSolid") }
-    static var imageMergeOutput: String { s("imageMergeOutput") }
     static var imageMergeCopy: String { s("imageMergeCopy") }
     static var imageMergeSave: String { s("imageMergeSave") }
     static var imageMergeContinueEditing: String { s("imageMergeContinueEditing") }
