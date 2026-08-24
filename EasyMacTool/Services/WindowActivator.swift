@@ -102,6 +102,25 @@ final class WindowActivator {
         init(_ element: AXUIElement) { self.element = element }
     }
 
+    /// AX 执行调度器（崩溃回归修复 2026-08-24 15:05/15:33）：
+    /// `AXUIElementSetAttributeValue` 对**本进程**的窗口不走 Mach IPC
+    /// 而是进程内短路——属性写入会同步执行 AppKit UI 代码
+    /// （kAXMainAttribute → makeKeyAndOrderFront → NSWMWindowCoordinator）。
+    /// P1-32 把 AX 调用移到后台线程后，切换器选中本 app 自己的窗口时
+    /// makeKeyAndOrderFront 在后台线程执行，违反 AppKit 主线程约束，
+    /// EXC_BREAKPOINT 崩溃。远程进程的窗口走跨进程 IPC（目标 app 在
+    /// 自己的主线程执行 UI），后台调用安全且保留 P1-32 的卡顿收益。
+    /// 因此：本进程 pid → 主线程执行；远程 pid → Task.detached 后台执行。
+    private nonisolated static func runAX<T: Sendable>(
+        pid: pid_t,
+        _ body: @escaping @Sendable () -> T?
+    ) async -> T? {
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            return await MainActor.run { body() }
+        }
+        return await Task.detached(priority: .userInitiated) { body() }.value
+    }
+
     /// 后台解析目标窗口；可选连带 deminimize（写 AXMinimized=false）。
     /// 返回 nil 表示未找到，调用方按原语义降级/报错。
     @discardableResult
@@ -109,41 +128,43 @@ final class WindowActivator {
         _ target: AXTarget,
         deminimize: Bool = false
     ) async -> AXElementBox? {
-        await Task.detached(priority: .userInitiated) {
+        await runAX(pid: target.pid) {
             let axApp = AXUIElementCreateApplication(target.pid)
             guard let window = findAXWindow(axApp, matching: target) else { return nil }
             if deminimize {
                 AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
             return AXElementBox(window)
-        }.value
+        }
     }
 
     /// 后台解析并 focus 一次（focus 重试路径复用）。
     @discardableResult
     private nonisolated static func resolveAndFocus(_ target: AXTarget) async -> Bool {
-        await Task.detached(priority: .userInitiated) {
+        await runAX(pid: target.pid) {
             let axApp = AXUIElementCreateApplication(target.pid)
             guard let window = findAXWindow(axApp, matching: target) else { return false }
             focus(window: window, pid: target.pid)
             return true
-        }.value
+        } ?? false
     }
 
     private nonisolated static func focusOnBackground(_ box: AXElementBox, pid: pid_t) async {
-        await Task.detached(priority: .userInitiated) {
+        _ = await runAX(pid: pid) {
             focus(window: box.element, pid: pid)
-        }.value
+            return true
+        }
     }
 
-    private nonisolated static func deminimizeIfMinimized(_ box: AXElementBox) async {
-        await Task.detached(priority: .userInitiated) {
+    private nonisolated static func deminimizeIfMinimized(_ box: AXElementBox, pid: pid_t) async {
+        _ = await runAX(pid: pid) {
             var isMinimizedRef: CFTypeRef?
             AXUIElementCopyAttributeValue(box.element, kAXMinimizedAttribute as CFString, &isMinimizedRef)
             if (isMinimizedRef as? NSNumber)?.boolValue == true {
                 AXUIElementSetAttributeValue(box.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
-        }.value
+            return true
+        }
     }
 
     // MARK: - Activation
@@ -226,7 +247,7 @@ final class WindowActivator {
         if let resolvedWindow {
             box = resolvedWindow
             if deminimizeIfMinimized {
-                await Self.deminimizeIfMinimized(resolvedWindow)
+                await Self.deminimizeIfMinimized(resolvedWindow, pid: target.pid)
             }
         } else {
             box = await Self.resolveWindow(target)
@@ -334,10 +355,11 @@ final class WindowActivator {
 
     /// Toggles fullscreen using the window's AX fullscreen button.
     /// - Returns: true when the button was found and the press succeeded.
-    /// - Note: P1-32 改为 async——AX 解析 + 读写 AXFullScreen 在后台执行。
+    /// - Note: P1-32 改为 async——AX 解析 + 读写 AXFullScreen 在后台执行
+    ///   （本进程窗口经 runAX 调度回主线程）。
     func toggleFullscreen(_ item: WindowItem) async -> Bool {
         let target = AXTarget(item)
-        return await Task.detached(priority: .userInitiated) {
+        return await Self.runAX(pid: target.pid) {
             let axApp = AXUIElementCreateApplication(target.pid)
             guard let window = Self.findAXWindow(axApp, matching: target, allowFrameFallback: true) else { return false }
             var fullscreenRef: CFTypeRef?
@@ -351,18 +373,18 @@ final class WindowActivator {
                 isFullscreen ? kCFBooleanFalse : kCFBooleanTrue
             )
             return readResult == .success && writeResult == .success
-        }.value
+        } ?? false
     }
 
     /// 后台解析窗口并按下指定 AX 按钮。attribute 以 String 传递（CFString
     /// 未声明 Sendable，跨隔离捕获需值类型）。
     private func pressWindowButton(_ item: WindowItem, attribute: String) async -> Bool {
         let target = AXTarget(item)
-        return await Task.detached(priority: .userInitiated) {
+        return await Self.runAX(pid: target.pid) {
             let axApp = AXUIElementCreateApplication(target.pid)
             guard let window = Self.findAXWindow(axApp, matching: target, allowFrameFallback: true) else { return false }
             return Self.pressButton(window, attribute: attribute as CFString)
-        }.value
+        } ?? false
     }
 
     // MARK: - AX helpers（nonisolated：AXUIElement 线程安全，任意线程可调）
