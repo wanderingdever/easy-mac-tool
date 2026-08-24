@@ -12,7 +12,6 @@ struct SettingsRootView: View {
         case clipboard = "剪切板"
         case capture = "截图录屏"
         case systemMonitor = "系统监控"
-        case uninstaller = "卸载器"
         case permissions = "权限"
         case about = "关于"
         var id: String { rawValue }
@@ -115,8 +114,6 @@ struct SettingsRootView: View {
             CaptureSettingsView()
         case .systemMonitor:
             SystemMonitorSettingsView()
-        case .uninstaller:
-            UninstallerSettingsView()
         case .permissions:
             PermissionsSettingsView()
         case .about:
@@ -131,7 +128,6 @@ struct SettingsRootView: View {
         case .clipboard: return "list.clipboard"
         case .capture: return "camera.viewfinder"
         case .systemMonitor: return "gauge"
-        case .uninstaller: return "trash"
         case .permissions: return "shield"
         case .about: return "info"
         }
