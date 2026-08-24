@@ -333,8 +333,13 @@ private final class CleanupService: NSObject, PrivilegedCleanupService {
 final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener,
                   shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        // Require the connecting client to be the main app signed with the
+        // team's Developer ID (subject.OU = P6CRPNUN2U), matching the
+        // SMPrivilegedExecutables requirement in the launchd plist. Anchoring
+        // the certificate prevents any local process with an ad-hoc signature
+        // declaring the same identifier from connecting to this root daemon.
         guard (try? newConnection.setCodeSigningRequirement(
-            "identifier \"com.easy.EasyMacTool\""
+            "identifier \"com.easy.EasyMacTool\" and certificate leaf[subject.OU] = P6CRPNUN2U"
         )) != nil else {
             return false
         }

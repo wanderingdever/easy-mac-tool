@@ -5,10 +5,14 @@ nonisolated enum PrivilegedCleanupWire {
     static let protocolVersion = 1
     static let machServiceName = "com.easy.EasyMacTool.PrivilegedCleanup"
     static let daemonPlistName = "com.easy.EasyMacTool.PrivilegedHelper.plist"
-    // The helper rejects every XPC client whose code-signing identifier does
-    // not match the main application. Path and identity checks remain required
-    // as a second, independent authorization boundary.
-    static let clientCodeSigningRequirement = "identifier \"com.easy.EasyMacTool\""
+    // The helper rejects every XPC client whose code-signing identity does not
+    // match the main application AND carry the team's Developer ID leaf
+    // certificate (subject.OU = P6CRPNUN2U), matching the SMPrivilegedExecutables
+    // requirement in the launchd plist. Anchoring the certificate closes the
+    // gap where any local process with an ad-hoc signature declaring the same
+    // identifier could connect to the root daemon. Path and identity checks
+    // remain as a second, independent authorization boundary.
+    static let clientCodeSigningRequirement = "identifier \"com.easy.EasyMacTool\" and certificate leaf[subject.OU] = P6CRPNUN2U"
 
     struct Identity: Codable, Equatable, Sendable {
         let device: UInt64
