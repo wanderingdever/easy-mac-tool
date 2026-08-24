@@ -55,6 +55,12 @@ enum ImageMergeRenderer {
         let layout = layout(for: document)
         let width = max(1, Int(ceil(layout.canvasSize.width)))
         let height = max(1, Int(ceil(layout.canvasSize.height)))
+        // 像素总量上限保护：超大合并（如 10 张 6000×4000 竖排 ≈ 2.4 亿像素，
+        // 单位图 ≈ 960MB）会冻结主线程甚至分配失败被系统终止。超过 4 亿
+        // 像素直接返回 nil，由调用方 toast 提示（P0-10）。用除法比较避免
+        // width*height 溢出 Int。
+        let maxPixels = 400_000_000
+        guard height > 0, width <= maxPixels / height else { return nil }
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: width,

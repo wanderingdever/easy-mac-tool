@@ -501,7 +501,8 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = defaultFilename()
         panel.canCreateDirectories = true
-        panel.beginSheetModal(for: window!) { response in
+        guard let window = window else { return }
+        panel.beginSheetModal(for: window) { response in
             guard response == .OK, let url = panel.url else { return }
             guard let data = image.pngDataPreservingBacking() else {
                 ToastWindow.show(message: L10n.imageMergeFailed)
