@@ -129,6 +129,15 @@ nonisolated final class AutoScroller: @unchecked Sendable {
             }
 
             if stallCount >= stallThreshold {
+                // 关键修复：先拆除 input blocker（event tap），再回调
+                // onFinished。否则当 onFinished 的 guard 失败（编辑器已
+                // 释放或 isScrollCapturing 已翻转）时，stop() 永不被调用
+                // → tap 残留主 runloop → 回调 takeUnretainedValue 访问已
+                // 释放实例致崩溃；残留 tap 还吞掉全系统 keyDown
+                // （handleTappedEvent 的 .keyDown 分支 return nil），用户
+                // 键盘全局失灵只能强制登出。onFinished 此后仅负责 UI 收尾，
+                // 不再承担 tap 生命周期管理。
+                removeInputBlockerOnMain()
                 if !cancelled {
                     Task { @MainActor in onFinished() }
                 }
@@ -266,9 +275,26 @@ nonisolated final class AutoScroller: @unchecked Sendable {
     }
 
     deinit {
-        if let eventTap {
-            CGEvent.tapEnable(tap: eventTap, enable: false)
-            CFMachPortInvalidate(eventTap)
+        // 防御性兜底：正常路径下 runLoop 自然结束或 stop() 已通过
+        // removeInputBlockerOnMain 拆过 tap；此处仅覆盖异常早释放场景。
+        // CFMachPortInvalidate 一旦返回，tap 回调不会再触发，故可放心
+        // 异步派发 remove runloop source，无悬垂 takeUnretainedValue 风险。
+        // deinit 可能在任意线程执行；CFMachPort/CFRunLoop API 非线程安全，
+        // 故 source 的移除按线程同步或派发到主线程。
+        let tap = eventTap
+        let source = runLoopSource
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let source {
+            if Thread.isMainThread {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            } else {
+                DispatchQueue.main.async {
+                    CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+                }
+            }
         }
     }
 }
