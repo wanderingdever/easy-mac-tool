@@ -2,7 +2,9 @@ import AppKit
 import CoreGraphics
 import ImageIO
 
-enum BeautifyRenderer {
+/// 渲染管线为纯 CG/位图绘制，标记 nonisolated 供后台合成线程调用；
+/// 壁纸查询接口因使用 NSWorkspace 保持 @MainActor。
+nonisolated enum BeautifyRenderer {
     // MARK: - Layout constants
 
     static let paddingRatio: CGFloat = 0.10
@@ -65,32 +67,26 @@ enum BeautifyRenderer {
     private static let wallpaperMaxEdge: CGFloat = 2560
 
     /// Decoded + downscaled wallpaper bitmaps, keyed by source file path.
-    private static var wallpaperCache: [String: NSImage] = [:]
-    private static var wallpaperLoadCallbacks: [String: [(NSImage?) -> Void]] = [:]
+    /// Access serialized by `wallpaperCacheLock`（nonisolated(unsafe) 声明）。
+    private struct WallpaperCacheEntry {
+        let image: NSImage
+        let modificationDate: Date?
+    }
+    private nonisolated(unsafe) static var wallpaperCache: [String: WallpaperCacheEntry] = [:]
+    /// P1-22(1): LRU 访问序 + 上限（每条 ~2560px 位图）。轮换壁纸后旧
+    /// 壁纸不再常驻。
+    private nonisolated(unsafe) static var wallpaperAccessOrder: [String] = []
+    private static let wallpaperCacheLimit = 4
+    private nonisolated(unsafe) static var wallpaperLoadCallbacks: [String: [(NSImage?) -> Void]] = [:]
     private static let wallpaperCacheLock = NSLock()
     private static let wallpaperDecodeQueue = DispatchQueue(
         label: "EasyMacTool.beautify.wallpaper.decode",
         qos: .userInitiated
     )
 
-    /// Loads the desktop wallpaper image for the given screen.
-    ///
-    /// The desktop image returned by `desktopImageURL` can be a dynamic HEIC
-    /// containing many full-resolution frames. Decoding that synchronously —
-    /// and re-decoding it on every swatch/preview redraw, since nothing was
-    /// cached — froze the editor for several seconds on machines using the
-    /// default macOS dynamic wallpaper. We instead decode a single downscaled
-    /// thumbnail once (ImageIO never expands the full-size image) and cache it.
-    static func wallpaperImage(for screen: NSScreen) -> NSImage? {
-        guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else {
-            return nil
-        }
-        return cachedOrLoadWallpaper(url: url)
-    }
-
     /// Asynchronously loads the desktop wallpaper image for the given screen.
     /// Completion is always delivered on the main queue.
-    static func loadWallpaperImage(for screen: NSScreen, completion: @escaping (NSImage?) -> Void) {
+    @MainActor static func loadWallpaperImage(for screen: NSScreen, completion: @escaping (NSImage?) -> Void) {
         guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else {
             DispatchQueue.main.async {
                 completion(nil)
@@ -134,28 +130,49 @@ enum BeautifyRenderer {
         }
     }
 
-    private static func cachedOrLoadWallpaper(url: URL) -> NSImage? {
-        if let cached = cachedWallpaper(url: url) {
-            return cached
-        }
-
-        guard let image = downscaledWallpaper(url: url) else { return nil }
-        storeWallpaper(image, url: url)
-        return image
+    private static func wallpaperModificationDate(_ url: URL) -> Date? {
+        try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 
     private static func cachedWallpaper(url: URL) -> NSImage? {
         let key = url.path
         wallpaperCacheLock.lock()
-        let cached = wallpaperCache[key]
-        wallpaperCacheLock.unlock()
-        return cached
+        defer { wallpaperCacheLock.unlock() }
+        guard let entry = wallpaperCache[key] else { return nil }
+        // P1-22(1): 无系统壁纸更换通知（SDK 无 desktopImageChanged 事件），
+        // 以文件 mtime 变化判定壁纸更换——命中但 mtime 不符的条目失效。
+        if let current = wallpaperModificationDate(url),
+           let cached = entry.modificationDate,
+           current != cached {
+            wallpaperCache[key] = nil
+            wallpaperAccessOrder.removeAll { $0 == key }
+            return nil
+        }
+        touchWallpaperAccessOrderLocked(key)
+        return entry.image
     }
 
     private static func storeWallpaper(_ image: NSImage, url: URL) {
+        let key = url.path
+        let entry = WallpaperCacheEntry(
+            image: image,
+            modificationDate: wallpaperModificationDate(url)
+        )
         wallpaperCacheLock.lock()
-        wallpaperCache[url.path] = image
+        wallpaperCache[key] = entry
+        touchWallpaperAccessOrderLocked(key)
+        // P1-22(1): LRU 上限淘汰。
+        while wallpaperAccessOrder.count > wallpaperCacheLimit {
+            let evicted = wallpaperAccessOrder.removeFirst()
+            wallpaperCache[evicted] = nil
+        }
         wallpaperCacheLock.unlock()
+    }
+
+    /// LRU 触碰（须持锁）。
+    private static func touchWallpaperAccessOrderLocked(_ key: String) {
+        wallpaperAccessOrder.removeAll { $0 == key }
+        wallpaperAccessOrder.append(key)
     }
 
     /// Decodes only the primary frame of `url`, downscaled so the longest edge
@@ -372,31 +389,37 @@ enum BeautifyRenderer {
         let pixelsWide = Int((outer.width * innerPixelScale).rounded())
         let pixelsHigh = Int((outer.height * innerPixelScale).rounded())
 
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pixelsWide,
-            pixelsHigh: pixelsHigh,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
+        // P2: 位图色彩空间跟随源图（原固定 .deviceRGB，Display P3 截图
+        // 的美化导出被压到 sRGB 褪色）；NSBitmapImageRep 的 init 仅接受
+        // NSColorSpaceName（无 displayP3），改用 CGBitmapContext。用户
+        // 空间按"点"构建（scaleBy 像素/点比），绘制代码坐标语义不变。
+        let colorSpace: CGColorSpace = {
+            if
+                let cg = innerImage.cgImagePreservingBacking(),
+                let cs = cg.colorSpace,
+                cs.model == .rgb
+            {
+                return cs
+            }
+            return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }()
+        guard let cg = CGContext(
+            data: nil,
+            width: pixelsWide,
+            height: pixelsHigh,
+            bitsPerComponent: 8,
             bytesPerRow: 0,
-            bitsPerPixel: 32
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return innerImage
         }
-        rep.size = outer
-
-        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
-            return innerImage
-        }
+        cg.scaleBy(x: innerPixelScale, y: innerPixelScale)
+        let ctx = NSGraphicsContext(cgContext: cg, flipped: false)
 
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = ctx
         ctx.imageInterpolation = .high
-
-        let cg = ctx.cgContext
 
         // 1. Background — transparent presets keep pure alpha (no desktop,
         // no wallpaper, no gradient). Checkerboard is preview-only.
@@ -453,8 +476,7 @@ enum BeautifyRenderer {
 
         NSGraphicsContext.restoreGraphicsState()
 
-        let image = NSImage(size: outer)
-        image.addRepresentation(rep)
-        return image
+        guard let composed = cg.makeImage() else { return innerImage }
+        return NSImage(cgImage: composed, size: outer)
     }
 }

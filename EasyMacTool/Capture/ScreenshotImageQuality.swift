@@ -27,6 +27,12 @@ enum ScreenshotImageQuality: String, CaseIterable {
         }
     }
 
+    /// fileExtension 的单段规范形式（"compressed.png" → "png"），
+    /// 供 NSSavePanel allowedContentTypes 等只接受单一扩展名的 API 使用。
+    var canonicalFileExtension: String {
+        fileExtension.split(separator: ".").last.map(String.init) ?? "png"
+    }
+
     var contentType: String {
         "image/png"
     }

@@ -121,14 +121,18 @@ final class WindowEnumerator {
         // .optionOnScreenOnly + .optionAll 调用，减少跨进程 IPC。
         // 保留层级 [0, 8]（normal/floating/modalPanel——含设置类面板），
         // 排除 ≥19 的 utility/dock/menubar/status/popup 层。
-        let (layerMap, onscreenWindowIDs) = windowLayerAndOnscreenMaps()
+        // P1-31: CGWindowList 与 SkyLight 私有 XPC 均为同步 IPC，窗口多时
+        // 主线程 2-3 次 WindowServer 往返。移后台与 AX 预取同批（值类型返回）。
+        let windowIDs = content.windows.map(\.windowID)
+        let (layerMap, onscreenWindowIDs, visibleSpaceIDs, windowSpaceIDs) = await Task.detached(priority: .userInitiated) {
+            let (layerMap, onscreenIDs) = Self.windowLayerAndOnscreenMaps()
+            let visibleSpaceIDs = SkyLightSpaces.visibleSpaceIDs()
+            let windowSpaceIDs = SkyLightSpaces.spaceIDs(forWindowIDs: windowIDs)
+            return (layerMap, onscreenIDs, visibleSpaceIDs, windowSpaceIDs)
+        }.value
         Self.logger.debug("windowLayerMap: \(layerMap.count) entries, onscreen: \(onscreenWindowIDs.count)")
 
         // SkyLight 可用时读取精确的当前 Space 与每窗口 Space 成员关系。
-        let visibleSpaceIDs = SkyLightSpaces.visibleSpaceIDs()
-        let windowSpaceIDs = SkyLightSpaces.spaceIDs(
-            forWindowIDs: content.windows.map(\.windowID)
-        )
         var spaceMap: [CGWindowID: Set<UInt64>] = [:]
         for (index, window) in content.windows.enumerated() {
             spaceMap[window.windowID] = index < windowSpaceIDs.count
@@ -406,6 +410,17 @@ final class WindowEnumerator {
                     // SC 未返回（不在 addedWindowIDs）且不在屏幕上
                     // （CGWindowList 无此 ID 或 onscreen == false）→ 确为离屏窗口，
                     // 归为 .hidden 而非直接跳过，保证隐藏 app 的窗口仍可显示。
+                    //
+                    // P2: 其他 Space 的窗口（全屏 Space 2 等）同样满足上述条件，
+                    // 但语义不是 hidden——SkyLight spaceMap 显示它注册在非当前
+                    // 可见 Space 时跳过，不再误标 .hidden。spaceMap 缺失
+                    // （SkyLight 不可用）时维持原兜底行为。
+                    if !visibleSpaceIDs.isEmpty,
+                       let windowSpaces = spaceMap[wid],
+                       !windowSpaces.isEmpty,
+                       windowSpaces.intersection(visibleSpaceIDs).isEmpty {
+                        continue
+                    }
                     windowState = .hidden
                 } else {
                     // AX 返回的窗口既不是 minimized 也不是 hidden——可能是 visible
@@ -565,7 +580,9 @@ final class WindowEnumerator {
     /// 调用方保留 layer [0, 8]：0 = 普通文档窗口，3 = 浮动面板（设置/工具面板），
     /// 8 = 模态面板（设置/对话框）——与 Mission Control 可见范围一致；
     /// ≥19 为 utility/dock/menubar/status/popup 层，被过滤。
-    private func windowLayerAndOnscreenMaps() -> (layerMap: [CGWindowID: Int], onscreenIDs: Set<CGWindowID>) {
+    /// P1-31: 纯 CGWindowList 解析（无实例状态），标 nonisolated static 供
+    /// Task.detached 后台执行，避免同步 IPC 阻塞主线程。
+    nonisolated private static func windowLayerAndOnscreenMaps() -> (layerMap: [CGWindowID: Int], onscreenIDs: Set<CGWindowID>) {
         guard let array = CGWindowListCopyWindowInfo(
             [.optionAll, .excludeDesktopElements],
             kCGNullWindowID

@@ -18,8 +18,27 @@ final class RecordingController {
 
     var isActive: Bool { isRecording }
 
+    /// P1-21(1): 清理上次会话遗留的临时录制文件（进程被强杀/崩溃时
+    /// moveItem 前的 tmp 残留）。启动时调用一次。
+    static func purgeOrphanedTemporaryRecordings() {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: tmp,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        for url in entries where url.lastPathComponent.hasPrefix("EasyMacTool-recording-") {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     func start(rect: NSRect, screen: NSScreen) {
-        guard !isRecording else { return }
+        guard !isRecording else {
+            // P2: 原静默 return——重复触发录屏入口时无任何反馈。录屏中
+            // 不弹 toast（会被录进画面），以提示音 + 日志告知。
+            Self.logger.warning("start ignored: recording already active")
+            NSSound.beep()
+            return
+        }
         isRecording = true
         isPaused = false
 
@@ -142,6 +161,8 @@ final class RecordingController {
                 NSWorkspace.shared.activateFileViewerSelecting([destination])
             }
         } catch {
+            // P1-21(1): 落盘失败时清理临时录制文件（原残留 tmp 直至重启）。
+            try? FileManager.default.removeItem(at: sourceURL)
             NSSound.beep()
         }
     }
@@ -165,6 +186,8 @@ final class RecordingController {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
                 } catch {
+                    // P1-21(1): 保存失败时清理临时录制文件（原残留 tmp 直至重启）。
+                    try? FileManager.default.removeItem(at: sourceURL)
                     NSSound.beep()
                 }
             } else {

@@ -15,6 +15,13 @@ final class GIFEncoder {
     private var inputFrameCount = 0
     private var frameCount = 0
     private let lock = NSLock()
+    /// P1-21(2): 复用的 owned 位图上下文（原每帧新建全尺寸上下文并拷贝，
+    /// 4K 帧每帧 ~33MB 分配）。pixelBuffer 尺寸变化时按新尺寸重建。
+    private var ownedContext: CGContext?
+    private var ownedContextInputSize = CGSize.zero
+    /// P1-21(2): 输出尺寸上限（长边像素）。GIF 调色板压缩下高分辨率
+    /// 无画质收益，徒增上下文内存与编码耗时。
+    private static let maxPixelSize: CGFloat = 1000
 
     init(url: URL, fps: Int, sourceFPS: Int) {
         self.url = url
@@ -83,17 +90,37 @@ final class GIFEncoder {
             return
         }
 
-        guard let ownedContext = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else { return }
-        ownedContext.draw(sourceImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let ownedImage = ownedContext.makeImage() else { return }
+        // P1-21(2): owned 上下文复用 + 首帧确定输出尺寸（长边 ≤
+        // maxPixelSize）。原实现每帧新建全尺寸 ownedContext 并整体拷贝。
+        if ownedContext == nil
+            || ownedContextInputSize.width != CGFloat(width)
+            || ownedContextInputSize.height != CGFloat(height)
+        {
+            ownedContextInputSize = CGSize(width: width, height: height)
+            let longestSide = max(width, height)
+            let scale = CGFloat(longestSide) > Self.maxPixelSize
+                ? Self.maxPixelSize / CGFloat(longestSide)
+                : 1
+            let outputWidth = max(1, Int((CGFloat(width) * scale).rounded()))
+            let outputHeight = max(1, Int((CGFloat(height) * scale).rounded()))
+            ownedContext = CGContext(
+                data: nil,
+                width: outputWidth,
+                height: outputHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: outputWidth * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+        }
+        guard let context = ownedContext else { return }
+        context.clear(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        context.interpolationQuality = .medium
+        context.draw(
+            sourceImage,
+            in: CGRect(x: 0, y: 0, width: context.width, height: context.height)
+        )
+        guard let ownedImage = context.makeImage() else { return }
 
         CGImageDestinationAddImage(destination, ownedImage, frameProperties as CFDictionary)
         frameCount += 1

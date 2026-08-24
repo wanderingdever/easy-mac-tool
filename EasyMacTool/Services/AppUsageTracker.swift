@@ -299,6 +299,11 @@ final class AppUsageTracker {
         let generation = windowFocusGeneration
         pendingFocusReads[pid]?.cancel()
         pendingFocusReads[pid] = Task { @MainActor [weak self] in
+            // P2: defer 统一移除——原先仅成功路径清理，读取失败/代次失效/
+            // 前台已切换等提前 return 时已完成的 Task 引用滞留字典，直到
+            // 同 pid 下次事件才被覆盖。残留条目不会造成误写（下方 generation
+            // 守卫保证过期任务不落 MRU）。
+            defer { self?.pendingFocusReads.removeValue(forKey: pid) }
             // Chrome emits notifications in a burst while switching profiles.
             // Read after the burst so MRU records the final window.
             try? await Task.sleep(nanoseconds: 60_000_000)
@@ -311,7 +316,6 @@ final class AppUsageTracker {
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   let windowID else { return }
             self.recordFocusedWindow(windowID, pid: pid)
-            self.pendingFocusReads.removeValue(forKey: pid)
         }
     }
 

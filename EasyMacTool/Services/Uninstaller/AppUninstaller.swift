@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Darwin
+import os
 
 /// Finds the files an app leaves around — caches, preferences, logs, support
 /// folders, containers — and moves the ones the user picks to the Trash, then
@@ -8,6 +9,8 @@ import Darwin
 /// an unrecoverable delete.
 final class AppUninstaller: ObservableObject {
     static let shared = AppUninstaller()
+
+    private static let logger = Logger(subsystem: "com.easymactool", category: "AppUninstaller")
 
     enum Phase: Equatable {
         case empty
@@ -395,11 +398,28 @@ final class AppUninstaller: ObservableObject {
                          label: launchItem.label,
                          launchKind: String(describing: launchItem.kind))
         }
+        // P1-37(2): helper 硬限 bundleIDs ≤ 128，超出时整个请求被安全校验
+        // 拒绝（全部管理员清理项都不执行）。客户端截断至 128——嵌套
+        // bundle 极多的 app（>128 个 helper/插件）宁可少清几个附属目录，
+        // 也不能让整个清理被拒。主 bundleID 必须保留（helper 校验
+        // bundleIDs.contains(bundleID)）。被截断 ID 对应的清理项会在
+        // helper 侧校验失败并逐项报错，属可接受的降级。
+        let maxHelperBundleIDs = 128
+        var requestBundleIDs = relatedBundleIDs.sorted()
+        if requestBundleIDs.count > maxHelperBundleIDs {
+            let primary = target?.bundleID ?? ""
+            requestBundleIDs.removeAll { $0 == primary }
+            requestBundleIDs = Array(requestBundleIDs.prefix(maxHelperBundleIDs - 1))
+            requestBundleIDs.append(primary)
+            requestBundleIDs.sort()
+            Self.logger.warning("嵌套 bundleID 超出 helper 上限（\(self.relatedBundleIDs.count) > \(maxHelperBundleIDs)），已截断至 \(requestBundleIDs.count) 个")
+        }
+
         let request = PrivilegedCleanupWire.Request(
             version: PrivilegedCleanupWire.protocolVersion,
             appPath: plan.targetURL.standardizedFileURL.path,
             bundleID: target?.bundleID ?? "",
-            bundleIDs: relatedBundleIDs.sorted(),
+            bundleIDs: requestBundleIDs,
             uid: UInt32(getuid()),
             items: protected.map { item in
                 .init(path: item.url.standardizedFileURL.path,

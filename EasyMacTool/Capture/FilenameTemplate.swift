@@ -200,10 +200,24 @@ enum FilenameTemplate {
         return CGSize(width: cgImage.width, height: cgImage.height)
     }
 
+    /// P2: 按格式串缓存 DateFormatter——原先每个日期 token 都新建一个
+    /// （formatter 创建含 ICU 规则解析，成本高），单次模板渲染可创建
+    /// 6+ 个。格式集合固定（yyyyMMdd/yyMMdd/HHmmss/yyyy/yy/MM/dd/
+    /// HH/mm/ss），缓存规模有界；FilenameTemplate 为 MainActor 隔离，
+    /// 无并发访问。
+    private static var formatterCache: [String: DateFormatter] = [:]
+
     private static func formatted(_ date: Date, _ format: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = format
+        let formatter: DateFormatter
+        if let cached = formatterCache[format] {
+            formatter = cached
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: "en_US_POSIX")
+            created.dateFormat = format
+            formatterCache[format] = created
+            formatter = created
+        }
         return formatter.string(from: date)
     }
 

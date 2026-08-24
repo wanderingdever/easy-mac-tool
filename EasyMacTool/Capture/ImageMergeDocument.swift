@@ -1,13 +1,15 @@
 import AppKit
 import UniformTypeIdentifiers
 
-enum ImageMergeTemplate: Int, CaseIterable {
+// 合并的值类型输入整体 nonisolated：纯数据（UUID/String/NSImage/几何值），
+// 后台渲染线程（ImageMergeRenderer.render(snapshot:)）直接消费。
+nonisolated enum ImageMergeTemplate: Int, CaseIterable {
     case horizontal
     case vertical
     case grid
     case longStitch
 
-    var title: String {
+    @MainActor var title: String {
         switch self {
         case .horizontal: return L10n.imageMergeTemplateHorizontal
         case .vertical: return L10n.imageMergeTemplateVertical
@@ -17,12 +19,12 @@ enum ImageMergeTemplate: Int, CaseIterable {
     }
 }
 
-enum ImageMergeBackground {
+nonisolated enum ImageMergeBackground {
     case transparent
     case solid(NSColor)
 }
 
-struct ImageMergeItem {
+nonisolated struct ImageMergeItem {
     let id: UUID
     let displayName: String
     let image: NSImage
@@ -38,6 +40,17 @@ struct ImageMergeItem {
         offset = .zero
         scale = 1.0
     }
+}
+
+/// 渲染快照：值拷贝全部渲染输入（NSImage 引用共享，快照后主线程
+/// 不再改动绘制用法），供后台渲染线程独占消费。
+nonisolated struct ImageMergeRenderSnapshot: @unchecked Sendable {
+    let items: [ImageMergeItem]
+    let template: ImageMergeTemplate
+    let spacing: CGFloat
+    let margin: CGFloat
+    let background: ImageMergeBackground
+    let cornerRadius: CGFloat
 }
 
 final class ImageMergeDocument {
@@ -67,6 +80,18 @@ final class ImageMergeDocument {
 
     var canOutput: Bool {
         items.count >= 2
+    }
+
+    /// 主线程调用：生成后台渲染所需的不可变值快照。
+    func renderSnapshot() -> ImageMergeRenderSnapshot {
+        ImageMergeRenderSnapshot(
+            items: items,
+            template: template,
+            spacing: spacing,
+            margin: margin,
+            background: background,
+            cornerRadius: cornerRadius
+        )
     }
 
     func append(_ newItems: [ImageMergeItem]) {
@@ -130,7 +155,9 @@ final class ImageMergeDocument {
         items.insert(item, at: targetIndex)
     }
 
-    static func loadItems(from urls: [URL]) -> (items: [ImageMergeItem], failedCount: Int) {
+    /// P1-26: 读盘 + 解码纯文件操作，标 nonisolated 供调用方后台执行
+    /// （原主线程逐个同步解码多张大图卡 UI）。
+    nonisolated static func loadItems(from urls: [URL]) -> (items: [ImageMergeItem], failedCount: Int) {
         var loaded: [ImageMergeItem] = []
         var failed = 0
 
@@ -183,13 +210,13 @@ final class ImageMergeDocument {
         )
     }
 
-    private static func isImageFile(_ url: URL) -> Bool {
+    nonisolated private static func isImageFile(_ url: URL) -> Bool {
         let values = try? url.resourceValues(forKeys: [.contentTypeKey])
         guard let type = values?.contentType else { return false }
         return type.conforms(to: .image)
     }
 
-    private static func image(from data: Data) -> NSImage? {
+    nonisolated private static func image(from data: Data) -> NSImage? {
         if let rep = NSBitmapImageRep(data: data) {
             let size = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh)
             guard size.width > 0, size.height > 0 else { return nil }
@@ -203,7 +230,7 @@ final class ImageMergeDocument {
         return normalizedImage(source)
     }
 
-    private static func normalizedImage(_ source: NSImage) -> NSImage? {
+    nonisolated private static func normalizedImage(_ source: NSImage) -> NSImage? {
         guard let cgImage = source.cgImagePreservingBacking() else { return nil }
         let size = NSSize(width: cgImage.width, height: cgImage.height)
         guard size.width > 0, size.height > 0 else { return nil }

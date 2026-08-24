@@ -4,6 +4,10 @@ final class ColorPickerRunner {
     static let shared = ColorPickerRunner()
 
     private var activeColorSampler: NSColorSampler?
+    /// P2: cancel() 主动结束时待触发的完成回调。原实现只注入 ESC 期望
+    /// 系统取色 UI 自行结束——ESC 被其他事件监听消费或注入失败时
+    /// onFinished 永不回调，调用方状态永久悬挂。
+    private var pendingFinishOnCancel: (() -> Void)?
 
     var isActive: Bool { activeColorSampler != nil }
 
@@ -12,7 +16,10 @@ final class ColorPickerRunner {
     func cancel() {
         guard activeColorSampler != nil else { return }
         activeColorSampler = nil
+        let finish = pendingFinishOnCancel
+        pendingFinishOnCancel = nil
         Self.postEscapeKeyEvent()
+        finish?()
     }
 
     @discardableResult
@@ -25,9 +32,11 @@ final class ColorPickerRunner {
 
         let sampler = NSColorSampler()
         activeColorSampler = sampler
+        pendingFinishOnCancel = onFinished
         sampler.show { [weak self, weak sampler] picked in
             guard let self, self.activeColorSampler === sampler else { return }
             self.activeColorSampler = nil
+            self.pendingFinishOnCancel = nil
             guard let picked else {
                 onFinished?()
                 return
@@ -36,10 +45,9 @@ final class ColorPickerRunner {
             let result = Self.pickResult(from: picked)
             ClipboardManager.copyColorToClipboard(hex: result.hex)
 
-            if Defaults.historyCacheEnabled {
-                HistoryManager.shared.addColor(hex: result.hex)
-                Defaults.lastPickedColorHex = result.hex
-            }
+            // P1-27: HistoryManager 是空壳 stub（addColor 为 no-op）。
+            // 上次取色记忆与历史缓存开关解耦，无条件记住。
+            Defaults.lastPickedColorHex = result.hex
 
             onPicked?(result.color, result.hex)
             ToastWindow.show(message: L10n.colorCopied(result.hex), on: screen ?? Self.currentScreen())

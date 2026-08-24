@@ -1,26 +1,42 @@
 import AppKit
 
-struct ImageMergeItemLayout {
+nonisolated struct ImageMergeItemLayout {
     let id: UUID
     let slotRect: NSRect
     let imageRect: NSRect
     let image: NSImage
 }
 
-struct ImageMergeLayout {
+nonisolated struct ImageMergeLayout {
     let canvasSize: NSSize
     let itemLayouts: [ImageMergeItemLayout]
 }
 
 enum ImageMergeRenderer {
     static func layout(for document: ImageMergeDocument) -> ImageMergeLayout {
-        guard !document.items.isEmpty else {
+        layout(
+            items: document.items,
+            template: document.template,
+            spacing: document.spacing,
+            margin: document.margin
+        )
+    }
+
+    /// 布局核心（nonisolated 纯计算）：预览与后台渲染共用。
+    nonisolated static func layout(
+        items: [ImageMergeItem],
+        template: ImageMergeTemplate,
+        spacing: CGFloat,
+        margin: CGFloat
+    ) -> ImageMergeLayout {
+        let margin = max(0, margin)
+        guard !items.isEmpty else {
             return ImageMergeLayout(canvasSize: NSSize(width: 720, height: 420), itemLayouts: [])
         }
 
-        let baseSlots = makeBaseSlots(for: document)
+        let baseSlots = makeBaseSlots(items: items, template: template, spacing: spacing)
         var unionRect: NSRect?
-        let rawLayouts: [ImageMergeItemLayout] = zip(document.items, baseSlots).map { item, slot in
+        let rawLayouts: [ImageMergeItemLayout] = zip(items, baseSlots).map { item, slot in
             let scale = min(max(item.scale, 0.2), 4.0)
             let drawSize = NSSize(width: slot.baseSize.width * scale, height: slot.baseSize.height * scale)
             let imageRect = NSRect(
@@ -34,7 +50,6 @@ enum ImageMergeRenderer {
         }
 
         let content = unionRect ?? .zero
-        let margin = max(0, document.margin)
         let shift = NSPoint(x: margin - content.minX, y: margin - content.minY)
         let layouts = rawLayouts.map { layout in
             ImageMergeItemLayout(
@@ -51,12 +66,19 @@ enum ImageMergeRenderer {
         return ImageMergeLayout(canvasSize: size, itemLayouts: layouts)
     }
 
-    static func render(document: ImageMergeDocument) -> NSImage? {
-        let layout = layout(for: document)
+    /// 后台渲染入口（nonisolated 纯 CG/位图绘制）：主线程先做
+    /// renderSnapshot() 值拷贝，本函数在 detached 任务执行。
+    nonisolated static func render(snapshot: ImageMergeRenderSnapshot) -> NSImage? {
+        let layout = layout(
+            items: snapshot.items,
+            template: snapshot.template,
+            spacing: snapshot.spacing,
+            margin: snapshot.margin
+        )
         let width = max(1, Int(ceil(layout.canvasSize.width)))
         let height = max(1, Int(ceil(layout.canvasSize.height)))
         // 像素总量上限保护：超大合并（如 10 张 6000×4000 竖排 ≈ 2.4 亿像素，
-        // 单位图 ≈ 960MB）会冻结主线程甚至分配失败被系统终止。超过 4 亿
+        // 单位图 ≈ 960MB）会冻结渲染线程甚至分配失败被系统终止。超过 4 亿
         // 像素直接返回 nil，由调用方 toast 提示（P0-10）。用除法比较避免
         // width*height 溢出 Int。
         let maxPixels = 400_000_000
@@ -84,7 +106,7 @@ enum ImageMergeRenderer {
         context.imageInterpolation = .high
         context.cgContext.clear(CGRect(x: 0, y: 0, width: width, height: height))
 
-        if case .solid(let color) = document.background {
+        if case .solid(let color) = snapshot.background {
             color.setFill()
             NSRect(x: 0, y: 0, width: width, height: height).fill()
         }
@@ -92,7 +114,7 @@ enum ImageMergeRenderer {
         drawItems(
             layout.itemLayouts,
             canvasHeight: CGFloat(height),
-            cornerRadius: document.cornerRadius
+            cornerRadius: snapshot.cornerRadius
         )
 
         NSGraphicsContext.restoreGraphicsState()
@@ -162,39 +184,44 @@ enum ImageMergeRenderer {
         let baseSize: NSSize
     }
 
-    private static func makeBaseSlots(for document: ImageMergeDocument) -> [BaseSlot] {
-        switch document.template {
+    nonisolated private static func makeBaseSlots(
+        items: [ImageMergeItem],
+        template: ImageMergeTemplate,
+        spacing: CGFloat
+    ) -> [BaseSlot] {
+        switch template {
         case .horizontal:
             var x: CGFloat = 0
-            return document.items.map { item in
+            return items.map { item in
                 let size = item.originalSize
                 let rect = NSRect(origin: NSPoint(x: x, y: 0), size: size)
-                x += size.width + document.spacing
+                x += size.width + spacing
                 return BaseSlot(rect: rect, baseSize: size)
             }
         case .vertical:
             var y: CGFloat = 0
-            return document.items.map { item in
+            return items.map { item in
                 let size = item.originalSize
                 let rect = NSRect(origin: NSPoint(x: 0, y: y), size: size)
-                y += size.height + document.spacing
+                y += size.height + spacing
                 return BaseSlot(rect: rect, baseSize: size)
             }
         case .grid:
-            return makeGridSlots(for: document)
+            return makeGridSlots(items: items, spacing: spacing)
         case .longStitch:
-            return makeLongStitchSlots(for: document)
+            return makeLongStitchSlots(items: items, spacing: spacing)
         }
     }
 
-    private static func makeGridSlots(for document: ImageMergeDocument) -> [BaseSlot] {
-        let count = document.items.count
+    nonisolated private static func makeGridSlots(items: [ImageMergeItem], spacing: CGFloat) -> [BaseSlot] {
+        let count = items.count
         let columns = max(1, Int(ceil(sqrt(Double(count)))))
-        let commonWidth = max(1, document.items.map(\.originalSize.width).max() ?? 1)
-        let baseSizes = document.items.map { item -> NSSize in
+        let commonWidth = max(1, items.map(\.originalSize.width).max() ?? 1)
+        let baseSizes = items.map { item -> NSSize in
             let aspect = max(0.0001, item.originalSize.height / item.originalSize.width)
             return NSSize(width: commonWidth, height: commonWidth * aspect)
         }
+
         let rowCount = Int(ceil(Double(count) / Double(columns)))
         var rowHeights = Array(repeating: CGFloat(0), count: rowCount)
         for (index, size) in baseSizes.enumerated() {
@@ -208,28 +235,28 @@ enum ImageMergeRenderer {
             for column in 0..<columns {
                 let index = row * columns + column
                 guard index < count else { continue }
-                let x = CGFloat(column) * (commonWidth + document.spacing)
+                let x = CGFloat(column) * (commonWidth + spacing)
                 let slotRect = NSRect(x: x, y: y, width: commonWidth, height: rowHeight)
                 slots.append(BaseSlot(rect: slotRect, baseSize: baseSizes[index]))
             }
-            y += rowHeight + document.spacing
+            y += rowHeight + spacing
         }
         return slots
     }
 
-    private static func makeLongStitchSlots(for document: ImageMergeDocument) -> [BaseSlot] {
-        let commonWidth = max(1, document.items.map(\.originalSize.width).max() ?? 1)
+    nonisolated private static func makeLongStitchSlots(items: [ImageMergeItem], spacing: CGFloat) -> [BaseSlot] {
+        let commonWidth = max(1, items.map(\.originalSize.width).max() ?? 1)
         var y: CGFloat = 0
-        return document.items.map { item in
+        return items.map { item in
             let aspect = max(0.0001, item.originalSize.height / item.originalSize.width)
             let size = NSSize(width: commonWidth, height: commonWidth * aspect)
             let rect = NSRect(x: 0, y: y, width: size.width, height: size.height)
-            y += size.height + document.spacing
+            y += size.height + spacing
             return BaseSlot(rect: rect, baseSize: size)
         }
     }
 
-    private static func drawItems(_ itemLayouts: [ImageMergeItemLayout], canvasHeight: CGFloat, cornerRadius: CGFloat) {
+    nonisolated private static func drawItems(_ itemLayouts: [ImageMergeItemLayout], canvasHeight: CGFloat, cornerRadius: CGFloat) {
         for layout in itemLayouts {
             let flippedRect = NSRect(
                 x: layout.imageRect.minX,
@@ -241,7 +268,7 @@ enum ImageMergeRenderer {
         }
     }
 
-    private static func drawImage(_ image: NSImage, in rect: NSRect, cornerRadius: CGFloat) {
+    nonisolated private static func drawImage(_ image: NSImage, in rect: NSRect, cornerRadius: CGFloat) {
         guard rect.width > 0, rect.height > 0 else { return }
         NSGraphicsContext.saveGraphicsState()
         let radius = min(max(0, cornerRadius), min(rect.width, rect.height) / 2)

@@ -137,6 +137,18 @@ final class BeautifyContainerView: NSView {
             BeautifyRenderer.drawCheckerboard(in: outerRect)
         } else if preset.isWallpaper, let wp = wallpaperImage {
             BeautifyRenderer.drawWallpaperBackground(in: outerRect, wallpaper: wp)
+        } else if preset.isWallpaper {
+            // P2: 壁纸预设但异步加载未完成/失败——绘浅色渐变兜底（原
+            // 留空白，加载失败时 padding 区域永远空白）。
+            if let fallback = NSGradient(
+                starting: NSColor(calibratedWhite: 0.92, alpha: 1),
+                ending: NSColor(calibratedWhite: 0.78, alpha: 1)
+            ) {
+                fallback.draw(in: outerRect, angle: 90)
+            } else {
+                NSColor(calibratedWhite: 0.85, alpha: 1).setFill()
+                outerRect.fill()
+            }
         } else {
             BeautifyRenderer.drawBackground(in: outerRect, preset: preset)
         }

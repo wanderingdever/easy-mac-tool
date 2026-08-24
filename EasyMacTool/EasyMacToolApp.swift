@@ -47,31 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SystemMonitor.prewarmHardwareCapabilities()
-        // TEMP-DEBUG: pin 编辑链路验证。设置 EMTDebugPinEdit=true 后自动触发一次。
-        if UserDefaults.standard.bool(forKey: "EMTDebugPinEdit") {
-            Task { @MainActor in
-                pinEditTrace("DEBUG trigger scheduled")
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                pinEditTrace("DEBUG wake, capturing screen")
-                guard let screen = NSScreen.main,
-                      let displayID = screen.deviceDescription[
-                        NSDeviceDescriptionKey("NSScreenNumber")
-                      ] as? CGDirectDisplayID else {
-                    pinEditTrace("DEBUG no screen")
-                    return
-                }
-                let bounds = CGDisplayBounds(displayID)
-                guard let image = ScreenCapturer.capture(rect: bounds, screen: screen) else {
-                    pinEditTrace("DEBUG capture failed")
-                    return
-                }
-                pinEditTrace("DEBUG captured \(image.size), calling openEditorFromPin")
-                CaptureCoordinator.shared.openEditorFromPin(image: image) {
-                    pinEditTrace("DEBUG openEditorFromPin completion called")
-                }
-                pinEditTrace("DEBUG openEditorFromPin returned")
-            }
-        }
+        // P1-21(1): 清理上次会话遗留的临时录制文件。
+        RecordingController.purgeOrphanedTemporaryRecordings()
         // 直接用 AppSettings.shared 创建 coordinator，无需等用户交互。
         coordinator = AppCoordinator(settings: AppSettings.shared)
         // 替代 macOS 15+ 的 .defaultLaunchBehavior(.suppressed)：
@@ -293,18 +270,29 @@ final class AppCoordinator {
             self?.activateItem(item)
         }
         panelController.onWindowAction = { [weak self] item, action in
-            guard let self else { return }
+            guard self != nil else { return }
+            // P1-32: AX IPC（窗口枚举/按钮 press）移后台执行，成功后回
+            // 主线程更新切换器列表——原先 Chrome 多窗口下同步 AX 调用
+            // 会卡住点击瞬间的主线程。
             switch action {
             case .close:
-                if self.activator.close(item) {
-                    self.panelController.removeItem(item)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if await self.activator.close(item) {
+                        self.panelController.removeItem(item)
+                    }
                 }
             case .minimize:
-                if self.activator.minimize(item) {
-                    self.panelController.removeItem(item)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if await self.activator.minimize(item) {
+                        self.panelController.removeItem(item)
+                    }
                 }
             case .fullscreen:
-                _ = self.activator.toggleFullscreen(item)
+                Task { @MainActor [weak self] in
+                    _ = await self?.activator.toggleFullscreen(item)
+                }
             }
         }
         panelController.onSelectChanged = { [weak self] item in
@@ -439,15 +427,22 @@ final class AppCoordinator {
                 // 仅在 close 成功时移除 item：若按钮未暴露（某些 app 不实现
                 // AXCloseButton），窗口实际仍开着，移除 item 会让用户困惑
                 // （"列表消失了但窗口还在"）。失败时保留 item，用户可手动关闭。
-                if activator.close(item) {
-                    panelController.removeItem(item)
+                // P1-32: AX IPC 移后台，成功后回主线程移除。
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if await self.activator.close(item) {
+                        self.panelController.removeItem(item)
+                    }
                 }
             }
         case .minimize:
             if let item = panelController.selectedItem {
                 // 同 close：仅在 minimize 成功时移除 item。
-                if activator.minimize(item) {
-                    panelController.removeItem(item)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if await self.activator.minimize(item) {
+                        self.panelController.removeItem(item)
+                    }
                 }
             }
         case .clipboard:

@@ -138,6 +138,12 @@ final class OverlayPanelController: ObservableObject {
         } else {
             selectedIndex = 0
         }
+        // P1-30: live refresh 后窗口数可能增减，新增行使 FlowLayout 多排
+        // 一行，但面板高度仍按 present 时的行数 → 新行被
+        // hosting.view 的 masksToBounds 裁剪，可见不可点。重新走
+        // positionPanel：行数不变时写入相同 frame 无副作用；变化时
+        // 重算尺寸并保持居中。
+        positionPanel()
     }
 
     /// 点击面板外部（鼠标按下事件发生在 panel frame 之外）时关闭切换器。

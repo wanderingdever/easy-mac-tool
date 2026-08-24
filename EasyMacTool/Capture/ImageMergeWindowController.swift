@@ -33,6 +33,8 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
     private let copyButton = NSButton(title: L10n.imageMergeCopy, target: nil, action: nil)
     private let saveButton = NSButton(title: L10n.imageMergeSave, target: nil, action: nil)
     private let continueButton = NSButton(title: L10n.imageMergeContinueEditing, target: nil, action: nil)
+    /// 后台渲染进行中标记：期间操作按钮禁用，防止重复触发（P0-10）。
+    private var isRendering = false
     private weak var controlsScrollView: NSScrollView?
 
     init(
@@ -73,12 +75,18 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func appendImages(from urls: [URL]) {
-        let result = ImageMergeDocument.loadItems(from: urls)
-        mergeDocument.append(result.items)
-        mergeDocument.removeInvalidSelectionIfNeeded()
-        refreshAll()
-        if result.failedCount > 0 {
-            ToastWindow.show(message: L10n.imageMergeSomeImagesSkipped)
+        // P1-26: 图片读盘解码后台执行，完成后回主线程装配刷新。
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = ImageMergeDocument.loadItems(from: urls)
+            await MainActor.run {
+                guard let self else { return }
+                self.mergeDocument.append(result.items)
+                self.mergeDocument.removeInvalidSelectionIfNeeded()
+                self.refreshAll()
+                if result.failedCount > 0 {
+                    ToastWindow.show(message: L10n.imageMergeSomeImagesSkipped)
+                }
+            }
         }
     }
 
@@ -400,7 +408,8 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
             colorWell.color = color
         }
 
-        let canOutput = mergeDocument.canOutput
+        // 渲染进行中保持禁用（setRenderButtonsEnabled 在渲染完成时恢复）。
+        let canOutput = mergeDocument.canOutput && !isRendering
         copyButton.isEnabled = canOutput
         saveButton.isEnabled = canOutput
         continueButton.isEnabled = canOutput
@@ -413,7 +422,8 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
         panel.allowsMultipleSelection = true
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.beginSheetModal(for: window!) { [weak self] response in
+        guard let window = window else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK else { return }
             self?.appendImages(from: panel.urls)
         }
@@ -489,48 +499,79 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func copyClicked() {
-        guard let image = renderOrToast() else { return }
-        ClipboardManager.copyToClipboard(image: image)
-        HistoryManager.shared.add(image: image)
-        ToastWindow.show()
+        renderOrToastAsync { sendable in
+            guard let image = sendable?.image else { return }
+            ClipboardManager.copyToClipboard(image: image)
+            ToastWindow.show()
+        }
     }
 
     @objc private func saveClicked() {
-        guard let image = renderOrToast() else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = defaultFilename()
-        panel.canCreateDirectories = true
-        guard let window = window else { return }
-        panel.beginSheetModal(for: window) { response in
-            guard response == .OK, let url = panel.url else { return }
-            guard let data = image.pngDataPreservingBacking() else {
-                ToastWindow.show(message: L10n.imageMergeFailed)
-                return
-            }
-            do {
-                try data.write(to: url, options: .atomic)
-                ToastWindow.show(message: L10n.imageMergeSaved)
-            } catch {
-                ToastWindow.show(message: L10n.imageMergeFailed)
+        renderOrToastAsync { [weak self] sendable in
+            guard let self, let image = sendable?.image else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.png]
+            panel.nameFieldStringValue = self.defaultFilename()
+            panel.canCreateDirectories = true
+            guard let window = self.window else { return }
+            panel.beginSheetModal(for: window) { response in
+                guard response == .OK, let url = panel.url else { return }
+                guard let data = image.pngDataPreservingBacking() else {
+                    ToastWindow.show(message: L10n.imageMergeFailed)
+                    return
+                }
+                do {
+                    try data.write(to: url, options: .atomic)
+                    ToastWindow.show(message: L10n.imageMergeSaved)
+                } catch {
+                    ToastWindow.show(message: L10n.imageMergeFailed)
+                }
             }
         }
     }
 
     @objc private func continueEditingClicked() {
-        guard let image = renderOrToast() else { return }
-        close()
-        onContinueEditing(image)
+        renderOrToastAsync { [weak self] sendable in
+            guard let self, let image = sendable?.image else { return }
+            self.close()
+            self.onContinueEditing(image)
+        }
     }
 
-    private func renderOrToast() -> NSImage? {
-        guard mergeDocument.canOutput,
-              let image = ImageMergeRenderer.render(document: mergeDocument)
-        else {
+    /// 后台渲染：主线程生成值快照，重活（布局计算 + 位图合成）在
+    /// detached 任务执行；期间操作按钮禁用防重复触发（P0-10）。
+    private func renderOrToastAsync(
+        completion: @escaping @MainActor @Sendable (SendableImage?) -> Void
+    ) {
+        guard !isRendering else { return }
+        guard mergeDocument.canOutput else {
             ToastWindow.show(message: L10n.imageMergeFailed)
-            return nil
+            return
         }
-        return image
+
+        isRendering = true
+        setRenderButtonsEnabled(false)
+        let snapshot = mergeDocument.renderSnapshot()
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = ImageMergeRenderer.render(snapshot: snapshot).map(SendableImage.init)
+            await MainActor.run {
+                guard let self else { return }
+                self.isRendering = false
+                self.setRenderButtonsEnabled(self.mergeDocument.canOutput)
+                guard let result else {
+                    ToastWindow.show(message: L10n.imageMergeFailed)
+                    return
+                }
+                completion(result)
+            }
+        }
+    }
+
+    private func setRenderButtonsEnabled(_ enabled: Bool) {
+        copyButton.isEnabled = enabled
+        saveButton.isEnabled = enabled
+        continueButton.isEnabled = enabled
     }
 
     private func defaultFilename(date: Date = Date()) -> String {

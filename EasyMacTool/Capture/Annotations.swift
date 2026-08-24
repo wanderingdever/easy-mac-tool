@@ -2,7 +2,9 @@ import AppKit
 
 // MARK: - Annotation Protocol
 
-protocol Annotation {
+// 注解体系整体声明为 nonisolated：全部为值类型 + 纯 CG/位图绘制，
+// 合成导出（EditCanvasView.composite）在后台线程执行注解绘制。
+nonisolated protocol Annotation {
     func draw(in context: CGContext, bounds: NSRect)
 
     /// True when the point is on (or close enough to) this annotation that
@@ -42,7 +44,7 @@ protocol Annotation {
     func withShapeStrokeStyle(_ strokeStyle: ShapeStrokeStyle) -> Annotation
 }
 
-extension Annotation {
+nonisolated extension Annotation {
     var rotation: CGFloat { 0 }
     var supportsRotation: Bool { false }
     func withRotation(_ rotation: CGFloat) -> Annotation { self }
@@ -86,9 +88,9 @@ extension Annotation {
     }
 }
 
-private let strokeHitTolerance: CGFloat = 8
+private nonisolated let strokeHitTolerance: CGFloat = 8
 
-enum ShapeFillMode: String, CaseIterable {
+nonisolated enum ShapeFillMode: String, CaseIterable {
     case none
     case opaque
     case translucent
@@ -104,13 +106,13 @@ enum ShapeFillMode: String, CaseIterable {
     }
 }
 
-enum ShapeStrokeStyle: String, CaseIterable {
+nonisolated enum ShapeStrokeStyle: String, CaseIterable {
     case standard
     case rounded
     case handDrawn
 }
 
-struct RoughShapeStyle: Equatable {
+nonisolated struct RoughShapeStyle: Equatable {
     let seed: UInt64
     let roughness: CGFloat
     let passes: Int
@@ -142,7 +144,7 @@ struct RoughShapeStyle: Equatable {
     }
 }
 
-private struct SeededRandom {
+private nonisolated struct SeededRandom {
     private var state: UInt64
 
     init(seed: UInt64) {
@@ -161,13 +163,18 @@ private struct SeededRandom {
     }
 }
 
-private func strokedPathContains(_ path: CGPath, point: NSPoint, lineWidth: CGFloat) -> Bool {
+private nonisolated func strokedPathContains(_ path: CGPath, point: NSPoint, lineWidth: CGFloat) -> Bool {
     let width = max(strokeHitTolerance, lineWidth + 4)
+    // P1-17: 先用路径包围盒（外扩笔画宽度）快速排除，避免每次 mouseMoved
+    // 命中测试都执行昂贵的 copy(strokingWithWidth:) 路径膨胀。笔/荧光笔/箭头/
+    // 线条 containsPoint 全部经此入口，悬停扫描 N 个标注时收益叠加。
+    let expandedBounds = path.boundingBox.insetBy(dx: -width, dy: -width)
+    guard expandedBounds.contains(point) else { return false }
     let stroked = path.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 10)
     return stroked.contains(point)
 }
 
-private func distanceFrom(_ point: NSPoint, toSegmentFrom start: NSPoint, to end: NSPoint) -> CGFloat {
+private nonisolated func distanceFrom(_ point: NSPoint, toSegmentFrom start: NSPoint, to end: NSPoint) -> CGFloat {
     let dx = end.x - start.x
     let dy = end.y - start.y
     let lengthSquared = dx * dx + dy * dy
@@ -180,7 +187,7 @@ private func distanceFrom(_ point: NSPoint, toSegmentFrom start: NSPoint, to end
     return hypot(point.x - closest.x, point.y - closest.y)
 }
 
-private enum ShapeDrawing {
+private nonisolated enum ShapeDrawing {
     static func fillRect(_ rect: NSRect, color: NSColor, lineWidth: CGFloat, fillMode: ShapeFillMode, strokeStyle: ShapeStrokeStyle, roughStyle: RoughShapeStyle, in context: CGContext) {
         guard fillMode.isFilled else { return }
         context.saveGState()
@@ -628,14 +635,14 @@ private enum ShapeDrawing {
     }
 }
 
-enum ArrowStyle: String, CaseIterable {
+nonisolated enum ArrowStyle: String, CaseIterable {
     case tapered
     case doubleEnded
     case line
     case dotTail
 }
 
-private enum NumberArrowShape {
+private nonisolated enum NumberArrowShape {
     static let shaftWidth: CGFloat = 3
     static let headStrokeWidth: CGFloat = 1.5
     static let dotTailRadius: CGFloat = 5
@@ -681,11 +688,12 @@ private enum NumberArrowShape {
 
 // MARK: - Path smoothing
 
-extension NSBezierPath {
+nonisolated extension NSBezierPath {
     /// Append a quadratic bezier as an equivalent cubic. NSBezierPath has no
     /// native quadratic primitive, but Q(P0,C,P2) maps cleanly to
     /// C(P0, P0+2/3·(C-P0), P2+2/3·(C-P2), P2).
-    fileprivate func addQuadCurveAsCubic(to endPoint: NSPoint, controlPoint c: NSPoint) {
+    ///（internal：EditCanvasView 的增量平滑笔迹缓存跨文件复用同一原语。）
+    func addQuadCurveAsCubic(to endPoint: NSPoint, controlPoint c: NSPoint) {
         let start = currentPoint
         let cp1 = NSPoint(
             x: start.x + (c.x - start.x) * 2.0 / 3.0,
@@ -734,7 +742,7 @@ extension NSBezierPath {
 
 // MARK: - Pen Annotation
 
-struct PenAnnotation: Annotation {
+nonisolated struct PenAnnotation: Annotation {
     let path: NSBezierPath
     let color: NSColor
     let lineWidth: CGFloat
@@ -747,12 +755,15 @@ struct PenAnnotation: Annotation {
 
     func draw(in context: CGContext, bounds: NSRect) {
         NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
         color.setStroke()
-        path.lineWidth = lineWidth
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        path.stroke()
-        NSGraphicsContext.restoreGraphicsState()
+        // P2: path 是与 undo 快照/粘贴板共享的引用类型实例，直接设置
+        // lineWidth/cap/join 会污染所有共享副本；绘制走局部 copy。
+        guard let local = path.copy() as? NSBezierPath else { return }
+        local.lineWidth = lineWidth
+        local.lineCapStyle = .round
+        local.lineJoinStyle = .round
+        local.stroke()
     }
 
     func containsPoint(_ point: NSPoint) -> Bool {
@@ -761,7 +772,7 @@ struct PenAnnotation: Annotation {
     }
 
     func translated(by delta: NSPoint) -> Annotation {
-        let copy = path.copy() as! NSBezierPath
+        guard let copy = path.copy() as? NSBezierPath else { return self }
         var transform = AffineTransform.identity
         transform.translate(x: delta.x, y: delta.y)
         copy.transform(using: transform)
@@ -789,7 +800,7 @@ struct PenAnnotation: Annotation {
 /// reads as if drawn over text with a real marker. Unlike the pen, the brush
 /// width scales as `lineWidth × 6` and self-overlapping segments are drawn
 /// inside a transparency layer so the alpha doesn't compound at junctions.
-struct MarkerAnnotation: Annotation {
+nonisolated struct MarkerAnnotation: Annotation {
     let path: NSBezierPath
     /// User-picked color; alpha is applied at draw time.
     let color: NSColor
@@ -812,15 +823,17 @@ struct MarkerAnnotation: Annotation {
 
         let stroke = color.withAlphaComponent(1.0)
         stroke.setStroke()
-        path.lineWidth = lineWidth * MarkerAnnotation.brushScale
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
+        // P2: 同 PenAnnotation——绘制走局部 copy，不污染共享 path 实例。
+        guard let local = path.copy() as? NSBezierPath else { return }
+        local.lineWidth = lineWidth * MarkerAnnotation.brushScale
+        local.lineCapStyle = .round
+        local.lineJoinStyle = .round
 
         // Paint into a transparency layer at full alpha then flatten the
         // entire layer at marker alpha so overlapping passes don't darken.
         context.setAlpha(MarkerAnnotation.markerAlpha)
         context.beginTransparencyLayer(auxiliaryInfo: nil)
-        path.stroke()
+        local.stroke()
         context.endTransparencyLayer()
         context.setAlpha(1.0)
     }
@@ -832,7 +845,7 @@ struct MarkerAnnotation: Annotation {
     }
 
     func translated(by delta: NSPoint) -> Annotation {
-        let copy = path.copy() as! NSBezierPath
+        guard let copy = path.copy() as? NSBezierPath else { return self }
         var transform = AffineTransform.identity
         transform.translate(x: delta.x, y: delta.y)
         copy.transform(using: transform)
@@ -856,7 +869,7 @@ struct MarkerAnnotation: Annotation {
 
 // MARK: - Mosaic Annotation
 
-struct MosaicAnnotation: Annotation {
+nonisolated struct MosaicAnnotation: Annotation {
     let rect: NSRect
     let pixelatedImage: NSImage
     let blockSize: CGFloat
@@ -885,7 +898,7 @@ struct MosaicAnnotation: Annotation {
 /// A transparent rectangular window surrounded by a dimming layer. Spotlight
 /// annotations are composited together by `EditCanvasView`, so several
 /// windows share one overlay instead of repeatedly darkening each other.
-struct SpotlightAnnotation: Annotation {
+nonisolated struct SpotlightAnnotation: Annotation {
     let rect: NSRect
 
     static let dimmingAlpha: CGFloat = 0.52
@@ -946,7 +959,7 @@ struct SpotlightAnnotation: Annotation {
 /// default) and redraws that region enlarged `zoom`× inside a plain line
 /// frame. It holds a reference to the source image and re-samples it on every
 /// draw, so moving or resizing the lens always shows fresh underlying pixels.
-struct MagnifierAnnotation: Annotation {
+nonisolated struct MagnifierAnnotation: Annotation {
     let center: NSPoint
     let radius: CGFloat
     let color: NSColor
@@ -1192,7 +1205,7 @@ struct MagnifierAnnotation: Annotation {
 
 // MARK: - Rectangle Annotation
 
-struct RectAnnotation: Annotation {
+nonisolated struct RectAnnotation: Annotation {
     let rect: NSRect
     let color: NSColor
     let lineWidth: CGFloat
@@ -1279,7 +1292,7 @@ struct RectAnnotation: Annotation {
 
 // MARK: - Ellipse Annotation
 
-struct EllipseAnnotation: Annotation {
+nonisolated struct EllipseAnnotation: Annotation {
     let rect: NSRect
     let color: NSColor
     let lineWidth: CGFloat
@@ -1366,7 +1379,7 @@ struct EllipseAnnotation: Annotation {
 
 // MARK: - Arrow Annotation
 
-struct ArrowAnnotation: Annotation {
+nonisolated struct ArrowAnnotation: Annotation {
     let startPoint: NSPoint
     let endPoint: NSPoint
     let color: NSColor
@@ -2007,7 +2020,7 @@ struct ArrowAnnotation: Annotation {
 /// endpoints carry draggable handles in adjust mode so the user can change
 /// the line's length and angle; a rotation handle spins the whole segment
 /// around its midpoint.
-struct LineAnnotation: Annotation {
+nonisolated struct LineAnnotation: Annotation {
     let startPoint: NSPoint
     let endPoint: NSPoint
     let color: NSColor
@@ -2101,7 +2114,7 @@ struct LineAnnotation: Annotation {
 
 // MARK: - Image Annotation
 
-struct ImageAnnotation: Annotation {
+nonisolated struct ImageAnnotation: Annotation {
     let image: NSImage
     let rect: NSRect
     var rotation: CGFloat = 0
@@ -2147,7 +2160,7 @@ struct ImageAnnotation: Annotation {
 
 // MARK: - Emoji Annotation
 
-struct EmojiAnnotation: Annotation {
+nonisolated struct EmojiAnnotation: Annotation {
     let emoji: String
     let rect: NSRect
     var rotation: CGFloat = 0
@@ -2191,12 +2204,26 @@ struct EmojiAnnotation: Annotation {
     }
 }
 
-private enum EmojiGlyphRenderer {
+private nonisolated enum EmojiGlyphRenderer {
     static let imageSize = NSSize(width: 128, height: 128)
-    private static var cache: [String: NSImage] = [:]
+    /// P2: 缓存加上限（LRU）。emoji 键空间开放，连续贴不同 emoji 会
+    /// 无界增长（每条 128×128 位图）。
+    private static let cacheLimit = 64
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cache: [String: NSImage] = [:]
+    private nonisolated(unsafe) static var lru: [String] = []
 
     static func image(for emoji: String) -> NSImage {
-        if let cached = cache[emoji] { return cached }
+        cacheLock.lock()
+        if let cached = cache[emoji] {
+            if let index = lru.firstIndex(of: emoji) {
+                lru.remove(at: index)
+                lru.append(emoji)
+            }
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
 
         let image = NSImage(size: imageSize, flipped: false) { rect in
             let font = NSFont.systemFont(ofSize: 96)
@@ -2209,14 +2236,23 @@ private enum EmojiGlyphRenderer {
             (emoji as NSString).draw(at: origin, withAttributes: attributes)
             return true
         }
-        cache[emoji] = image
+        cacheLock.lock()
+        if cache[emoji] == nil {
+            cache[emoji] = image
+            lru.append(emoji)
+            if lru.count > cacheLimit {
+                let evicted = lru.removeFirst()
+                cache[evicted] = nil
+            }
+        }
+        cacheLock.unlock()
         return image
     }
 }
 
 // MARK: - Text Annotation
 
-struct TextAnnotation: Annotation {
+nonisolated struct TextAnnotation: Annotation {
     let text: String
     /// Bottom-left of the editing/drawing frame, in canvas coordinates.
     let origin: NSPoint
@@ -2941,7 +2977,7 @@ struct TextAnnotation: Annotation {
 
 // MARK: - Number Annotation
 
-struct NumberAnnotation: Annotation {
+nonisolated struct NumberAnnotation: Annotation {
     let center: NSPoint
     /// Optional arrow tip pointing away from the badge. `nil` (or a tip
     /// inside the badge) draws the badge alone. Otherwise an arrow is drawn

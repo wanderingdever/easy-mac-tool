@@ -59,11 +59,94 @@ nonisolated enum AXWindowMatchResolver {
 
 /// Brings a specific window (not just its app) to the front via the Accessibility
 /// API, and supports closing / minimizing a window via its AX toolbar buttons.
+///
+/// P1-32: 所有 AX IPC（窗口枚举、属性读取/写入、按钮 press）移到后台线程
+/// 执行——AXUIElement 系列调用线程安全（Apple 文档明确），而 Chrome 等
+/// 20+ 窗口 app 一次 findAXWindow 要做 60+ 次 IPC 往返（每窗口读
+/// AXWindowID/title/position/size），原先在主线程同步执行造成切换器
+/// 提交瞬间的可感知卡顿。主线程只保留 NSRunningApplication 操作
+/// （activate/unhide，AppKit 隔离要求）。
 @MainActor
 final class WindowActivator {
+    private var pendingActivation: Task<Void, Never>?
     private var pendingHiddenActivation: Task<Void, Never>?
     private var pendingFocusActivation: Task<Void, Never>?
-    private static let logger = Logger(subsystem: "com.easymactool", category: "WindowActivator")
+    private nonisolated(unsafe) static let logger = Logger(subsystem: "com.easymactool", category: "WindowActivator")
+
+    // MARK: - P1-32 backgrounding plumbing
+
+    /// WindowItem 是 @MainActor 类（非 Sendable），不能跨隔离传递；
+    /// 后台 AX 解析用此值快照（全部为值类型）。
+    private nonisolated struct AXTarget: Sendable {
+        let pid: pid_t
+        let id: CGWindowID
+        let title: String
+        let frame: CGRect
+        let hasRealWindowID: Bool
+        let windowState: WindowState
+
+        init(_ item: WindowItem) {
+            self.pid = item.pid
+            self.id = item.id
+            self.title = item.title
+            self.frame = item.frame
+            self.hasRealWindowID = item.hasRealWindowID
+            self.windowState = item.windowState
+        }
+    }
+
+    /// AXUIElement 是 CF 类型（未声明 Sendable）——API 本身线程安全，
+    /// 包装仅用于跨隔离传递以满足编译器检查。
+    private nonisolated final class AXElementBox: @unchecked Sendable {
+        let element: AXUIElement
+        init(_ element: AXUIElement) { self.element = element }
+    }
+
+    /// 后台解析目标窗口；可选连带 deminimize（写 AXMinimized=false）。
+    /// 返回 nil 表示未找到，调用方按原语义降级/报错。
+    @discardableResult
+    private nonisolated static func resolveWindow(
+        _ target: AXTarget,
+        deminimize: Bool = false
+    ) async -> AXElementBox? {
+        await Task.detached(priority: .userInitiated) {
+            let axApp = AXUIElementCreateApplication(target.pid)
+            guard let window = findAXWindow(axApp, matching: target) else { return nil }
+            if deminimize {
+                AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            return AXElementBox(window)
+        }.value
+    }
+
+    /// 后台解析并 focus 一次（focus 重试路径复用）。
+    @discardableResult
+    private nonisolated static func resolveAndFocus(_ target: AXTarget) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            let axApp = AXUIElementCreateApplication(target.pid)
+            guard let window = findAXWindow(axApp, matching: target) else { return false }
+            focus(window: window, pid: target.pid)
+            return true
+        }.value
+    }
+
+    private nonisolated static func focusOnBackground(_ box: AXElementBox, pid: pid_t) async {
+        await Task.detached(priority: .userInitiated) {
+            focus(window: box.element, pid: pid)
+        }.value
+    }
+
+    private nonisolated static func deminimizeIfMinimized(_ box: AXElementBox) async {
+        await Task.detached(priority: .userInitiated) {
+            var isMinimizedRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(box.element, kAXMinimizedAttribute as CFString, &isMinimizedRef)
+            if (isMinimizedRef as? NSNumber)?.boolValue == true {
+                AXUIElementSetAttributeValue(box.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+        }.value
+    }
+
+    // MARK: - Activation
 
     /// Activates the owning app and raises the exact window matching `item.frame`.
     /// For placeholder items (no open windows), uses `NSWorkspace.openApplication`
@@ -75,82 +158,88 @@ final class WindowActivator {
     /// - .minimized：先 AX deminimize（AXMinimized=false）
     /// - .hidden：先 app.unhide()，再检查是否需要 deminimize（边界：app hidden + 窗口 minimized）
     ///
-    /// - Returns: true 表示成功激活窗口（找到 AX 窗口并设置 focus）；
-    ///   false 表示窗口未找到或激活失败，调用方可据此保留 item 或提示用户。
-    @discardableResult
-    func activate(_ item: WindowItem) -> Bool {
+    /// P1-32: 方法保持同步签名（fire-and-forget）——AX 解析/写入在后台
+    /// 执行，提交切换的主线程调用立即返回。所有调用方原本就忽略返回值。
+    func activate(_ item: WindowItem) {
+        pendingActivation?.cancel()
+        pendingActivation = nil
         pendingHiddenActivation?.cancel()
         pendingHiddenActivation = nil
         pendingFocusActivation?.cancel()
         pendingFocusActivation = nil
-        let app = NSRunningApplication(processIdentifier: item.pid)
-        // 缓存第一次 findAXWindow 找到的窗口引用，app.activate 后窗口列表可能变化，
-        // 第二次查找可能失败。复用引用避免 deminimize 后未正确 focus。
-        var resolvedWindow: AXUIElement?
 
-        // 根据窗口状态先恢复可见性
-        switch item.windowState {
+        let app = NSRunningApplication(processIdentifier: item.pid)
+        let target = AXTarget(item)
+
+        pendingActivation = Task { [weak self] in
+            await self?.runActivation(target: target, app: app)
+        }
+    }
+
+    private func runActivation(target: AXTarget, app: NSRunningApplication?) async {
+        switch target.windowState {
         case .visible:
-            break // 无需恢复
+            await finishActivation(target, app: app, resolvedWindow: nil)
         case .minimized:
-            // 先 deminimize：AX 设置 AXMinimized=false
-            let axApp = AXUIElementCreateApplication(item.pid)
-            if let window = findAXWindow(axApp, matching: item) {
-                AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                resolvedWindow = window
-            }
+            // 先 deminimize（后台 AX 解析 + 写 AXMinimized=false）。
+            // 缓存解析到的窗口引用，app.activate 后窗口列表可能变化，
+            // 二次查找可能失败；复用引用避免 deminimize 后未正确 focus。
+            let box = await Self.resolveWindow(target, deminimize: true)
+            await finishActivation(target, app: app, resolvedWindow: box)
         case .hidden:
             app?.unhide()
             pendingHiddenActivation = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 guard !Task.isCancelled, let self else { return }
-                let axApp = AXUIElementCreateApplication(item.pid)
-                let resolvedWindow = self.findAXWindow(axApp, matching: item)
-                if let window = resolvedWindow {
-                    var isMinimizedRef: CFTypeRef?
-                    AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &isMinimizedRef)
-                    if (isMinimizedRef as? NSNumber)?.boolValue == true {
-                        AXUIElementSetAttributeValue(
-                            window, kAXMinimizedAttribute as CFString, kCFBooleanFalse
-                        )
-                    }
-                }
-                _ = self.finishActivation(item, app: app, resolvedWindow: resolvedWindow)
+                await self.finishActivation(
+                    target,
+                    app: app,
+                    resolvedWindow: nil,
+                    deminimizeIfMinimized: true
+                )
                 self.pendingHiddenActivation = nil
             }
-            return true
         }
-
-        return finishActivation(item, app: app, resolvedWindow: resolvedWindow)
     }
 
-    private func finishActivation(_ item: WindowItem,
-                                  app: NSRunningApplication?,
-                                  resolvedWindow: AXUIElement?) -> Bool {
-        guard let app, !app.isTerminated else { return false }
+    private func finishActivation(
+        _ target: AXTarget,
+        app: NSRunningApplication?,
+        resolvedWindow: AXElementBox?,
+        deminimizeIfMinimized: Bool = false
+    ) async {
+        guard let app, !app.isTerminated else { return }
 
         // A hidden-app placeholder has no real window to resolve. It is still
         // useful to unhide/activate the app, but do not pretend a window was
         // focused or run an ID-based verification loop.
-        if item.frame == .zero && !item.hasRealWindowID {
+        if target.frame == .zero && !target.hasRealWindowID {
             app.activate(options: [])
-            return true
+            return
         }
 
         // Resolve before app.activate. `activateAllWindows` used to let Chrome
         // restore Profile A after the app activation, racing the later AX focus
         // of Profile B. Resolve the exact AX window first and activate only the
         // app, then focus the same AX element again.
-        let axApp = AXUIElementCreateApplication(item.pid)
-        guard let window = resolvedWindow ?? findAXWindow(axApp, matching: item) else {
-            Self.logger.error("Unable to resolve target window id=\(item.id, privacy: .public) title=\(item.title, privacy: .public)")
-            return false
+        let box: AXElementBox?
+        if let resolvedWindow {
+            box = resolvedWindow
+            if deminimizeIfMinimized {
+                await Self.deminimizeIfMinimized(resolvedWindow)
+            }
+        } else {
+            box = await Self.resolveWindow(target)
         }
-        focus(window: window, pid: item.pid)
+
+        guard let box else {
+            Self.logger.error("Unable to resolve target window id=\(target.id, privacy: .public) title=\(target.title, privacy: .public)")
+            return
+        }
+        await Self.focusOnBackground(box, pid: target.pid)
         app.activate(options: [])
-        focus(window: window, pid: item.pid)
-        scheduleFocusRetries(item: item, delays: [0.05, 0.12, 0.25])
-        return true
+        await Self.focusOnBackground(box, pid: target.pid)
+        scheduleFocusRetries(target: target)
     }
 
     /// Returns the app's frontmost pid if it matches the target; nil otherwise.
@@ -162,7 +251,8 @@ final class WindowActivator {
     }
 
     /// 对一个窗口做强 focus：设为 app 的 focused/main 窗口并 raise。
-    private func focus(window: AXUIElement, pid: pid_t) {
+    /// P1-32: nonisolated——可在后台线程执行（AXUIElement 线程安全）。
+    private nonisolated static func focus(window: AXUIElement, pid: pid_t) {
         let axApp = AXUIElementCreateApplication(pid)
         // Set both main and focused attributes. Some Chromium builds only
         // honor one of them when two profile windows share the same process.
@@ -173,8 +263,9 @@ final class WindowActivator {
 
     /// 激活后按延迟序列重试 focus，处理异步落位窗口（全屏 / 慢应用）。
     /// 每次重试前守卫：目标 app 仍在运行、仍是前台、目标窗口仍可解析。
-    private func scheduleFocusRetries(item: WindowItem, delays: [TimeInterval]) {
-        let pid = item.pid
+    /// P1-32: 重试中的 AX 解析 + focus 写入同样在后台执行。
+    private func scheduleFocusRetries(target: AXTarget, delays: [TimeInterval] = [0.05, 0.12, 0.25]) {
+        let pid = target.pid
         pendingFocusActivation = Task { @MainActor [weak self] in
             guard let self else { return }
             for delay in delays {
@@ -183,11 +274,8 @@ final class WindowActivator {
                       let app = NSRunningApplication(processIdentifier: pid),
                       !app.isTerminated,
                       Self.frontmostPID(matching: pid) != nil else { return }
-                guard let window = self.findAXWindow(
-                    AXUIElementCreateApplication(pid), matching: item
-                ) else { return }
-                self.focus(window: window, pid: pid)
-                if Self.frontmostWindowID(pid: pid) == item.id {
+                guard await Self.resolveAndFocus(target) else { return }
+                if Self.frontmostWindowID(pid: pid) == target.id {
                     self.pendingFocusActivation = nil
                     return
                 }
@@ -195,8 +283,8 @@ final class WindowActivator {
             // Do not silently accept Chrome's other window as success. The
             // caller has already closed the overlay, but diagnostics make the
             // failed activation visible and the next snapshot can recover MRU.
-            if Self.frontmostWindowID(pid: pid) != item.id {
-                Self.logger.error("Target window id=\(item.id, privacy: .public) was not frontmost after AX focus retries")
+            if Self.frontmostWindowID(pid: pid) != target.id {
+                Self.logger.error("Target window id=\(target.id, privacy: .public) was not frontmost after AX focus retries")
             }
             self.pendingFocusActivation = nil
         }
@@ -204,7 +292,7 @@ final class WindowActivator {
 
     /// WindowServer orders entries front-to-back. Restrict to normal/floating/
     /// modal levels so Chrome menus and omnibox popups do not count as windows.
-    private static func frontmostWindowID(pid: pid_t) -> CGWindowID? {
+    private nonisolated static func frontmostWindowID(pid: pid_t) -> CGWindowID? {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return nil }
@@ -223,55 +311,71 @@ final class WindowActivator {
         return nil
     }
 
+    // MARK: - Window actions
+
     /// Closes the window by pressing its AX close button.
     /// frame 兜底仅在唯一候选时生效；多个同 frame 候选且标题无法
-    /// 区分时仍返回 nil，避免误关近似窗口。
+    /// 区分时仍返回 false，避免误关近似窗口。
     /// - Returns: true 表示成功找到窗口并按下了 close 按钮；
     ///   false 表示未找到窗口或按钮未暴露。调用方应仅在 true 时从列表移除 item，
     ///   false 时保留 item 并可选提示用户（避免"列表消失但窗口仍开"的困惑）。
-    @discardableResult
-    func close(_ item: WindowItem) -> Bool {
-        let axApp = AXUIElementCreateApplication(item.pid)
-        guard let window = findAXWindow(axApp, matching: item, allowFrameFallback: true) else { return false }
-        return pressButton(window, attribute: kAXCloseButtonAttribute as CFString)
+    /// - Note: P1-32 改为 async——AX 解析 + 按钮 press 在后台执行。
+    func close(_ item: WindowItem) async -> Bool {
+        await pressWindowButton(item, attribute: kAXCloseButtonAttribute as String)
     }
 
     /// Minimizes the window by pressing its AX minimize button.
     /// 同 close：唯一 frame 候选允许兜底，歧义时不猜测。
     /// - Returns: true 表示成功按下 minimize 按钮；false 表示未找到窗口或按钮未暴露。
-    @discardableResult
-    func minimize(_ item: WindowItem) -> Bool {
-        let axApp = AXUIElementCreateApplication(item.pid)
-        guard let window = findAXWindow(axApp, matching: item, allowFrameFallback: true) else { return false }
-        return pressButton(window, attribute: kAXMinimizeButtonAttribute as CFString)
+    /// - Note: P1-32 改为 async——AX 解析 + 按钮 press 在后台执行。
+    func minimize(_ item: WindowItem) async -> Bool {
+        await pressWindowButton(item, attribute: kAXMinimizeButtonAttribute as String)
     }
 
     /// Toggles fullscreen using the window's AX fullscreen button.
     /// - Returns: true when the button was found and the press succeeded.
-    @discardableResult
-    func toggleFullscreen(_ item: WindowItem) -> Bool {
-        let axApp = AXUIElementCreateApplication(item.pid)
-        guard let window = findAXWindow(axApp, matching: item, allowFrameFallback: true) else { return false }
-        var fullscreenRef: CFTypeRef?
-        let readResult = AXUIElementCopyAttributeValue(
-            window, "AXFullScreen" as CFString, &fullscreenRef
-        )
-        let isFullscreen = (fullscreenRef as? NSNumber)?.boolValue ?? false
-        let writeResult = AXUIElementSetAttributeValue(
-            window,
-            "AXFullScreen" as CFString,
-            isFullscreen ? kCFBooleanFalse : kCFBooleanTrue
-        )
-        return readResult == .success && writeResult == .success
+    /// - Note: P1-32 改为 async——AX 解析 + 读写 AXFullScreen 在后台执行。
+    func toggleFullscreen(_ item: WindowItem) async -> Bool {
+        let target = AXTarget(item)
+        return await Task.detached(priority: .userInitiated) {
+            let axApp = AXUIElementCreateApplication(target.pid)
+            guard let window = Self.findAXWindow(axApp, matching: target, allowFrameFallback: true) else { return false }
+            var fullscreenRef: CFTypeRef?
+            let readResult = AXUIElementCopyAttributeValue(
+                window, "AXFullScreen" as CFString, &fullscreenRef
+            )
+            let isFullscreen = (fullscreenRef as? NSNumber)?.boolValue ?? false
+            let writeResult = AXUIElementSetAttributeValue(
+                window,
+                "AXFullScreen" as CFString,
+                isFullscreen ? kCFBooleanFalse : kCFBooleanTrue
+            )
+            return readResult == .success && writeResult == .success
+        }.value
     }
 
-    // MARK: - Private
+    /// 后台解析窗口并按下指定 AX 按钮。attribute 以 String 传递（CFString
+    /// 未声明 Sendable，跨隔离捕获需值类型）。
+    private func pressWindowButton(_ item: WindowItem, attribute: String) async -> Bool {
+        let target = AXTarget(item)
+        return await Task.detached(priority: .userInitiated) {
+            let axApp = AXUIElementCreateApplication(target.pid)
+            guard let window = Self.findAXWindow(axApp, matching: target, allowFrameFallback: true) else { return false }
+            return Self.pressButton(window, attribute: attribute as CFString)
+        }.value
+    }
 
-    /// 在 AX 窗口列表中查找匹配 item 的窗口。
+    // MARK: - AX helpers（nonisolated：AXUIElement 线程安全，任意线程可调）
+
+    /// 在 AX 窗口列表中查找匹配 target 的窗口。
     /// - Parameter allowFrameFallback: 无 AXWindowID 时是否允许 frame 兜底匹配。
     ///   唯一 frame 候选可安全用于 activate/close/minimize/fullscreen；
     ///   多个同 frame 候选且标题无法区分时统一返回 nil。
-    private func findAXWindow(_ axApp: AXUIElement, matching item: WindowItem, allowFrameFallback: Bool = true) -> AXUIElement? {
+    private nonisolated static func findAXWindow(
+        _ axApp: AXUIElement,
+        matching target: AXTarget,
+        allowFrameFallback: Bool = true
+    ) -> AXUIElement? {
         var count: CFIndex = 0
         AXUIElementGetAttributeValueCount(axApp, kAXWindowsAttribute as CFString, &count)
         var windowsRef: CFArray?
@@ -289,10 +393,10 @@ final class WindowActivator {
                 frame: frame(of: window) ?? .null
             )
         }
-        if item.hasRealWindowID {
+        if target.hasRealWindowID {
             if let index = AXWindowMatchResolver.exactIndex(
                 in: candidates,
-                targetID: item.id
+                targetID: target.id
             ) {
                 return axWindows[index]
             }
@@ -310,8 +414,8 @@ final class WindowActivator {
         // 多个同 frame 候选时再用 title 缩小；仍不唯一则返回 nil 不猜测。
         if let index = AXWindowMatchResolver.frameFallbackIndex(
             in: candidates,
-            targetFrame: item.frame,
-            targetTitle: item.title
+            targetFrame: target.frame,
+            targetTitle: target.title
         ) {
             return axWindows[index]
         }
@@ -319,14 +423,14 @@ final class WindowActivator {
     }
 
     /// 读取 AX 窗口的 title 属性，失败返回空字符串。
-    private func title(of element: AXUIElement) -> String {
+    private nonisolated static func title(of element: AXUIElement) -> String {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &ref) == .success,
               let title = ref as? String else { return "" }
         return title
     }
 
-    private func windowID(of element: AXUIElement) -> CGWindowID? {
+    private nonisolated static func windowID(of element: AXUIElement) -> CGWindowID? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, "AXWindowID" as CFString, &ref) == .success,
               let number = ref as? NSNumber else { return nil }
@@ -339,7 +443,7 @@ final class WindowActivator {
     ///   若返回 false，窗口实际仍开着/未最小化，移除 item 会让用户困惑
     ///   （"列表消失了但窗口还在"）。
     @discardableResult
-    private func pressButton(_ window: AXUIElement, attribute: CFString) -> Bool {
+    private nonisolated static func pressButton(_ window: AXUIElement, attribute: CFString) -> Bool {
         var ref: CFTypeRef?
         // 用 CFGetTypeID 运行时类型检查 + as!：as? 对 CF 类型会被编译器拒绝，
         // 纯 as! 不做运行时类型验证，个别 app 返回非 AXUIElement 类型会崩溃。
@@ -350,12 +454,12 @@ final class WindowActivator {
         let button = value as! AXUIElement
         let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
         if status != .success {
-            Self.logger.error("AX press action failed: attribute=\(attribute, privacy: .public) status=\(status.rawValue, privacy: .public)")
+            logger.error("AX press action failed: attribute=\(attribute, privacy: .public) status=\(status.rawValue, privacy: .public)")
         }
         return status == .success
     }
 
-    private func cgPoint(_ element: AXUIElement, _ attribute: CFString) -> CGPoint? {
+    private nonisolated static func cgPoint(_ element: AXUIElement, _ attribute: CFString) -> CGPoint? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &ref) == .success,
               let value = ref,
@@ -366,7 +470,7 @@ final class WindowActivator {
         return point
     }
 
-    private func cgSize(_ element: AXUIElement, _ attribute: CFString) -> CGSize? {
+    private nonisolated static func cgSize(_ element: AXUIElement, _ attribute: CFString) -> CGSize? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &ref) == .success,
               let value = ref,
@@ -377,7 +481,7 @@ final class WindowActivator {
         return size
     }
 
-    private func frame(of element: AXUIElement) -> CGRect? {
+    private nonisolated static func frame(of element: AXUIElement) -> CGRect? {
         guard let position = cgPoint(element, kAXPositionAttribute as CFString),
               let size = cgSize(element, kAXSizeAttribute as CFString) else { return nil }
         return CGRect(origin: position, size: size)

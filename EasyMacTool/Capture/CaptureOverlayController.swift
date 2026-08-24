@@ -19,6 +19,12 @@ final class CaptureOverlayController: NSObject, SelectionViewDelegate {
     private var panels: [NSPanel] = []
     private var selectionViews: [SelectionView] = []
     private var keyMonitor: Any?
+    /// P1-18: local monitor 只有 app 激活时才收到事件；LSUIElement app 未激活时
+    /// 键盘事件派发给前台 app。global monitor 兜底 Esc。
+    private var escGlobalMonitor: Any?
+    /// P1-18: 右键取消路径（本地 + 全局，与截图 overlay 行为一致）。
+    private var rightMouseLocalMonitor: Any?
+    private var rightMouseGlobalMonitor: Any?
     private var isPresented = false
     private let windowDetector = WindowDetector()
     private let mode: CaptureOverlayMode
@@ -74,6 +80,26 @@ final class CaptureOverlayController: NSObject, SelectionViewDelegate {
             }
             return event
         }
+        // LSUIElement + nonactivatingPanel：本 app 未激活时键盘事件派发给
+        // 前台 app，local monitor 收不到 Esc。global monitor 兜底。
+        escGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                self?.cancel()
+            }
+        }
+        // 右键取消路径（本地 + 全局，与截图 overlay 行为一致）。
+        rightMouseLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] _ in
+            self?.cancel()
+            return nil
+        }
+        rightMouseGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .rightMouseDown) { [weak self] _ in
+            self?.cancel()
+        }
+        // Activate so NSCursor APIs and cursor rects take effect（参照
+        // OverlayWindowController 同款理由：LSUIElement 后台 app 的光标变更
+        // 未激活时被 WindowServer 忽略）。结束时调用方经 completion(nil) →
+        // frontmost?.activate 归还焦点。
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func cancel() {
@@ -94,11 +120,15 @@ final class CaptureOverlayController: NSObject, SelectionViewDelegate {
             cancel()
             return
         }
+        // view 局部坐标 → 全局 NSScreen 坐标 → CG 全局坐标（主屏左上原点）。
+        // 原实现 x 未加 screen origin、y 相对本屏顶部，副屏整体错位（潜伏 bug）。
+        let screenRect = view.window?.convertToScreen(view.convert(rect, to: nil)) ?? rect
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
         let cgRect = CGRect(
-            x: rect.minX,
-            y: screen.frame.maxY - rect.maxY,
-            width: rect.width,
-            height: rect.height
+            x: screenRect.minX,
+            y: primaryHeight - screenRect.maxY,
+            width: screenRect.width,
+            height: screenRect.height
         )
         tearDown()
         switch mode {
@@ -109,11 +139,27 @@ final class CaptureOverlayController: NSObject, SelectionViewDelegate {
                         windowID: windowID,
                         pointSize: nil
                     )
+                    // P2: 捕获失败不再静默吞掉（原直接 completion(nil)，
+                    // 用户点选窗口后无任何反馈）。
+                    if image == nil {
+                        ToastWindow.show(
+                            message: L10n.windowCaptureFailed,
+                            on: screen,
+                            duration: 3.0
+                        )
+                    }
                     self.completion(image.map { .image($0) })
                 }
             } else {
                 Task { @MainActor in
                     let image = await ScreenCapturer.captureRegion(rect: cgRect, screen: screen)
+                    if image == nil {
+                        ToastWindow.show(
+                            message: L10n.windowCaptureFailed,
+                            on: screen,
+                            duration: 3.0
+                        )
+                    }
                     self.completion(image.map { .image($0) })
                 }
             }
@@ -126,6 +172,18 @@ final class CaptureOverlayController: NSObject, SelectionViewDelegate {
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
+        }
+        if let escGlobalMonitor {
+            NSEvent.removeMonitor(escGlobalMonitor)
+            self.escGlobalMonitor = nil
+        }
+        if let rightMouseLocalMonitor {
+            NSEvent.removeMonitor(rightMouseLocalMonitor)
+            self.rightMouseLocalMonitor = nil
+        }
+        if let rightMouseGlobalMonitor {
+            NSEvent.removeMonitor(rightMouseGlobalMonitor)
+            self.rightMouseGlobalMonitor = nil
         }
         panels.forEach { $0.orderOut(nil) }
         panels.removeAll()

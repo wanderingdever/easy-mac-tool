@@ -178,7 +178,8 @@ final class ClipboardManager: ObservableObject {
     /// Keep clipboard history bounded even when the user raises the item count
     /// to 1000. Images retain their original TIFF data, so a count-only limit
     /// is insufficient to protect the process from memory pressure.
-    private static let maximumImagePayloadBytes = 20 * 1024 * 1024
+    /// P1-35(1): nonisolated——后台 readContent 生成缩略图时需要读取该上限。
+    private nonisolated(unsafe) static let maximumImagePayloadBytes = 20 * 1024 * 1024
     /// 文本条目单条大小上限：防止用户复制超大文本（如导出的 JSON、日志全选）
     /// 导致内存尖峰 + JSON 编码耗时（主线程）+ 搜索过滤卡顿。与图片上限对称。
     private static let maximumTextPayloadBytes = 5 * 1024 * 1024
@@ -267,6 +268,11 @@ final class ClipboardManager: ObservableObject {
     /// 历史数据是否已从磁盘加载完成。loadFromDisk 是异步的，初次打开剪切板
     /// 面板时可能尚未加载完——视图据此显示加载态而非误判为空历史。
     @Published private(set) var isLoaded = false
+    /// 存储只读保护模式（P1-34）：磁盘 metadata 存在但解密/解码失败时置位。
+    /// 置位后本会话禁用一切持久化（schedulePersist/saveToDisk/saveToDiskSync），
+    /// 防止近空的 items 覆盖磁盘存量、孤儿扫描误删全部历史图片——
+    /// 单次 Keychain 瞬时异常即静默永久丢失全部历史。
+    private var isStorageReadonly = false
     /// 剪贴板分组（v2）。条目通过 `ClipboardItem.groupID` 归属到某一分组。
     @Published private(set) var groups: [ClipboardGroup] = []
     /// 数据代次：items 每次变化 +1。供搜索过滤结果缓存判定失效（避免 1000 条
@@ -441,7 +447,7 @@ final class ClipboardManager: ObservableObject {
     /// sync 会等待所有 pending 的异步 saveToDisk 完成，再执行自己的写入，
     /// 避免旧异步 Task 覆盖最新数据。牺牲几十毫秒的主线程时间换取数据安全。
     private func saveToDiskSync() {
-        guard persistentHistoryEnabled, Self.storageIsAvailable else { return }
+        guard persistentHistoryEnabled, !isStorageReadonly, Self.storageIsAvailable else { return }
         let dir = Self.storageDirectory
         let imgDir = Self.imagesDirectoryURL
         let metaURL = Self.metadataURL
@@ -589,6 +595,13 @@ final class ClipboardManager: ObservableObject {
             // token 检查：若期间有新 reapply 进入，旧 Task 放弃 write。
             // Task.isCancelled 也检查（双保险）。
             guard let self, !Task.isCancelled, token == reapplyToken else { return }
+            // P1-35: 冷图 warmUp 后数据仍为 nil（磁盘文件被删/损坏）时放弃 write。
+            // item.write 会先 clearContents 再写空内容，直接执行会把用户当前
+            // 剪贴板清空。此时提示并保留剪贴板现状。
+            if case .image(let data, _) = item.kind, data == nil {
+                ToastWindow.show(message: L10n.clipboardImageReapplyFailed)
+                return
+            }
             // 在 write 之前记录 changeCount，write 后读取实际 changeCount 作为抑制值。
             item.write(to: .general)
             suppressUntilChangeCount = NSPasteboard.general.changeCount
@@ -774,19 +787,34 @@ final class ClipboardManager: ObservableObject {
         currentReapplyTask?.cancel()
         currentReapplyTask = Task { [weak self] in
             guard let self, !Task.isCancelled, token == reapplyToken else { return }
-            let pb = NSPasteboard.general
-            pb.clearContents()
             let allFiles = selected.allSatisfy { if case .file = $0.kind { return true } else { return false } }
             if allFiles {
+                let pb = NSPasteboard.general
+                pb.clearContents()
                 let urls = selected.flatMap { item -> [URL] in
                     if case .file(let u) = item.kind { return u } else { return [] }
                 }
                 pb.writeObjects(urls as [NSPasteboardWriting])
             } else {
-                let rich = Self.batchAttributedString(selected)
-                pb.writeObjects([rich])
-                let plain = Self.batchPlainText(selected)
-                if !plain.isEmpty { pb.setString(plain, forType: .string) }
+                // P1-35(2): 富文本装配移后台——原先主线程 batchAttributedString
+                // 逐个 fullImage 触发 NSImage(data:) 全尺寸构造，批量多图时
+                // 明显卡顿。先快照 Sendable 片段、后台装配，回主线程再
+                // clearContents + 写入（清空与写入之间无 await 间隙，不会
+                // 覆盖间隙期用户在其他 app 的复制）。
+                let pieces = Self.batchPieces(for: selected)
+                let output = await Task.detached(priority: .userInitiated) {
+                    SendableBatchOutput(
+                        rich: Self.batchAttributedString(pieces: pieces),
+                        plain: pieces.compactMap { piece -> String? in
+                            if case .text(let text) = piece { return text } else { return nil }
+                        }.joined(separator: "\n")
+                    )
+                }.value
+                guard !Task.isCancelled, token == reapplyToken else { return }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.writeObjects([output.rich])
+                if !output.plain.isEmpty { pb.setString(output.plain, forType: .string) }
             }
             suppressUntilChangeCount = NSPasteboard.general.changeCount
             // 把选中项移到最前（保持顺序 reversed 以避免索引漂移）。
@@ -807,34 +835,59 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
-    /// 批量纯文本：文本/链接/颜色用其字符串，文件用路径，图片跳过。
-    private static func batchPlainText(_ items: [ClipboardItem]) -> String {
-        items.compactMap { item -> String? in
-            if case .file(let urls) = item.kind {
-                return urls.map(\.path).joined(separator: "\n")
+    /// P1-35(2): 批量富文本片段的 Sendable 快照。ClipboardItem 是
+    /// @MainActor 对象，跨隔离前把内容提取为值类型；图片以原始 data
+    /// 携带（冷数据 data == nil 跳过，与原 fullImage 语义一致），
+    /// 后台构造 NSImage。
+    private nonisolated enum BatchPiece: Sendable {
+        case text(String)
+        case imageData(Data)
+    }
+
+    private static func batchPieces(for items: [ClipboardItem]) -> [BatchPiece] {
+        items.compactMap { item -> BatchPiece? in
+            switch item.kind {
+            case .image(let data, _):
+                return data.map { .imageData($0) }
+            case .file(let urls):
+                return .text(urls.map(\.path).joined(separator: "\n"))
+            default:
+                return Self.plainText(for: item).map { .text($0) }
             }
-            return Self.plainText(for: item)
-        }.joined(separator: "\n")
+        }
     }
 
     /// 批量富文本：文本/链接/颜色合并为文本，图片内嵌为附件。
-    private static func batchAttributedString(_ items: [ClipboardItem]) -> NSAttributedString {
+    /// P1-35(2): nonisolated——在后台线程执行（图片 NSImage(data:) 构造
+    /// 是主要成本；NSAttributedString/NSTextAttachment 为不可变模型
+    /// 对象，后台构造安全）。
+    private nonisolated static func batchAttributedString(pieces: [BatchPiece]) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        for item in items {
-            if case .image = item.kind {
-                if let img = item.fullImage {
+        for piece in pieces {
+            switch piece {
+            case .imageData(let data):
+                if let img = NSImage(data: data) {
                     let attach = NSTextAttachment()
                     attach.image = img
                     result.append(NSAttributedString(attachment: attach))
                     result.append(NSAttributedString(string: "\n"))
                 }
-            } else if let text = Self.plainText(for: item) {
+            case .text(let text):
                 result.append(NSAttributedString(string: text + "\n"))
-            } else if case .file(let urls) = item.kind {
-                result.append(NSAttributedString(string: urls.map(\.path).joined(separator: "\n") + "\n"))
             }
         }
         return result
+    }
+
+    /// P1-35(2): 后台装配结果跨隔离包装（NSAttributedString 非 Sendable）。
+    private nonisolated final class SendableBatchOutput: @unchecked Sendable {
+        let rich: NSAttributedString
+        let plain: String
+
+        init(rich: NSAttributedString, plain: String) {
+            self.rich = rich
+            self.plain = plain
+        }
     }
 
     func clearHistory() {
@@ -995,8 +1048,21 @@ final class ClipboardManager: ObservableObject {
         let plainString: String? = hasString ? pb.string(forType: .string) : nil
         let rtfData: Data? = (hasString && pb.availableType(from: [.rtf]) != nil)
             ? pb.data(forType: .rtf) : nil
+
+        // P1-35(1): 缩略图与像素尺寸在后台一并生成（ImageIO 端降采样），
+        // 主线程 makeItem 直接复用——原先完成回调回主线程才调
+        // makeThumbnail/readPixelSize，复制大图瞬间会同步解码整张 TIFF。
+        var imageThumbnail: CGImage?
+        var imagePixelSize: (width: Int, height: Int)?
+        if let tiffData, tiffData.count <= Self.maximumImagePayloadBytes {
+            imageThumbnail = ClipboardItem.makeThumbnailCGImage(from: tiffData, max: 256)
+            imagePixelSize = ClipboardItem.readPixelSize(from: tiffData)
+        }
+
         return CapturedContent(fileURLs: fileURLs,
                                tiffData: tiffData,
+                               imageThumbnail: imageThumbnail,
+                               imagePixelSize: imagePixelSize,
                                urlTypeString: urlTypeString,
                                plainString: plainString,
                                rtfData: rtfData,
@@ -1037,9 +1103,11 @@ final class ClipboardManager: ObservableObject {
                                  sourceAppName: content.sourceName,
                                  sourceAppTint: tint)
         }
-        // 图片（缩略图生成失败则继续往下尝试 URL/文本）。
+        // 图片（缩略图在后台 readQueue 已预生成，此处仅包装；生成失败则
+        // 继续往下尝试 URL/文本——与原语义一致）。
         if let tiff = content.tiffData, tiff.count <= Self.maximumImagePayloadBytes,
-           let thumbnail = ClipboardItem.makeThumbnail(from: tiff, max: 256) {
+           let thumbnailCG = content.imageThumbnail {
+            let thumbnail = ClipboardItem.makeNSImage(from: thumbnailCG)
             if let bundleID = content.sourceAppBundleID,
                let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
                let appIcon = app.icon {
@@ -1050,7 +1118,7 @@ final class ClipboardManager: ObservableObject {
                                      sourceAppName: content.sourceName,
                                      sourceAppTint: tint)
             item.imageFileURL = Self.imagesDirectoryURL.appendingPathComponent("\(item.id.uuidString).tiff")
-            item.imagePixelSize = ClipboardItem.readPixelSize(from: tiff)
+            item.imagePixelSize = content.imagePixelSize
             return item
         }
         // URL（带 string 伴生）。
@@ -1102,9 +1170,13 @@ final class ClipboardManager: ObservableObject {
 
     /// 后台读取的剪贴板原始内容（Sendable）：主线程据此构建 ClipboardItem。
     /// 只携带原始数据与来源元数据，pasteboard 读取完全在后台队列完成。
+    /// P1-35(1): 附带后台预生成的降采样缩略图与像素尺寸，主线程 makeItem
+    /// 不再解码大图（CGImage SDK 声明 @unchecked Sendable，跨隔离安全）。
     nonisolated private struct CapturedContent: Sendable {
         let fileURLs: [URL]?
         let tiffData: Data?
+        let imageThumbnail: CGImage?
+        let imagePixelSize: (width: Int, height: Int)?
         let urlTypeString: String?
         let plainString: String?
         let rtfData: Data?
@@ -1151,7 +1223,8 @@ final class ClipboardManager: ObservableObject {
     /// 但 0.3 秒窗口已足够短，用户感知不到延迟且数据丢失风险大幅降低。
     /// app 退出时由 stop() → saveToDiskSync() 强制同步 flush。
     private func schedulePersist() {
-        guard persistentHistoryEnabled else { return }
+        // P1-34: 只读保护模式下禁写（存储损坏，防覆盖磁盘存量）。
+        guard persistentHistoryEnabled, !isStorageReadonly else { return }
         saveTimer?.invalidate()
         // 同 rescheduleTimer：用 .common 模式避免 NSMenu 模态期间保存停滞。
         let t = Timer(timeInterval: 0.3, repeats: false) { [weak self] _ in
@@ -1168,7 +1241,8 @@ final class ClipboardManager: ObservableObject {
     /// - 清理已删除条目对应的磁盘图片文件（pendingImageDeletions）
     /// 文件 I/O 在后台队列执行，避免阻塞主线程。
     private func saveToDisk() {
-        guard persistentHistoryEnabled, Self.storageIsAvailable else { return }
+        // P1-34: 只读保护模式下禁写（存储损坏，防覆盖磁盘存量与孤儿扫描删图）。
+        guard persistentHistoryEnabled, !isStorageReadonly, Self.storageIsAvailable else { return }
         let dir = Self.storageDirectory
         let imgDir = Self.imagesDirectoryURL
         let metaURL = Self.metadataURL
@@ -1289,7 +1363,16 @@ final class ClipboardManager: ObservableObject {
         // Step 1: 后台读取 JSON 文件数据（纯 Data，无 @MainActor 依赖）
         DispatchQueue.global(qos: .userInitiated).async {
             guard let fileData = ClipboardStorageCrypto.openFileOrLegacy(at: metaURL) else {
-                Task { @MainActor in self.items = []; self.isLoaded = true }
+                // P1-34: 文件存在但解密/读取失败（Keychain 瞬时异常、IO 错误）
+                // 不能当合法空历史——若放任后续保存，近空 items 会覆盖磁盘存量，
+                // 且首轮保存的孤儿扫描会把 images/ 下全部 tiff 删光。进入只读
+                // 保护模式：本会话禁写，保住磁盘数据。
+                Task { @MainActor in
+                    self.items = []
+                    self.isLoaded = true
+                    self.isStorageReadonly = true
+                    ToastWindow.show(message: L10n.clipboardHistoryLoadFailedReadonly)
+                }
                 return
             }
             // Step 2: 回主线程解码 JSON（ClipboardItem 是 @MainActor 隔离）
@@ -1310,8 +1393,12 @@ final class ClipboardManager: ObservableObject {
                     self.groups = []
                 } else {
                     Self.logger.error("Load failed: decode error")
+                    // P1-34: decode 双失败与解密失败同路径——数据损坏而非空历史，
+                    // 只读保护防止后续保存覆盖/孤儿扫描删图。
                     self.items = []
                     self.isLoaded = true
+                    self.isStorageReadonly = true
+                    ToastWindow.show(message: L10n.clipboardHistoryLoadFailedReadonly)
                     return
                 }
                 let hotCutoff = Date().addingTimeInterval(-Self.hotDataCutoff)
@@ -1434,7 +1521,11 @@ final class ClipboardManager: ObservableObject {
         // contentKind 检查 O(1) 排除，避免无意义的 switch 匹配。
         if a.contentKind != b.contentKind { return false }
         switch (a.kind, b.kind) {
-        case (.text(let x), .text(let y)): return x == y
+        case (.text(let x), .text(let y)):
+            // P2: 长度短路——大文本（上限 MB 级）的 String == 是 O(n)
+            // 比较，遍历全部历史去重时对多条大文本逐字符比较开销大；
+            // count 不同直接排除（与下方 image 的 count 短路同思路）。
+            return x.count == y.count && x == y
         case (.url(let x, _), .url(let y, _)): return x == y
         case (.image(let x, _), .image(let y, _)):
             // 冷数据 data=nil 不参与去重（无法可靠比较，随过期清理淘汰）

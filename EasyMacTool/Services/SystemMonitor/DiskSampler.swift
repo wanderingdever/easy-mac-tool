@@ -27,6 +27,9 @@ nonisolated final class DiskSampler: @unchecked Sendable {
     private var sessionTotals: [String: DiskIOCounters] = [:]
     private var metadataCache: [String: (metadata: DiskMetadata, updatedAt: TimeInterval)] = [:]
     private static let metadataRefreshInterval: TimeInterval = 30
+    /// P2: 失败元数据（diskutil 未返回可用结果）的短重试 TTL——避免一次
+    /// 瞬时失败被 30s 完整 TTL 缓存住，期间读写速率/容量一直显示未知。
+    private static let failedMetadataRetryInterval: TimeInterval = 3
     private static let maxGap: TimeInterval = 15
     private static let diskutilTimeout: DispatchTimeInterval = .seconds(2)
     private static let diskutilTerminationGrace: DispatchTimeInterval = .milliseconds(250)
@@ -142,7 +145,12 @@ nonisolated final class DiskSampler: @unchecked Sendable {
 
     private func metadata(for volume: MountedVolume, now: TimeInterval, refresh: Bool) -> DiskMetadata {
         if let cached = metadataCache[volume.mountPath] {
-            if !refresh || now - cached.updatedAt < Self.metadataRefreshInterval {
+            // P2: 失败结果（bsdName 为 nil = diskutil 未返回可用元数据）按
+            // 3s 短 TTL 重试；成功结果维持 30s 完整刷新间隔。
+            let ttl = cached.metadata.bsdName == nil
+                ? Self.failedMetadataRetryInterval
+                : Self.metadataRefreshInterval
+            if !refresh || now - cached.updatedAt < ttl {
                 return cached.metadata
             }
         }

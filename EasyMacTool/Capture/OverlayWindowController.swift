@@ -74,11 +74,7 @@ class OverlayWindowController {
     private var editController: EditWindowController?
     private var activeSelectionView: SelectionView?
     private var activeScreen: NSScreen?
-    private var historyEntries: [HistoryEntry] = []
-    private var historyEntryIndex: Int?
-    private var historyEditorDrafts: [URL: EditWindowController.RestorableState] = [:]
     private var activeEditorContext: ActiveEditorContext?
-    private var currentEditHistoryDraft: CurrentEditHistoryDraft?
     private let windowDetector = WindowDetector()
     private let windowSnapshotLoader: WindowSnapshotLoader
     private let windowImageLoader: WindowImageLoader
@@ -138,20 +134,6 @@ class OverlayWindowController {
         let overrideBaseImage: NSImage?
         let windowBaseImage: NSImage?
         let isWindowCapture: Bool
-    }
-
-    private struct CurrentEditHistoryDraft {
-        let captureRect: CGRect
-        let screen: NSScreen
-        let selectionRect: NSRect
-        let selectionViewRect: NSRect
-        weak var hostSelectionView: SelectionView?
-        let selectionViewState: SelectionViewState
-        let preSnapshot: CGImage?
-        let overrideBaseImage: NSImage?
-        let windowBaseImage: NSImage?
-        let isWindowCapture: Bool
-        var editorState: EditWindowController.RestorableState?
     }
 
     private struct SelectionViewState {
@@ -707,10 +689,12 @@ class OverlayWindowController {
             if self?.editController?.deleteSelectedAnnotationFromKeyboard(for: event) == true {
                 return nil
             }
-            if self?.switchHistoryImageFromKeyboard(for: event) == true {
-                return nil
-            }
             if event.keyCode == 53 { // Escape
+                // P1-19(1): 忽略 dismissActiveEventTrackingSurface 注入的
+                // ESC（关闭菜单用），避免刚呈现的遮罩被自己注入的事件取消。
+                if Self.isInjectedEscapeEvent(event) {
+                    return event
+                }
                 if self?.colorSamplerActiveProvider() == true {
                     return event
                 }
@@ -745,6 +729,10 @@ class OverlayWindowController {
                 return
             }
             if event.keyCode == 53 {
+                // P1-19(1): 同 escLocalMonitor——忽略注入的 ESC。
+                if Self.isInjectedEscapeEvent(event) {
+                    return
+                }
                 guard self?.colorSamplerActiveProvider() != true else { return }
                 self?.cancel()
             }
@@ -756,13 +744,11 @@ class OverlayWindowController {
         magnifierLensPanelKeyDownGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             _ = self?.handleMagnifierLensPanelCopyShortcut(for: event, allowsPlainC: false)
         }
-        mouseMovedLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-            self?.refreshMagnifierLensPanelContent()
-            return event
-        }
-        mouseMovedGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            self?.refreshMagnifierLensPanelContent()
-        }
+        // P1-19(2): 鼠标移动监听移至镜头生命周期（setupMagnifierLensPanel
+        // 注册 / dismissMagnifierLensPanel 移除）。原实现 presentOverlay 全程
+        // 挂载 local+global 两层 monitor，选区完成后镜头已关仍逐事件空跑
+        // 回调；叠加 panel 内部的第三层 local monitor（已删除）构成三层
+        // 冗余监听。
         rightMouseLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
             if self?.editController?.isTextEditing == true {
                 return event
@@ -862,6 +848,17 @@ class OverlayWindowController {
         return mode.rawValue as String == RunLoop.Mode.eventTracking.rawValue
     }
 
+    /// P1-19(1): 注入 ESC 的标记值（"EMT"）。dismissActiveEventTrackingSurface
+    /// 通过 HID tap 注入的 ESC 用于关闭菜单等 event tracking surface；注入
+    /// 事件与 presentOverlay 注册的 Esc 监听存在竞态——被自身 escLocal/Global
+    /// Monitor 捕获时会把刚呈现的遮罩立即取消（"遮罩一闪即消"）。带标记的
+    /// 事件在 monitor 侧被识别并忽略。
+    private static let injectedEscapeMarker: Int64 = 0x454D54
+
+    private static func isInjectedEscapeEvent(_ event: NSEvent) -> Bool {
+        event.cgEvent?.getIntegerValueField(.eventSourceUserData) == injectedEscapeMarker
+    }
+
     private static func dismissActiveEventTrackingSurface() {
         NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
 
@@ -870,6 +867,8 @@ class OverlayWindowController {
         let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false)
         keyDown?.flags = []
         keyUp?.flags = []
+        keyDown?.setIntegerValueField(.eventSourceUserData, value: injectedEscapeMarker)
+        keyUp?.setIntegerValueField(.eventSourceUserData, value: injectedEscapeMarker)
         keyDown?.post(tap: .cghidEventTap)
         keyUp?.post(tap: .cghidEventTap)
     }
@@ -1029,8 +1028,8 @@ class OverlayWindowController {
     }
 
     private func enterSuspendedSelection() {
-        guard let suspendedDraft else { return }
-        let screen = screenForSuspendedDraft(suspendedDraft)
+        guard let suspendedDraft,
+              let screen = screenForSuspendedDraft(suspendedDraft) else { return }
         guard let window = windows.first(where: { $0.screen == screen }),
               let selectionView = window.contentView as? SelectionView
         else { return }
@@ -1068,7 +1067,7 @@ class OverlayWindowController {
         )
     }
 
-    private func screenForSuspendedDraft(_ draft: SuspendedEditDraft) -> NSScreen {
+    private func screenForSuspendedDraft(_ draft: SuspendedEditDraft) -> NSScreen? {
         if let displayID = draft.screenDisplayID,
            let screen = NSScreen.screens.first(where: {
                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
@@ -1078,7 +1077,8 @@ class OverlayWindowController {
         if let screen = NSScreen.screens.first(where: { $0.frame == draft.screenFrame }) {
             return screen
         }
-        return screenForMouseLocation() ?? NSScreen.main ?? NSScreen.screens.first!
+        // 显示器重排瞬间 screens 可能短暂为空，返回 nil 让调用方兜底退出。
+        return screenForMouseLocation() ?? NSScreen.main ?? NSScreen.screens.first
     }
 
     private func screenForMouseLocation() -> NSScreen? {
@@ -1211,8 +1211,8 @@ class OverlayWindowController {
         chipWindow?.dismiss()
         chipWindow = nil
 
-        magnifierLensPanel?.dismiss()
-        magnifierLensPanel = nil
+        // P1-19(2): 统一走 dismissMagnifierLensPanel（含监听移除）。
+        dismissMagnifierLensPanel()
         magnifierLensPanelFormat = .hex
 
         if let m = escLocalMonitor { NSEvent.removeMonitor(m); escLocalMonitor = nil }
@@ -1239,10 +1239,6 @@ class OverlayWindowController {
         activeSelectionView = nil
         activeScreen = nil
         activeEditorContext = nil
-        currentEditHistoryDraft = nil
-        historyEditorDrafts.removeAll()
-        historyEntries.removeAll()
-        historyEntryIndex = nil
     }
 
     // MARK: - Coordinate Conversion
@@ -1276,7 +1272,29 @@ class OverlayWindowController {
         magnifierLensPanel = lens
         magnifierLensPanelFormat = .hex
         lens.show()
+        // P1-19(2): 鼠标移动监听随镜头注册（local 覆盖本 app 事件，
+        // global 覆盖 overlay 未激活时的其他 app 事件）。
+        if mouseMovedLocalMonitor == nil {
+            mouseMovedLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                self?.refreshMagnifierLensPanelContent()
+                return event
+            }
+        }
+        if mouseMovedGlobalMonitor == nil {
+            mouseMovedGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+                self?.refreshMagnifierLensPanelContent()
+            }
+        }
         refreshMagnifierLensPanelContent()
+    }
+
+    /// P1-19(2): 统一的镜头关闭路径——dismiss 面板并移除随其注册的鼠标
+    /// 移动监听（原监听挂满整个编辑会话，镜头关闭后逐事件空跑）。
+    private func dismissMagnifierLensPanel() {
+        magnifierLensPanel?.dismiss()
+        magnifierLensPanel = nil
+        if let m = mouseMovedLocalMonitor { NSEvent.removeMonitor(m); mouseMovedLocalMonitor = nil }
+        if let m = mouseMovedGlobalMonitor { NSEvent.removeMonitor(m); mouseMovedGlobalMonitor = nil }
     }
 
     private func refreshMagnifierLensPanelContent() {
@@ -1353,10 +1371,9 @@ class OverlayWindowController {
             value = rgb
             ClipboardManager.copyToClipboard(text: rgb, skipHistory: true)
         }
-        if Defaults.historyCacheEnabled {
-            HistoryManager.shared.addColor(hex: hex)
-            Defaults.lastPickedColorHex = hex
-        }
+        // P1-27: HistoryManager 是空壳 stub（addColor 为 no-op）。
+        // 上次取色记忆与历史缓存开关解耦，无条件记住。
+        Defaults.lastPickedColorHex = hex
         let toastScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         ToastWindow.show(message: L10n.colorCopied(value), on: toastScreen)
     }
@@ -1388,8 +1405,8 @@ extension OverlayWindowController: SelectionViewDelegate {
 
     func selectionDidComplete(rect: NSRect, inView view: NSView, isWindowSelection: Bool, windowID: CGWindowID?) {
         // Selection is done — the lens has served its purpose during drag.
-        magnifierLensPanel?.dismiss()
-        magnifierLensPanel = nil
+        // P1-19(2): 统一走 dismissMagnifierLensPanel（含监听移除）。
+        dismissMagnifierLensPanel()
 
         guard let window = view.window, let screen = window.screen else {
             cancel()
@@ -1409,9 +1426,6 @@ extension OverlayWindowController: SelectionViewDelegate {
         if editController != nil {
             // Selection was adjusted — it no longer matches the clicked
             // window's bounds, so window-only effects no longer apply.
-            historyEntryIndex = nil
-            currentEditHistoryDraft = nil
-            historyEditorDrafts.removeAll()
             editController?.isWindowCapture = false
             editController?.updateLayout(
                 selectionRect: screenRect,
@@ -1702,191 +1716,9 @@ extension OverlayWindowController: SelectionViewDelegate {
         editController?.show()
     }
 
-    private func switchHistoryImageFromKeyboard(for event: NSEvent) -> Bool {
-        guard postCaptureAction == .edit,
-              let editController,
-              !editController.blocksHistoryNavigation
-        else {
-            return false
-        }
-        if HotkeyManager.eventMatchesPreviousHistoryImageHotkey(event) {
-            return switchHistoryImage(offset: 1)
-        }
-        if HotkeyManager.eventMatchesNextHistoryImageHotkey(event) {
-            return switchHistoryImage(offset: -1)
-        }
-        return false
-    }
-
-    private func switchHistoryImage(offset: Int) -> Bool {
-        refreshHistoryEntriesIfNeeded()
-        guard !historyEntries.isEmpty else { return false }
-
-        if historyEntryIndex == nil {
-            guard offset > 0 else { return true }
-            captureCurrentEditHistoryDraftIfNeeded()
-        } else if historyEntryIndex == currentEditDraftIndex {
-            currentEditHistoryDraft?.editorState = editController?.restorableState()
-        } else {
-            captureCurrentHistoryEditorDraftIfNeeded()
-        }
-
-        var nextIndex: Int
-        if let currentIndex = historyEntryIndex {
-            nextIndex = currentIndex + offset
-        } else {
-            guard offset > 0 else { return true }
-            nextIndex = 0
-        }
-        let minimumIndex = currentEditHistoryDraft == nil ? 0 : -1
-        guard nextIndex >= minimumIndex, nextIndex < historyEntries.count else { return true }
-
-        if nextIndex == currentEditDraftIndex {
-            return restoreCurrentEditHistoryDraft(at: nextIndex)
-        }
-
-        var image: NSImage?
-        while nextIndex >= 0, nextIndex < historyEntries.count {
-            image = HistoryManager.shared.image(for: historyEntries[nextIndex])
-            if image != nil {
-                break
-            }
-            nextIndex += offset
-        }
-        if nextIndex == currentEditDraftIndex {
-            return restoreCurrentEditHistoryDraft(at: nextIndex)
-        }
-        guard let image else {
-            return true
-        }
-        guard let screen = activeScreen ?? NSScreen.screens.first,
-              let window = windows.first(where: { $0.screen == screen }),
-              let selectionView = window.contentView as? SelectionView
-        else { return false }
-
-        editController?.tearDown()
-        editController = nil
-
-        let displayMetrics = Self.displayMetrics(for: image.size, on: screen)
-        let visibleRect = Self.visibleRectInSelectionView(for: screen)
-        let viewRect = NSRect(
-            x: visibleRect.midX - displayMetrics.viewportSize.width / 2,
-            y: visibleRect.midY - displayMetrics.viewportSize.height / 2,
-            width: displayMetrics.viewportSize.width,
-            height: displayMetrics.viewportSize.height
-        )
-        let screenRect = convertToScreenRect(viewRect, view: selectionView)
-        let cgRect = convertToCGRect(screenRect)
-
-        selectionView.updateSelectionRect(viewRect)
-        selectionView.selectionSizeLabelOverride = Self.scaleLabelText(
-            imageSize: image.size,
-            displaySize: displayMetrics.canvasSize
-        )
-        selectionView.selectionLocked = true
-        selectionView.selectionInteractionEnabled = false
-
-        activeSelectionView = selectionView
-        activeScreen = screen
-        historyEntryIndex = nextIndex
-        let historyDraft = historyEditorDrafts[historyEntries[nextIndex].fileURL]
-
-        showEditor(
-            captureRect: cgRect,
-            screen: screen,
-            selectionRect: screenRect,
-            selectionViewRect: viewRect,
-            hostSelectionView: selectionView,
-            preSnapshot: nil,
-            overrideBaseImage: image,
-            windowBaseImage: nil,
-            isWindowCapture: false
-        )
-        if let historyDraft {
-            editController?.restoreState(historyDraft)
-        }
-        return true
-    }
-
-    private var currentEditDraftIndex: Int? {
-        currentEditHistoryDraft == nil ? nil : -1
-    }
-
-    private func captureCurrentEditHistoryDraftIfNeeded() {
-        guard currentEditHistoryDraft == nil,
-              let editController,
-              let context = activeEditorContext,
-              let activeSelectionView = context.hostSelectionView
-        else { return }
-
-        currentEditHistoryDraft = CurrentEditHistoryDraft(
-            captureRect: context.captureRect,
-            screen: context.screen,
-            selectionRect: context.selectionRect,
-            selectionViewRect: context.selectionViewRect,
-            hostSelectionView: activeSelectionView,
-            selectionViewState: SelectionViewState(selectionView: activeSelectionView),
-            preSnapshot: context.preSnapshot,
-            overrideBaseImage: context.overrideBaseImage,
-            windowBaseImage: context.windowBaseImage,
-            isWindowCapture: editController.isWindowCapture,
-            editorState: editController.restorableState()
-        )
-    }
-
-    private func captureCurrentHistoryEditorDraftIfNeeded() {
-        guard let historyEntryIndex,
-              historyEntryIndex >= 0,
-              historyEntryIndex < historyEntries.count,
-              let editorState = editController?.restorableState()
-        else { return }
-
-        historyEditorDrafts[historyEntries[historyEntryIndex].fileURL] = editorState
-    }
-
-    private func restoreCurrentEditHistoryDraft(at index: Int) -> Bool {
-        guard let draft = currentEditHistoryDraft,
-              let selectionView = draft.hostSelectionView
-        else { return true }
-
-        editController?.tearDown()
-        editController = nil
-
-        selectionView.updateSelectionRect(draft.selectionViewRect)
-        draft.selectionViewState.apply(to: selectionView)
-
-        activeSelectionView = selectionView
-        activeScreen = draft.screen
-        historyEntryIndex = index
-
-        showEditor(
-            captureRect: draft.captureRect,
-            screen: draft.screen,
-            selectionRect: draft.selectionRect,
-            selectionViewRect: draft.selectionViewRect,
-            hostSelectionView: selectionView,
-            preSnapshot: draft.preSnapshot,
-            overrideBaseImage: draft.overrideBaseImage,
-            windowBaseImage: draft.windowBaseImage,
-            isWindowCapture: draft.isWindowCapture
-        )
-        if let editorState = draft.editorState {
-            editController?.restoreState(editorState)
-        }
-        return true
-    }
-
-    private func refreshHistoryEntriesIfNeeded() {
-        guard historyEntries.isEmpty else { return }
-        historyEntries = HistoryManager.shared.imageEntries()
-    }
-
     func selectionDidChange(rect: NSRect, inView view: NSView) {
         guard let _ = view.window else { return }
         // A resize/move drag changes the rect away from the clicked window.
-        historyEntryIndex = nil
-        currentEditHistoryDraft = nil
-        historyEditorDrafts.removeAll()
         editController?.isWindowCapture = false
         let screenRect = convertToScreenRect(rect, view: view)
         let cgRect = convertToCGRect(screenRect)

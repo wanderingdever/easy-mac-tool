@@ -76,6 +76,31 @@ enum EditorToolbarPlacement {
     }
 }
 
+/// 后台合成任务输入快照（主线程一次性收集）。NSImage/NSScreen/Annotation
+/// 均非 Sendable，独占快照传递：合成期间主线程不再修改这些实例。
+private nonisolated struct CompositeJob: @unchecked Sendable {
+    let hasPreviewImage: Bool
+    let previewImage: NSImage?
+    let annotations: [Annotation]
+    let viewBoundsSize: CGSize
+    let overrideBaseImage: NSImage?
+    let windowBaseImage: NSImage?
+    let preSnapshot: CGImage?
+    let captureRect: CGRect
+    let screen: NSScreen
+    let isWindowCapture: Bool
+    let isBeautifyActive: Bool
+    let beautifyPreset: BeautifyPreset?
+    let beautifyPadding: CGFloat?
+    let beautifyShadowEnabled: Bool
+    let wallpaperImage: NSImage?
+    let beautifyInnerClipRadius: CGFloat?
+    let beautifyInnerShadowCornerRadius: CGFloat
+    let beautifyInnerShadowInset: CGFloat
+    let windowShadowEnabled: Bool
+    let windowShadowSize: CGFloat
+}
+
 class EditWindowController {
     private var canvasView: EditCanvasView?
     private var beautifyContainerView: BeautifyContainerView?
@@ -89,6 +114,11 @@ class EditWindowController {
     private var subToolbarView: NSView?
     private var qrCodeOverlayView: QRCodeChoiceOverlayView?
     private var qrCodeDetectionGeneration = 0
+    /// 防重入守卫：后台合成进行中忽略再次触发（合成通常 <200ms，防连点）。
+    private var isFinalizingComposite = false
+    /// tearDown 已执行标记：后台合成完成前编辑器被关闭时，
+    /// 跳过合成结果回调，避免 onComplete 双调用/迟到的贴图或保存。
+    private var hasTornDown = false
     private var captureRect: CGRect
     private var screen: NSScreen
     private var selectionRect: NSRect
@@ -240,9 +270,7 @@ class EditWindowController {
     }
 
     func show() {
-        pinEditTrace("show() entered, hostSelectionView=\(hostSelectionView != nil) override=\(overrideBaseImage != nil) rect=\(selectionRect)")
         guard let hostSelectionView else {
-            pinEditTrace("show() hostSelectionView nil -> onComplete(nil)")
             onComplete(nil)
             requestFocusReturn()
             return
@@ -1122,6 +1150,9 @@ class EditWindowController {
         container.setPadding(nil)
         container.setInnerShadowCornerRadius(BeautifyRenderer.innerCornerRadius)
         container.setInnerShadowInset(0)
+        // P2: 退出美化模式即释放壁纸大图（原保留在容器上，用户关闭美化
+        // 后壁纸位图仍常驻内存）。
+        container.wallpaperImage = nil
         isBeautifyActive = false
         toolbars.forEach { $0.setBeautifyActive(false) }
         beautifySubToolbarView?.removeFromSuperview()
@@ -1432,18 +1463,18 @@ class EditWindowController {
         toolbars.forEach { $0.setScrollCaptureActive(true) }
         hostSelectionView?.scrollCaptureActive = true
         updateEditorInteractionState()
-        // The first SCK capture runs synchronously on the main thread inside
-        // ScrollCapturer.init, blocking the run loop on a semaphore. Without
-        // forcing the view to redraw + commit here, the window backing store
-        // still shows the pre-scroll-capture chrome (green dashed border and
-        // corner handles), which would appear baked into the first frame and
-        // get carried into the stitched output.
+        // The first SCK capture now runs asynchronously on ScrollCapturer's
+        // own capture queue (captureInitialFrame). Forcing the view to
+        // redraw + commit here — before that capture is dispatched — keeps
+        // the window backing store free of the pre-scroll-capture chrome
+        // (green dashed border and corner handles), which would otherwise
+        // be baked into the first frame and carried into the stitched output.
         hostSelectionView?.display()
         CATransaction.flush()
 
         // Show the persistent hint inside the selection *before* the capturer
-        // takes its first (synchronous) frame, then exclude its window from the
-        // capture so it never bleeds into the stitched long screenshot.
+        // takes its first frame, then exclude its window from the capture so
+        // it never bleeds into the stitched long screenshot.
         let hintText = mode == .automatic ? L10n.scrollCaptureHint : L10n.scrollCaptureManualHint
         let hintWindow = ScrollCaptureHintWindow(text: hintText)
         hintWindow.present(in: selectionRect)
@@ -1466,11 +1497,20 @@ class EditWindowController {
         // AutoScroller's event tap; manual mode intentionally lets it pass.
         hostSelectionView?.window?.ignoresMouseEvents = true
         NSApp.deactivate()
-        switch mode {
-        case .automatic:
-            startAutoScroll(capturer: capturer)
-        case .manual:
-            startManualScrollCapture(capturer: capturer)
+        // 首帧（拼接基准）在后台捕获完成后才启动滚动；滚动工具栏/控制钮
+        // 位于选区外、overlay 走 sharingType 排除，时机后移不影响帧内容。
+        capturer.captureInitialFrame { [weak self] ok in
+            guard let self, self.isScrollCapturing else { return }
+            guard ok else {
+                self.stopScrollCapture()
+                return
+            }
+            switch mode {
+            case .automatic:
+                self.startAutoScroll(capturer: capturer)
+            case .manual:
+                self.startManualScrollCapture(capturer: capturer)
+            }
         }
     }
 
@@ -1487,10 +1527,15 @@ class EditWindowController {
         let stepPoints = max(60, min(180, selectionRect.height * 0.15))
         let center = CGPoint(x: captureRect.midX, y: captureRect.midY)
 
+        // P1-23(2): AutoScroller 以 units .pixel 写入 wheel1（像素语义），
+        // stepPoints 是逻辑点——Retina 上实际滚动距离减半。传前乘
+        // backingScaleFactor 换算为像素。
+        let stepPixels = Int((stepPoints * screen.backingScaleFactor).rounded())
+
         let scroller = AutoScroller(
             centerPoint: center,
             blockingRect: captureRect,
-            stepPixels: Int(stepPoints),
+            stepPixels: stepPixels,
             onKeyPressed: { [weak self] in
                 guard let self, self.isScrollCapturing else { return }
                 self.stopScrollCapture()
@@ -1672,27 +1717,29 @@ class EditWindowController {
 
     private func save() {
         canvasView?.commitActiveTextEditing()
-        guard let finalImage = currentCompositeImage() else { return }
-        let quality = Defaults.screenshotSaveQuality
+        currentCompositeImageAsync { [weak self] sendable in
+            guard let self, let finalImage = sendable?.image else { return }
+            let quality = Defaults.screenshotSaveQuality
 
-        if Defaults.askSaveLocation {
-            let suggestedName = FilenameTemplate.imageFileName(
-                for: finalImage,
-                fileExtension: quality.fileExtension,
-                consumeCounters: false
-            )
-            promptForScreenshotSaveLocation(suggestedName: suggestedName) { [weak self] chosen in
-                guard let self else { return }
-                guard let chosen else {
-                    self.bringEditorToFront()
-                    return
+            if Defaults.askSaveLocation {
+                let suggestedName = FilenameTemplate.imageFileName(
+                    for: finalImage,
+                    fileExtension: quality.fileExtension,
+                    consumeCounters: false
+                )
+                self.promptForScreenshotSaveLocation(suggestedName: suggestedName) { [weak self] chosen in
+                    guard let self else { return }
+                    guard let chosen else {
+                        self.bringEditorToFront()
+                        return
+                    }
+                    self.finishSave(image: finalImage, destinationOverride: chosen)
                 }
-                self.finishSave(image: finalImage, destinationOverride: chosen)
+                return
             }
-            return
-        }
 
-        finishSave(image: finalImage, destinationOverride: nil)
+            self.finishSave(image: finalImage, destinationOverride: nil)
+        }
     }
 
     /// Encode and write the screenshot. When `destinationOverride` is set (user
@@ -1707,7 +1754,10 @@ class EditWindowController {
         onComplete(nil)
 
         if quality.usesLossyCompression {
-            ToastWindow.show(message: L10n.screenshotQualityCompressingSave, on: targetScreen, duration: 600)
+            // P2: 兜底从 600s 缩短为 30s。encodeAsync 已核实全路径（guard
+            // 失败 / Result 捕获 throw）都会回调 completion 并 dismiss，
+            // 该时长仅覆盖主线程任务丢失的极端场景。
+            ToastWindow.show(message: L10n.screenshotQualityCompressingSave, on: targetScreen, duration: 30)
         }
 
         ImageOutputEncoder.encodeAsync(image: finalImage, quality: quality) { result in
@@ -1723,7 +1773,20 @@ class EditWindowController {
                 do {
                     let destination: URL
                     if let destinationOverride {
-                        destination = destinationOverride
+                        // P1-16: 面板返回的目标扩展名与实际编码格式校正一致
+                        //（用户可能在面板中改掉扩展名），否则产出扩展名与内容
+                        // 失配的文件，Preview 按扩展名解析会报"文件损坏"。
+                        let canonicalExtension = quality.canonicalFileExtension
+                        if destinationOverride.pathExtension.lowercased() != canonicalExtension {
+                            let baseName = destinationOverride
+                                .deletingPathExtension()
+                                .lastPathComponent
+                            destination = destinationOverride
+                                .deletingLastPathComponent()
+                                .appendingPathComponent("\(baseName).\(quality.fileExtension)")
+                        } else {
+                            destination = destinationOverride
+                        }
                         try FileManager.default.createDirectory(
                             at: destination.deletingLastPathComponent(),
                             withIntermediateDirectories: true
@@ -1768,7 +1831,10 @@ class EditWindowController {
         completion: @escaping (URL?) -> Void
     ) {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
+        // P1-16: allowedContentTypes 依据保存质量动态设置（原固定 [.png]，若
+        // 未来质量选项引入 webp/jpeg 会产出扩展名 .png、内容为其他格式的文件）。
+        let canonicalExtension = Defaults.screenshotSaveQuality.canonicalFileExtension
+        panel.allowedContentTypes = [UTType(filenameExtension: canonicalExtension) ?? .png]
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         panel.directoryURL = Defaults.screenshotSaveDirectory
@@ -1795,13 +1861,25 @@ class EditWindowController {
     /// annotations) so recognition is not polluted by drawn marks.
     private func performOCR() {
         canvasView?.commitActiveTextEditing()
-        let baseImage = canvasView?.resolveBaseImageForEditing() ?? currentCompositeImage()
         let anchorRect = selectionRect
         let targetScreen = screen
-        tearDown()
-        onComplete(nil)
-        guard let baseImage else { return }
-        OCRTranslatePanel.presentTextRecognition(image: baseImage, anchorRect: anchorRect, screen: targetScreen)
+
+        func finishOCR(_ baseImage: NSImage?) {
+            tearDown()
+            onComplete(nil)
+            guard let baseImage else { return }
+            OCRTranslatePanel.presentTextRecognition(image: baseImage, anchorRect: anchorRect, screen: targetScreen)
+        }
+
+        // 优先同步快路径（预览图/覆盖图/窗口图/快照裁剪），
+        // 仅在其为 nil 时走后台合成（此时含注解合成兜底）。
+        if let baseImage = canvasView?.resolveBaseImageForEditing() {
+            finishOCR(baseImage)
+            return
+        }
+        currentCompositeImageAsync { sendable in
+            finishOCR(sendable?.image)
+        }
     }
 
     private func performQRCodeRecognition() {
@@ -1809,12 +1887,41 @@ class EditWindowController {
         dismissQRCodeOverlay()
         clearActiveToolForQRCodeRecognition()
 
-        guard
-            let canvasView,
-            let hostSelectionView,
-            let image = canvasView.resolveBaseImageForEditing() ?? currentCompositeImage(),
-            let cgImage = image.cgImagePreservingBacking()
-        else {
+        guard let canvasView, let hostSelectionView else {
+            ToastWindow.show(message: L10n.qrCodeNotFound, on: screen)
+            return
+        }
+
+        // 优先同步快路径；为 nil 时走后台合成兜底。
+        if let baseImage = canvasView.resolveBaseImageForEditing() {
+            startQRCodeDetection(
+                image: baseImage,
+                canvasView: canvasView,
+                hostSelectionView: hostSelectionView
+            )
+            return
+        }
+
+        currentCompositeImageAsync { [weak self, weak canvasView, weak hostSelectionView] sendable in
+            guard let self, let canvasView, let hostSelectionView else { return }
+            guard let image = sendable?.image else {
+                ToastWindow.show(message: L10n.qrCodeNotFound, on: self.screen)
+                return
+            }
+            self.startQRCodeDetection(
+                image: image,
+                canvasView: canvasView,
+                hostSelectionView: hostSelectionView
+            )
+        }
+    }
+
+    private func startQRCodeDetection(
+        image: NSImage,
+        canvasView: EditCanvasView,
+        hostSelectionView: SelectionView
+    ) {
+        guard let cgImage = image.cgImagePreservingBacking() else {
             ToastWindow.show(message: L10n.qrCodeNotFound, on: screen)
             return
         }
@@ -1928,12 +2035,15 @@ class EditWindowController {
 
     private func pin() {
         canvasView?.commitActiveTextEditing()
-        guard let finalImage = currentCompositeImage() else { return }
+        let pinOrigin = selectionRect.origin
+        currentCompositeImageAsync { [weak self] sendable in
+            guard let self, let finalImage = sendable?.image else { return }
 
-        PinLauncher.pin(image: finalImage, at: selectionRect.origin)
+            PinLauncher.pin(image: finalImage, at: pinOrigin)
 
-        tearDown()
-        onComplete(nil) // Don't copy to clipboard for pin
+            self.tearDown()
+            self.onComplete(nil) // Don't copy to clipboard for pin
+        }
     }
 
     private func record() {
@@ -2083,15 +2193,23 @@ class EditWindowController {
         panel.allowedContentTypes = [.image]
 
         let completion: (NSApplication.ModalResponse) -> Void = { [weak self, panel] response in
-            guard
-                response == .OK,
-                let url = panel.url,
-                let image = Self.loadImageForInsertion(from: url)
-            else {
+            guard response == .OK, let url = panel.url else {
                 self?.bringEditorToFront()
                 return
             }
-            self?.insertImage(image)
+            // P1-16: 读盘 + 解码后台执行（原 completion 内主线程同步，大图卡 UI）。
+            // 失败（含超限拒绝）走原 bringEditorToFront 静默路径，保持原语义。
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let image = Self.loadImageForInsertion(from: url)
+                await MainActor.run {
+                    guard let self else { return }
+                    guard let image else {
+                        self.bringEditorToFront()
+                        return
+                    }
+                    self.insertImage(image)
+                }
+            }
         }
 
         if let hostWindow = hostSelectionView?.window {
@@ -2133,17 +2251,25 @@ class EditWindowController {
         return nil
     }
 
-    private static func loadImageForInsertion(from url: URL) -> NSImage? {
+    /// P1-16: 读盘 + 解码纯文件操作，标 nonisolated 供 Task.detached 后台执行。
+    /// 超大图（>4 亿像素，对齐 ImageMergeRenderer 上限）直接拒绝，防 50MP+
+    /// 贴纸图进编辑器后合成内存爆炸；上限内不降采样——贴纸需保真。
+    nonisolated private static func loadImageForInsertion(from url: URL) -> NSImage? {
         if let data = try? Data(contentsOf: url),
            let rep = NSBitmapImageRep(data: data) {
             let pixelSize = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh)
             guard pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+            guard CGFloat(rep.pixelsWide) * CGFloat(rep.pixelsHigh) <= 400_000_000 else { return nil }
             rep.size = pixelSize
             let image = NSImage(size: pixelSize)
             image.addRepresentation(rep)
             return image
         }
-        return NSImage(contentsOf: url)
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        guard image.size.width > 0, image.size.height > 0,
+              image.size.width * image.size.height <= 400_000_000
+        else { return nil }
+        return image
     }
 
     private static let recentEmojiLimit = 10
@@ -2303,6 +2429,21 @@ class EditWindowController {
 
     func handleEditorShortcutFromKeyboard(for event: NSEvent) -> Bool {
         guard !isScrollCaptureBusy, !isCropping else { return false }
+
+        // 配置的编辑器操作快捷键（钉图/取消）。保存/复制在 OverlayWindowController
+        // 键盘链更早处（eventMatchesFileSaveHotkey/eventMatchesClipboardHotkey）处理。
+        // 默认 P/X 与原硬编码一致；用户在设置页改键后旧键位不再生效。
+        if let capture = HotkeyManager.shared.settings?.captureSettings {
+            if capture.shortcut(for: .pin).matches(event) {
+                pin()
+                return true
+            }
+            if capture.shortcut(for: .cancel).matches(event) {
+                close()
+                return true
+            }
+        }
+
         guard let shortcut = EditorKeyboardShortcut(event: event) else { return false }
 
         switch shortcut {
@@ -2312,10 +2453,6 @@ class EditWindowController {
             selectTool(tool)
         case .fill:
             return toggleShapeFillFromKeyboard()
-        case .pin:
-            pin()
-        case .close:
-            close()
         }
         return true
     }
@@ -2338,15 +2475,18 @@ class EditWindowController {
 
     private func confirm() {
         canvasView?.commitActiveTextEditing()
-        guard let finalImage = currentCompositeImage() else {
-            tearDown()
-            onComplete(nil)
-            requestFocusReturn()
-            return
+        currentCompositeImageAsync { [weak self] sendable in
+            guard let self else { return }
+            guard let finalImage = sendable?.image else {
+                self.tearDown()
+                self.onComplete(nil)
+                self.requestFocusReturn()
+                return
+            }
+            self.tearDown()
+            self.onComplete(finalImage)
+            self.requestFocusReturn()
         }
-        tearDown()
-        onComplete(finalImage)
-        requestFocusReturn()
     }
 
     private func requestFocusReturn() {
@@ -2354,6 +2494,7 @@ class EditWindowController {
     }
 
     func tearDown() {
+        hasTornDown = true
         dismissQRCodeOverlay()
         cancelActiveColorSampler()
         isScrollCapturing = false
@@ -2384,6 +2525,15 @@ class EditWindowController {
         hostSelectionView?.annotationToolActive = false
         hostSelectionView?.selectionInteractionEnabled = true
         hostSelectionView?.scrollCaptureActive = false
+        // P2: tearDown 复位尺寸标签覆写（原仅在美化路径设置，编辑器关闭后
+        // 残留的 override 会让下一次进入时选区标签显示旧图尺寸）。
+        hostSelectionView?.selectionSizeLabelOverride = nil
+        // P2: 释放美化壁纸大图（原 tearDown 只解除视图层级，容器仍持有
+        // 壁纸 NSImage，直至下一次美化激活才被替换）。
+        beautifyContainerView?.wallpaperImage = nil
+        // P2: 清空标注粘贴板（static 存储，跨编辑器实例长期持有已复制
+        // 标注的 path/位图引用，编辑器退出后无复用价值）。
+        canvasView?.clearAnnotationPasteboard()
         toolbars.forEach { $0.isHidden = false; $0.removeFromSuperview() }
         toolbarView = nil
         sideToolbarView = nil
@@ -2426,6 +2576,8 @@ class EditWindowController {
     }
 
     func restoreState(_ state: RestorableState) {
+        // 挂起/恢复复用同一实例：tearDown 后重新激活时清除标记。
+        hasTornDown = false
         if state.beautifyState.isActive {
             applyBeautifyState(state.beautifyState)
         } else if isBeautifyActive {
@@ -2474,55 +2626,122 @@ class EditWindowController {
         showBeautifySubToolbar(selecting: preset)
     }
 
-    private func currentCompositeImage() -> NSImage? {
-        var fallbackBaseImage: NSImage?
-        if canvasView?.hasPreviewImage == true {
-            fallbackBaseImage = nil
-        } else if let overrideBaseImage {
-            fallbackBaseImage = overrideBaseImage
-        } else if isWindowCapture, let windowBaseImage {
-            fallbackBaseImage = windowBaseImage
-        } else if let snapshot = preSnapshot {
-            fallbackBaseImage = ScreenCapturer.crop(from: snapshot, captureRect: captureRect, screen: screen)
-        } else {
-            fallbackBaseImage = ScreenCapturer.capture(rect: captureRect, screen: screen)
+    /// 异步合成入口：主线程收集快照，重活（回退捕获/裁剪、圆角整形、
+    /// 全图合成、窗口阴影）全部在 detached 任务执行，完成后回主线程。
+    /// 防重入：合成进行中再次触发直接忽略。
+    private func currentCompositeImageAsync(
+        completion: @escaping @MainActor @Sendable (SendableImage?) -> Void
+    ) {
+        guard !isFinalizingComposite else { return }
+        guard let canvasView else {
+            completion(nil)
+            return
         }
 
-        if canvasView?.hasPreviewImage != true {
-            fallbackBaseImage = windowShapedBaseImage(from: fallbackBaseImage)
-        }
+        isFinalizingComposite = true
 
-        let annotationClipMask = isWindowCapture && canvasView?.hasPreviewImage != true
-            ? fallbackBaseImage
-            : nil
-
-        guard let composite = canvasView?.compositeImage(
-            fallbackBaseImage: fallbackBaseImage,
+        let job = CompositeJob(
+            hasPreviewImage: canvasView.hasPreviewImage,
+            previewImage: canvasView.previewImage,
+            annotations: canvasView.annotationsSnapshot(),
+            viewBoundsSize: canvasView.bounds.size,
+            overrideBaseImage: overrideBaseImage,
+            windowBaseImage: windowBaseImage,
+            preSnapshot: preSnapshot,
+            captureRect: captureRect,
+            screen: screen,
+            isWindowCapture: isWindowCapture,
+            isBeautifyActive: isBeautifyActive,
             beautifyPreset: currentBeautifyPreset,
             beautifyPadding: isBeautifyActive ? currentBeautifyPadding : nil,
             beautifyShadowEnabled: isBeautifyActive ? currentBeautifyShadowEnabled : true,
             wallpaperImage: isBeautifyActive ? beautifyContainerView?.wallpaperImage : nil,
-            annotationClipMask: annotationClipMask,
             beautifyInnerClipRadius: isBeautifyActive && isWindowCapture ? nil : BeautifyRenderer.innerCornerRadius,
             beautifyInnerShadowCornerRadius: isBeautifyActive && isWindowCapture
                 ? WindowEffects.cornerRadiusPoints
                 : BeautifyRenderer.innerCornerRadius,
             beautifyInnerShadowInset: isBeautifyActive && isWindowCapture
                 ? BeautifyRenderer.windowInnerShadowInset
-                : 0
+                : 0,
+            windowShadowEnabled: Defaults.windowShadowEnabled,
+            windowShadowSize: CGFloat(Defaults.windowShadowSize)
+        )
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = Self.runCompositeJob(job)
+            await MainActor.run {
+                guard let self else { return }
+                self.isFinalizingComposite = false
+                // 合成期间编辑器已被关闭（Esc/失焦等）→ 丢弃结果，
+                // 避免 onComplete 双调用或迟到的贴图/保存/OCR 面板。
+                guard !self.hasTornDown else { return }
+                completion(result)
+            }
+        }
+    }
+
+    /// 后台合成执行体：与原同步 currentCompositeImage 逐行对应，
+    /// 仅输入来源改为快照。全部被调函数（ScreenCapturer/WindowEffects/
+    /// EditCanvasView.composite/BeautifyRenderer）均为 nonisolated 纯 CG 路径。
+    nonisolated private static func runCompositeJob(_ job: CompositeJob) -> SendableImage? {
+        var fallbackBaseImage: NSImage?
+        if job.hasPreviewImage {
+            fallbackBaseImage = nil
+        } else if let overrideBaseImage = job.overrideBaseImage {
+            fallbackBaseImage = overrideBaseImage
+        } else if job.isWindowCapture, let windowBaseImage = job.windowBaseImage {
+            fallbackBaseImage = windowBaseImage
+        } else if let snapshot = job.preSnapshot {
+            fallbackBaseImage = ScreenCapturer.crop(from: snapshot, captureRect: job.captureRect, screen: job.screen)
+        } else {
+            fallbackBaseImage = ScreenCapturer.capture(rect: job.captureRect, screen: job.screen)
+        }
+
+        if !job.hasPreviewImage {
+            fallbackBaseImage = shapedBaseImage(job: job, image: fallbackBaseImage)
+        }
+
+        let annotationClipMask = job.isWindowCapture && !job.hasPreviewImage
+            ? fallbackBaseImage
+            : nil
+
+        guard let baseImage = job.previewImage ?? fallbackBaseImage else { return nil }
+        let snapshot = CompositeSnapshot(
+            baseImage: baseImage,
+            annotations: job.annotations,
+            viewBoundsSize: job.viewBoundsSize,
+            annotationClipMask: annotationClipMask
+        )
+
+        guard let composite = EditCanvasView.composite(
+            from: snapshot,
+            beautifyPreset: job.beautifyPreset,
+            beautifyPadding: job.beautifyPadding,
+            beautifyShadowEnabled: job.beautifyShadowEnabled,
+            wallpaperImage: job.wallpaperImage,
+            beautifyInnerClipRadius: job.beautifyInnerClipRadius,
+            beautifyInnerShadowCornerRadius: job.beautifyInnerShadowCornerRadius,
+            beautifyInnerShadowInset: job.beautifyInnerShadowInset
         ) else { return nil }
 
         // Window captures get rounded corners — and, when enabled, a
         // macOS-style drop shadow — mimicking the system's native window
         // screenshots. Skipped while beautify is active (beautify supplies its
         // own card styling) and for scroll-capture stitched results.
-        guard isWindowCapture, !isBeautifyActive, canvasView?.hasPreviewImage != true else {
-            return composite
+        guard job.isWindowCapture, !job.isBeautifyActive, !job.hasPreviewImage else {
+            return SendableImage(image: composite)
         }
 
-        let rounded = windowBaseImage == nil ? WindowEffects.roundedCorners(composite) : composite
-        guard Defaults.windowShadowEnabled else { return rounded }
-        return WindowEffects.withShadow(rounded, size: CGFloat(Defaults.windowShadowSize))
+        let rounded = job.windowBaseImage == nil ? WindowEffects.roundedCorners(composite) : composite
+        guard job.windowShadowEnabled else { return SendableImage(image: rounded) }
+        return SendableImage(image: WindowEffects.withShadow(rounded, size: job.windowShadowSize))
+    }
+
+    /// 原 windowShapedBaseImage 的纯函数版本（窗口截图圆角整形）。
+    nonisolated private static func shapedBaseImage(job: CompositeJob, image: NSImage?) -> NSImage? {
+        guard let image else { return nil }
+        guard job.isWindowCapture, !job.hasPreviewImage else { return image }
+        return job.windowBaseImage ?? WindowEffects.roundedCorners(image)
     }
 
     private func windowShapedBaseImage(from image: NSImage?) -> NSImage? {
@@ -2554,7 +2773,9 @@ class EditWindowController {
         if scrollPreviewWindow == nil {
             scrollPreviewWindow = ScrollPreviewWindow()
         }
-        scrollPreviewWindow?.updatePreview(image, anchorRect: selectionRect)
+        // P1-16: 透传选区所在屏幕（原 ScrollPreviewWindow 内用 NSScreen.main，
+        // 副屏长截图时预览窗定位到主屏边缘甚至屏外）。
+        scrollPreviewWindow?.updatePreview(image, anchorRect: selectionRect, on: screen)
     }
 
     private func showScrollCaptureControl() {
@@ -2664,8 +2885,9 @@ private enum EditorKeyboardShortcut {
     case select
     case tool(EditTool)
     case fill
-    case pin
-    case close
+
+    // 钉图(P)/取消(X)不在此处——已改为读配置的 EditorHotkeyAction
+    //（handleEditorShortcutFromKeyboard 开头匹配），支持设置页自定义。
 
     init?(event: NSEvent) {
         let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
@@ -2688,8 +2910,6 @@ private enum EditorKeyboardShortcut {
         case "f": self = .fill
         case "t": self = .tool(.text)
         case "n": self = .tool(.numbered)
-        case "p": self = .pin
-        case "x": self = .close
         default: return nil
         }
     }
@@ -3419,19 +3639,22 @@ private final class ScrollPreviewWindow: NSPanel {
         contentView = container
     }
 
-    func updatePreview(_ image: NSImage, anchorRect: NSRect) {
+    func updatePreview(_ image: NSImage, anchorRect: NSRect, on screen: NSScreen?) {
         imageView.image = image
         let windowW = maxPreviewWidth + contentInset * 2
         let windowH = maxPreviewHeight + contentInset * 2
 
-        // Position to the right of selection, or left if no room
-        let screenFrame = NSScreen.main?.visibleFrame ?? .zero
+        // P1-16: 用选区所在屏幕的 visibleFrame 钳制（原固定 NSScreen.main，
+        // 副屏长截图时预览窗被定位到主屏边缘甚至屏外）。
+        let screenFrame = screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
         var x = anchorRect.maxX + 12
         if x + windowW > screenFrame.maxX {
             x = anchorRect.minX - windowW - 12
         }
-        // Vertically align to top of selection
-        let y = anchorRect.maxY - windowH
+        x = min(max(x, screenFrame.minX), screenFrame.maxX - windowW)
+        // Vertically align to top of selection, clamped to the screen.
+        var y = anchorRect.maxY - windowH
+        y = min(max(y, screenFrame.minY), screenFrame.maxY - windowH)
 
         setFrame(NSRect(x: x, y: y, width: windowW, height: windowH), display: true)
 
@@ -3455,7 +3678,14 @@ private final class EmojiSubToolbar: NSView {
         + moreButtonGap
         + CGFloat(visibleEmojiCount) * itemSize
         + CGFloat(visibleEmojiCount - 1) * itemGap
-    static let minimumVisibleWidth: CGFloat = preferredVisibleWidth
+    /// P1-16: 原值 == preferred，使 showEmojiSubToolbar 的窄选区收窄分支
+    /// 恒不可达（min(preferred, max(minimum, w-16)) 恒等于 preferred），
+    /// 选区 <390pt 时工具栏溢出越界。改为真正更小的最小宽度（含 2 个 emoji）。
+    static let minimumVisibleWidth: CGFloat = horizontalPad * 2
+        + moreButtonSize
+        + moreButtonGap
+        + CGFloat(minimumVisibleEmojiCount) * itemSize
+        + CGFloat(minimumVisibleEmojiCount - 1) * itemGap
 
     var emojis: [String] {
         didSet { rebuildEmojiViews() }
@@ -3471,8 +3701,10 @@ private final class EmojiSubToolbar: NSView {
         toolTip: L10n.tipMoreEmoji
     )
     private var emojiViews: [EmojiChoiceView] = []
+    private var visibleEmojiLimit = EmojiSubToolbar.visibleEmojiCount
 
     private static let visibleEmojiCount = 10
+    private static let minimumVisibleEmojiCount = 2
     private static let itemSize: CGFloat = 30
     private static let itemGap: CGFloat = 4
     private static let horizontalPad: CGFloat = 8
@@ -3502,6 +3734,7 @@ private final class EmojiSubToolbar: NSView {
 
     override func layout() {
         super.layout()
+        updateVisibleEmojiLimitForCurrentWidth()
 
         let centerY = bounds.midY
         var x = Self.horizontalPad
@@ -3523,13 +3756,29 @@ private final class EmojiSubToolbar: NSView {
         )
     }
 
+    /// P1-16: 按实际可用宽度截断可见 emoji 数量（原固定 10 个不随宽度变化）。
+    /// 在 layout() 中调用：宽度不足以容纳全部项时从尾部移除，配合真正更小的
+    /// minimumVisibleWidth 使窄选区收窄分支生效。
+    private func updateVisibleEmojiLimitForCurrentWidth() {
+        let available = bounds.width
+            - Self.horizontalPad * 2
+            - Self.moreButtonSize
+            - Self.moreButtonGap
+        let fitting = Int(floor((available + Self.itemGap) / (Self.itemSize + Self.itemGap)))
+        let limit = max(0, min(Self.visibleEmojiCount, fitting))
+        if limit != visibleEmojiLimit {
+            visibleEmojiLimit = limit
+            rebuildEmojiViews()
+        }
+    }
+
     private func rebuildEmojiViews() {
         for view in emojiViews {
             view.removeFromSuperview()
         }
         emojiViews.removeAll()
 
-        for emoji in emojis.prefix(Self.visibleEmojiCount) {
+        for emoji in emojis.prefix(visibleEmojiLimit) {
             let item = EmojiChoiceView(
                 frame: .zero,
                 emoji: emoji,
@@ -4652,12 +4901,26 @@ private class ColorSwatchView: NSView {
         }
 
         // Draw border for white/light colors
-        if color == .white || color == NSColor(white: 0.5, alpha: 1.0) {
+        // P2: NSColor == 是色彩空间敏感的（calibratedWhite vs deviceWhite
+        // 的"白/灰"比较可能永假，导致描边永不绘制）。归一化到 sRGB 按
+        // 分量比较。
+        if isWhiteOrMidGray(color) {
             let border = NSBezierPath(ovalIn: bounds.insetBy(dx: 2, dy: 2))
             NSColor.gray.withAlphaComponent(0.3).setStroke()
             border.lineWidth = 0.5
             border.stroke()
         }
+    }
+
+    /// P2: 白色与 50% 灰的归一化判定（见 draw 处注释）。
+    private func isWhiteOrMidGray(_ color: NSColor) -> Bool {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return false }
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.01 }
+        return near(rgb.alphaComponent, 1)
+            && (
+                (near(rgb.redComponent, 1) && near(rgb.greenComponent, 1) && near(rgb.blueComponent, 1))
+                    || (near(rgb.redComponent, 0.5) && near(rgb.greenComponent, 0.5) && near(rgb.blueComponent, 0.5))
+            )
     }
 
     private func drawInkBottle() {
@@ -4769,6 +5032,16 @@ final class HUDSlider: NSControl {
     private var isDragging = false {
         didSet { needsDisplay = true }
     }
+
+    // P2: 滑块文本测量缓存。原 currentKnobWidth 每次 draw（以及拖拽期间
+    // 每次 currentTrackRect 计算）都对 min/max/value 三段文本各做一次
+    // NSString.size 测量，drawValue 再测一次。min/max 恒定只测一次；当前
+    // 值按显示文本缓存——四舍五入后文本不变则零测量。
+    private var cachedMinTextWidth: CGFloat?
+    private var cachedMaxTextWidth: CGFloat?
+    private var cachedValueText: String?
+    private var cachedValueTextWidth: CGFloat = 0
+    private var cachedTextHeight: CGFloat = 0
 
     static let preferredHeight: CGFloat = 24
     private let trackLeftHeight: CGFloat = 5
@@ -4916,15 +5189,31 @@ final class HUDSlider: NSControl {
         return CGFloat((value - minValue) / (maxValue - minValue))
     }
 
+    private func textWidth(_ text: String) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: valueFont]).width)
+    }
+
+    private var currentValueTextWidth: CGFloat {
+        let text = displayText(for: value)
+        if text != cachedValueText {
+            cachedValueText = text
+            cachedValueTextWidth = textWidth(text)
+        }
+        return cachedValueTextWidth
+    }
+
     private var currentKnobWidth: CGFloat {
-        let samples = [
-            displayText(for: minValue),
-            displayText(for: maxValue),
-            displayText(for: value),
-        ]
-        let maxWidth = samples
-            .map { ceil(($0 as NSString).size(withAttributes: [.font: valueFont]).width) }
-            .max() ?? 0
+        if cachedMinTextWidth == nil {
+            cachedMinTextWidth = textWidth(displayText(for: minValue))
+        }
+        if cachedMaxTextWidth == nil {
+            cachedMaxTextWidth = textWidth(displayText(for: maxValue))
+        }
+        let maxWidth = max(
+            cachedMinTextWidth ?? 0,
+            cachedMaxTextWidth ?? 0,
+            currentValueTextWidth
+        )
         return max(knobMinWidth, maxWidth + knobHorizontalPadding)
     }
 
@@ -5024,12 +5313,17 @@ final class HUDSlider: NSControl {
                 .foregroundColor: NSColor.labelColor.withAlphaComponent(enabledAlpha),
             ]
         )
-        let textSize = attributed.size()
+        // P2: 复用测量缓存（宽度来自 currentKnobWidth 的同一缓存体系，
+        // 高度仅取决于固定字体只测一次）。
+        if cachedTextHeight <= 0 {
+            cachedTextHeight = ceil(attributed.size().height)
+        }
+        let textWidth = currentValueTextWidth
         let textRect = NSRect(
-            x: floor(rect.midX - textSize.width / 2),
-            y: floor(rect.midY - textSize.height / 2),
-            width: ceil(textSize.width),
-            height: ceil(textSize.height)
+            x: floor(rect.midX - textWidth / 2),
+            y: floor(rect.midY - cachedTextHeight / 2),
+            width: textWidth,
+            height: cachedTextHeight
         )
         attributed.draw(in: textRect)
     }

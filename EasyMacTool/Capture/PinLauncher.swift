@@ -67,16 +67,25 @@ enum PinLauncher {
 
     /// Pins images currently selected in Finder. This shortcut is intentionally
     /// source-specific: it does not fall back to the clipboard.
+    ///
+    /// P1-25: Finder 查询（AppleScript IPC）与图片读盘解码全部后台执行，
+    /// 完成后回主线程批量贴图（原主线程同步 10×50MP 卡 UI 数秒）。
+    /// 返回值仅表示已受理（异步完成后自行 toast），不再同步反映结果。
     @discardableResult
     static func pinSelectedImagesIfAvailable() -> Bool {
-        let finderImages = FinderSelection.currentImageFileURLs().compactMap(loadImage)
-        guard !finderImages.isEmpty else {
-            ToastWindow.show(message: L10n.selectedImagePinNoImage)
-            return false
+        Task.detached(priority: .userInitiated) {
+            let urls = FinderSelection.currentImageFileURLs()
+            let images = urls.compactMap(loadImage).map(SendableImage.init)
+            await MainActor.run {
+                let finderImages = images.map(\.image)
+                guard !finderImages.isEmpty else {
+                    ToastWindow.show(message: L10n.selectedImagePinNoImage)
+                    return
+                }
+                pin(images: finderImages, source: .finder)
+                ToastWindow.show(message: L10n.pinFromFinderHint)
+            }
         }
-
-        pin(images: finderImages, source: .finder)
-        ToastWindow.show(message: L10n.pinFromFinderHint)
         return true
     }
 
@@ -111,7 +120,7 @@ enum PinLauncher {
     /// window is centered on the screen under the cursor. Oversized images are
     /// scaled down to fit the screen.
     static func pin(image: NSImage, at origin: NSPoint? = nil, source: PinSource? = nil) {
-        let screen = activeScreen()
+        guard let screen = activeScreen() else { return }
         let size = fittedSize(for: image.size, on: screen)
         let frameOrigin = origin ?? centeredOrigin(for: size, on: screen)
 
@@ -122,7 +131,7 @@ enum PinLauncher {
     static func pin(text: String, at origin: NSPoint? = nil, source: PinSource? = nil) {
         let previewText = TextPinLayout.previewText(text)
         guard !previewText.isEmpty else { return }
-        let screen = activeScreen()
+        guard let screen = activeScreen() else { return }
         let size = TextPinLayout.size(
             for: previewText,
             maxWidth: TextPinLayout.maxWidth(on: screen)
@@ -134,7 +143,7 @@ enum PinLauncher {
     }
 
     private static func pin(images: [NSImage], source: PinSource) {
-        let screen = activeScreen()
+        guard let screen = activeScreen() else { return }
         let pins = images.compactMap { image -> (image: NSImage, size: NSSize)? in
             let size = fittedSize(for: image.size, on: screen)
             guard size.width > 0, size.height > 0 else { return nil }
@@ -224,14 +233,14 @@ enum PinLauncher {
 
     // MARK: - Helpers
 
-    private static func activeScreen() -> NSScreen {
+    private static func activeScreen() -> NSScreen? {
         let cursor = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { $0.frame.contains(cursor) })
             ?? NSScreen.main
-            ?? NSScreen.screens[0]
+            ?? NSScreen.screens.first
     }
 
-    private static func loadImage(from url: URL) -> NSImage? {
+    nonisolated private static func loadImage(from url: URL) -> NSImage? {
         guard let data = try? Data(contentsOf: url),
               let image = NSImage.imagePreservingPixelDimensions(from: data),
               image.size.width > 0, image.size.height > 0
@@ -741,7 +750,7 @@ private final class TextPinContentView: NSView, NSTextViewDelegate {
     }
 
     private func updateDisplayTextAndResize() {
-        let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let targetSize = targetTextSize(for: text, on: screen)
         resizeWindow(to: targetSize, on: screen)
         frame = NSRect(origin: .zero, size: targetSize)
@@ -751,8 +760,8 @@ private final class TextPinContentView: NSView, NSTextViewDelegate {
     }
 
     private func resizeForLiveTextEditing() {
-        guard isTextEditing else { return }
-        let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens[0]
+        guard isTextEditing,
+              let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let selection = displayTextView.selectedRange()
         let targetSize = targetTextSize(for: displayTextView.string, on: screen)
         let shouldResize = abs(targetSize.width - bounds.width) > 0.5 ||
@@ -1090,11 +1099,18 @@ struct PinImageDragPayload {
     private static let defaultTemporaryDirectory = FileManager.default.temporaryDirectory
         .appendingPathComponent("EasyMacTool-pin-drag", isDirectory: true)
 
+    /// - Parameter precomputedPNGData: P1-25(2) 调用方可传入后台预生成的
+    ///   PNG 数据（image didSet 时预生成），拖拽开始直接复用，避免大图
+    ///   PNG 编码（数百 ms 级）卡住主线程；nil 时回退现场编码。
+    ///   TIFF 不再现场编码：改由 `PinDragTIFFDataProvider` 在拖拽目标
+    ///   实际读取 TIFF 类型时才按需生成——既消除拖拽开始的第二份
+    ///   同步编码，也避免预生成路径把 PNG+TIFF 双份编码数据常驻内存。
     static func make(
         from image: NSImage,
+        precomputedPNGData: Data? = nil,
         in directory: URL = defaultTemporaryDirectory
     ) -> PinImageDragPayload? {
-        guard let pngData = image.pngDataPreservingBacking() else { return nil }
+        guard let pngData = precomputedPNGData ?? image.pngDataPreservingBacking() else { return nil }
 
         do {
             try FileManager.default.createDirectory(
@@ -1110,9 +1126,10 @@ struct PinImageDragPayload {
             let pasteboardItem = NSPasteboardItem()
             pasteboardItem.setString(fileURL.absoluteString, forType: .fileURL)
             pasteboardItem.setData(pngData, forType: .png)
-            if let tiffData = image.tiffDataPreservingBacking() {
-                pasteboardItem.setData(tiffData, forType: .tiff)
-            }
+            pasteboardItem.setDataProvider(
+                PinDragTIFFDataProvider(image: image),
+                forTypes: [.tiff]
+            )
             return PinImageDragPayload(
                 pasteboardItem: pasteboardItem,
                 temporaryFileURL: fileURL
@@ -1128,6 +1145,29 @@ struct PinImageDragPayload {
     ) {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
             try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+}
+
+/// P1-25(2): 拖拽粘贴板 TIFF 类型的懒加载数据源。仅当目标应用真正请求
+/// TIFF 数据时才编码，编码成本从"拖拽开始（主线程同步）"转移到
+/// "目标读取现场"。
+private final class PinDragTIFFDataProvider: NSObject, NSPasteboardItemDataProvider {
+    private let image: NSImage
+
+    init(image: NSImage) {
+        self.image = image
+        super.init()
+    }
+
+    func pasteboard(
+        _ pasteboard: NSPasteboard?,
+        item: NSPasteboardItem,
+        provideDataForType type: NSPasteboard.PasteboardType
+    ) {
+        guard type == .tiff else { return }
+        if let tiffData = image.tiffDataPreservingBacking() {
+            item.setData(tiffData, forType: .tiff)
         }
     }
 }
@@ -1199,6 +1239,7 @@ final class PinContentView: NSView, NSDraggingSource {
     var image: NSImage? {
         didSet {
             prepareInteractivePreview(for: image)
+            precomputeDragPNGData(for: image)
             zoomScale = 1.0
             resetOCRSelection()
             needsDisplay = true
@@ -1244,6 +1285,11 @@ final class PinContentView: NSView, NSDraggingSource {
     }
     private var normalizedImageContentRect = PinImageLayout.fullNormalizedContentRect
     private var dragTemporaryFileURLs: [ObjectIdentifier: URL] = [:]
+    /// P1-25(2): 后台预生成的拖拽 PNG 数据（image didSet 时启动）。
+    /// 拖拽开始直接复用，避免大图 PNG 编码卡主线程；image 更换时按
+    /// generation 丢弃旧结果。TIFF 不预生成（懒加载），控制常驻内存。
+    private var precomputedDragPNGData: Data?
+    private var dragPayloadGeneration = UUID()
     private var imageTrackingArea: NSTrackingArea?
     private var isToolbarVisible = false
     private nonisolated(unsafe) var toolbarAutoHideTimer: Timer?
@@ -1337,10 +1383,33 @@ final class PinContentView: NSView, NSDraggingSource {
         ToastWindow.show()
     }
 
+    /// P1-25(2): 贴图创建后即后台预编码 PNG 数据，拖拽开始直接复用。
+    /// 原先拖拽瞬间在主线程同步做 PNG 编码 + 写盘 + TIFF 编码，大尺寸
+    /// 钉图可卡数百 ms。
+    private func precomputeDragPNGData(for image: NSImage?) {
+        let generation = UUID()
+        dragPayloadGeneration = generation
+        precomputedDragPNGData = nil
+        guard let image else { return }
+
+        Task.detached(priority: .utility) { [weak self] in
+            let pngData = image.pngDataPreservingBacking()
+            await MainActor.run {
+                guard let self, self.dragPayloadGeneration == generation else { return }
+                self.precomputedDragPNGData = pngData
+            }
+        }
+    }
+
     private func beginPinnedImageDrag(with event: NSEvent) {
         guard !usesLowResolutionPreview,
               let image,
-              let payload = PinImageDragPayload.make(from: image)
+              // P1-25(2): 优先复用后台预生成的 PNG 数据；未就绪（刚贴图
+              // 就立即拖拽）时降级现场编码，保持原路径兜底。
+              let payload = PinImageDragPayload.make(
+                  from: image,
+                  precomputedPNGData: precomputedDragPNGData
+              )
         else {
             return
         }
@@ -1375,11 +1444,9 @@ final class PinContentView: NSView, NSDraggingSource {
     }
 
     private func editPinnedImage() {
-        pinEditTrace("editPinnedImage entered")
         guard let image,
               let pinWindow
         else {
-            pinEditTrace("editPinnedImage guard failed: image=\(image != nil) pinWindow=\(pinWindow != nil)")
             return
         }
 
@@ -1388,7 +1455,6 @@ final class PinContentView: NSView, NSDraggingSource {
         // 强转为 AppDelegate 恒为 nil，因此直接走 CaptureCoordinator 单例。
         // 与参考实现一致：先关闭钉图，再进入截图选区状态并打开编辑器编辑该图。
         pinWindow.dismiss()
-        pinEditTrace("editPinnedImage pin dismissed, calling openEditorFromPin")
         CaptureCoordinator.shared.openEditorFromPin(image: imageForEditing)
     }
 
@@ -2371,7 +2437,6 @@ final class PinToolbarView: NSView {
     override func mouseUp(with event: NSEvent) {}
 
     @objc private func editTapped() {
-        pinEditTrace("PinToolbar editTapped fired")
         onEdit?()
     }
 

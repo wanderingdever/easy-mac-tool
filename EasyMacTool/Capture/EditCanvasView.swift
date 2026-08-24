@@ -18,6 +18,15 @@ enum EditTool {
     case scrollCapture
 }
 
+/// 合成快照：主线程收集的全部合成输入。Annotation 是值类型协议存在体，
+/// 无法静态证明 Sendable，整体按 @unchecked 传递（快照后主线程不再修改）。
+nonisolated struct CompositeSnapshot: @unchecked Sendable {
+    let baseImage: NSImage
+    let annotations: [Annotation]
+    let viewBoundsSize: CGSize
+    let annotationClipMask: NSImage?
+}
+
 class EditCanvasView: NSView {
     private static let fallbackShapePreviewSeed: UInt64 = 0xC0DEC0DEC0DEC0DE
 
@@ -128,6 +137,57 @@ class EditCanvasView: NSView {
     // matches the committed annotation.
     private var currentPenPoints: [NSPoint]?
     private var currentMarkerPoints: [NSPoint]?
+
+    /// P1-17: 进行中笔迹的增量平滑路径缓存。原实现 draw() 每帧对全部
+    /// 采样点全量 smoothed(through:) 重建 + 整幅重绘，单笔整体 O(n²)，
+    /// 长笔迹书写后期逐帧变卡。已确认段（不含当前末点）的平滑曲线增量
+    /// 追加进 stablePath；每帧只重画 O(1) 尾段（stable 末端 → 当前末点，
+    /// round cap 下分开描边与整条路径视觉一致）。
+    private struct LiveSmoothedStroke {
+        var stablePath = NSBezierPath()
+        var stableEndPoint: NSPoint?
+        var lastPoint: NSPoint?
+
+        mutating func reset() {
+            stablePath = NSBezierPath()
+            stableEndPoint = nil
+            lastPoint = nil
+        }
+
+        /// 追加新采样点：把上一末点与当前点之间的平滑段固化进 stablePath
+        ///（中点二次曲线，控制点为上一末点，与 smoothed(through:) 同构）。
+        mutating func append(_ point: NSPoint) {
+            if let previous = lastPoint {
+                let mid = NSPoint(
+                    x: (previous.x + point.x) / 2,
+                    y: (previous.y + point.y) / 2
+                )
+                stablePath.addQuadCurveAsCubic(to: mid, controlPoint: previous)
+                stableEndPoint = mid
+            } else {
+                stablePath.move(to: point)
+                stableEndPoint = point
+            }
+            lastPoint = point
+        }
+
+        /// (稳定段, 尾段)。尾段仅 1 条直线，每帧重建 O(1)；单点时无尾段。
+        var drawingPaths: (stable: NSBezierPath, tail: NSBezierPath?) {
+            guard let last = lastPoint,
+                  let stableEnd = stableEndPoint,
+                  last != stableEnd
+            else {
+                return (stablePath, nil)
+            }
+            let tail = NSBezierPath()
+            tail.move(to: stableEnd)
+            tail.line(to: last)
+            return (stablePath, tail)
+        }
+    }
+
+    private var penLiveStroke = LiveSmoothedStroke()
+    private var markerLiveStroke = LiveSmoothedStroke()
     private var shapeStart: NSPoint?
     private var shapeCurrent: NSPoint?
     private var shapeRoughSeed: UInt64?
@@ -275,14 +335,57 @@ class EditCanvasView: NSView {
             return text.translatedBodyPreservingCalloutTip(by: delta)
         }
         if let mosaic = annotation as? MosaicAnnotation {
-            return translatedMosaic(mosaic, by: delta)
+            // P1-17: 拖拽期间只平移复用已有像素图（原每个 mouseDragged 事件
+            // 重跑 CIPixellate + CGImage 渲染，4K 截图上明显掉帧）。
+            // mouseUp 在最终位置重像素化一次（finalizeMosaicBodyDragIfNeeded），
+            // 保证提交状态遮蔽的是新位置底图内容。
+            return mosaic.translated(by: delta)
         }
         return annotation.translated(by: delta)
+    }
+
+    /// P1-17: body 拖拽提交时对最终位置的马赛克重像素化一次。
+    private func finalizeMosaicBodyDragIfNeeded(state: DragState, event: NSEvent) {
+        guard state.originals.values.contains(where: { $0 is MosaicAnnotation }) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let delta = NSPoint(
+            x: point.x - state.startMouse.x,
+            y: point.y - state.startMouse.y
+        )
+        for (idx, original) in state.originals where idx < annotations.count {
+            guard let mosaic = original as? MosaicAnnotation else { continue }
+            annotations[idx] = translatedMosaic(mosaic, by: delta)
+        }
+        needsDisplay = true
+    }
+
+    /// P1-17: resize 拖拽提交时对最终 rect 的马赛克重像素化一次。
+    private func finalizeMosaicHandleDragIfNeeded(state: HandleDragState) {
+        guard case .resize = state.kind,
+              state.index < annotations.count,
+              let mosaic = annotations[state.index] as? MosaicAnnotation
+        else { return }
+        guard
+            let baseImage = resolveBaseImageForEditing(),
+            let region = MosaicTool.createMosaicRegion(
+                rect: mosaic.rect,
+                imageSize: bounds.size,
+                baseImage: baseImage,
+                blockSize: mosaic.blockSize
+            )
+        else { return }
+        annotations[state.index] = MosaicAnnotation(
+            rect: region.rect,
+            pixelatedImage: region.pixelatedImage,
+            blockSize: mosaic.blockSize
+        )
+        needsDisplay = true
     }
 
     /// Move a mosaic by re-pixelating the underlying image at the new frame
     /// position. The mosaic is an edited region of the screenshot, not a
     /// movable texture, so the frame itself decides what gets pixelated.
+    /// P1-17: 仅在提交时机调用（mouseUp/滑杆 live），不再挂在逐事件拖拽路径。
     private func translatedMosaic(_ mosaic: MosaicAnnotation, by delta: NSPoint) -> Annotation {
         let newRect = mosaic.rect.offsetBy(dx: delta.x, dy: delta.y)
         guard
@@ -565,7 +668,10 @@ class EditCanvasView: NSView {
     private func apply(_ snapshot: EditorSnapshot) {
         annotations = snapshot.annotations
         numberCounter = snapshot.numberCounter
-        setSelectedIndexes(selectedIndexes, primary: primarySelectedIndex)
+        // P2: 原按数字索引恢复选中——快照数组重排/增删后同一索引指向
+        // 不同标注，会"选中错误的标注"。标注为值类型且无稳定 id，按
+        // 索引或值重定位均不可靠，undo/redo 直接清除选中。
+        setSelectedIndexes([], primary: nil)
     }
 
     /// Push current state onto the undo stack and clear the redo stack.
@@ -701,6 +807,13 @@ class EditCanvasView: NSView {
         }
         Self.annotationPasteboard = indexes.map { annotations[$0] }
         return true
+    }
+
+    /// P2: 编辑器 tearDown 时由控制器调用——annotationPasteboard 为
+    /// static 存储，跨编辑器会话持有已复制标注（含马赛克位图/大笔迹
+    /// path）的引用，会话结束即无复用价值。
+    func clearAnnotationPasteboard() {
+        Self.annotationPasteboard = []
     }
 
     @discardableResult
@@ -844,6 +957,10 @@ class EditCanvasView: NSView {
     /// doesn't drag.
     private var selectionAdjustmentDirty: Bool = false
 
+    /// P1-17: 马赛克块大小滑杆 live 会话内缓存的底图（避免每 tick 重新
+    /// resolveBaseImageForEditing）。commitSelectionAdjustment 清除。
+    private var mosaicLiveBaseImage: NSImage?
+
     /// Capture the pre-mutation snapshot for an in-progress sub-toolbar
     /// adjustment (e.g. slider drag). No-op when nothing is selected, so
     /// idle slider clicks don't pollute the undo stack.
@@ -860,6 +977,8 @@ class EditCanvasView: NSView {
             discardPendingUndo()
         }
         selectionAdjustmentDirty = false
+        // P1-17: 结束马赛克滑杆 live 会话，释放缓存的底图。
+        mosaicLiveBaseImage = nil
     }
 
     /// Atomic mutation to the selected annotation — captures undo, applies
@@ -890,7 +1009,12 @@ class EditCanvasView: NSView {
     }
 
     func mutateSelectedMosaicBlockSizeLive(_ blockSize: CGFloat) {
-        guard let baseImage = resolveBaseImageForEditing() else { return }
+        // P1-17: baseImage 会话内缓存（滑杆连续 tick 复用；无缓存时每次
+        // resolve 可能触发 ScreenCapturer.capture 同步截屏）。会话随
+        // commitSelectionAdjustment（滑杆 onEnded）结束清除。
+        let baseImage = mosaicLiveBaseImage ?? resolveBaseImageForEditing()
+        mosaicLiveBaseImage = baseImage
+        guard let baseImage else { return }
         let imageSize = bounds.size
         mutateSelectedAnnotationLive { annotation in
             guard
@@ -1176,9 +1300,13 @@ class EditCanvasView: NSView {
 
         case .pen:
             currentPenPoints = [point]
+            penLiveStroke.reset()
+            penLiveStroke.append(point)
 
         case .marker:
             currentMarkerPoints = [point]
+            markerLiveStroke.reset()
+            markerLiveStroke.append(point)
 
         case .rectangle, .ellipse:
             shapeStart = point
@@ -1272,11 +1400,11 @@ class EditCanvasView: NSView {
             return
 
         case .pen:
-            appendStrokePoint(point, to: &currentPenPoints)
+            appendStrokePoint(point, to: &currentPenPoints, liveStroke: &penLiveStroke)
             needsDisplay = true
 
         case .marker:
-            appendStrokePoint(point, to: &currentMarkerPoints)
+            appendStrokePoint(point, to: &currentMarkerPoints, liveStroke: &markerLiveStroke)
             needsDisplay = true
 
         case .rectangle, .ellipse, .arrow, .line, .spotlight, .mosaic, .magnifier:
@@ -1287,12 +1415,15 @@ class EditCanvasView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         // 0. Handle drag (rotate / curve) — commit current state and exit.
-        if handleDragState != nil {
+        if let state = handleDragState {
             handleDragState = nil
             // If the user only clicked a handle without dragging, the
             // pending snapshot was never committed by mouseDragged — drop it
             // so the undo stack doesn't grow no-op entries.
             discardPendingUndo()
+            // P1-17: resize 拖拽期间马赛克只改 rect 复用旧像素图，提交时
+            // 在最终 rect 重像素化一次。
+            finalizeMosaicHandleDragIfNeeded(state: state)
             needsDisplay = true
             refreshCursorAtCurrentLocation()
             return
@@ -1306,6 +1437,9 @@ class EditCanvasView: NSView {
             // Click without drag → no mutation happened; drop the stash.
             discardPendingUndo()
             if state.didDrag {
+                // P1-17: 拖拽期间马赛克平移复用旧像素图，提交时在最终位置
+                // 重像素化一次。
+                finalizeMosaicBodyDragIfNeeded(state: state, event: event)
                 setSelectedIndexes(Set(state.originals.keys), primary: state.index)
             } else {
                 selectedIndex = state.index
@@ -1390,6 +1524,7 @@ class EditCanvasView: NSView {
                     lineWidth: currentLineWidth
                 ))
                 currentPenPoints = nil
+                penLiveStroke.reset()
             }
 
         case .marker:
@@ -1401,6 +1536,7 @@ class EditCanvasView: NSView {
                     lineWidth: currentMarkerLineWidth
                 ))
                 currentMarkerPoints = nil
+                markerLiveStroke.reset()
             }
 
         case .spotlight:
@@ -1616,25 +1752,33 @@ class EditCanvasView: NSView {
 
         // Draw in-progress pen stroke (smoothed live so the preview matches
         // what gets committed on mouseUp).
-        if let points = currentPenPoints, !points.isEmpty {
-            let path = NSBezierPath.smoothed(through: points)
+        // P1-17: 使用增量缓存的平滑路径（stable + O(1) 尾段），不再每帧
+        // 全量 smoothed(through:) 重建（长笔迹 O(n²) 卡顿）。
+        if currentPenPoints?.isEmpty == false {
+            let (stable, tail) = penLiveStroke.drawingPaths
             currentColor.setStroke()
-            path.lineWidth = currentLineWidth
-            path.stroke()
+            for path in [stable, tail].compactMap({ $0 }) {
+                path.lineWidth = currentLineWidth
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                path.stroke()
+            }
         }
 
         // Draw in-progress marker stroke (semi-transparent, brush × 6).
-        if let points = currentMarkerPoints, !points.isEmpty {
-            let path = NSBezierPath.smoothed(through: points)
+        if currentMarkerPoints?.isEmpty == false {
+            let (stable, tail) = markerLiveStroke.drawingPaths
             NSGraphicsContext.saveGraphicsState()
             let stroke = currentMarkerColor.withAlphaComponent(1.0)
             stroke.setStroke()
-            path.lineWidth = currentMarkerLineWidth * MarkerAnnotation.brushScale
-            path.lineCapStyle = .round
-            path.lineJoinStyle = .round
             context.setAlpha(MarkerAnnotation.markerAlpha)
             context.beginTransparencyLayer(auxiliaryInfo: nil)
-            path.stroke()
+            for path in [stable, tail].compactMap({ $0 }) {
+                path.lineWidth = currentMarkerLineWidth * MarkerAnnotation.brushScale
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                path.stroke()
+            }
             context.endTransparencyLayer()
             context.setAlpha(1.0)
             NSGraphicsContext.restoreGraphicsState()
@@ -1822,25 +1966,62 @@ class EditCanvasView: NSView {
         bounds: NSRect,
         additionalSpotlightRect: NSRect? = nil
     ) {
+        Self.drawCommittedAnnotations(
+            annotations,
+            in: context,
+            bounds: bounds,
+            additionalSpotlightRect: additionalSpotlightRect
+        )
+    }
+
+    /// 纯绘制核心：只读传入的 annotations 数组，无其他视图状态依赖，
+    /// 可在任意线程执行（Annotation.draw 均为纯 CGContext 绘制）。
+    ///
+    /// P1-17: spotlight 按数组顺序分段绘制——连续 spotlight 合并为一层暗化，
+    /// 只压暗位于其之前的标注（含底图）；其后绘制的标注位于暗化层之上不被
+    /// 压暗（"后绘者在上"）。原实现全部标注画完后统一叠加暗化，数组中位于
+    /// spotlight 之后的标注（后画箭头/文字）也被压暗，屏幕与导出一致地错误。
+    nonisolated private static func drawCommittedAnnotations(
+        _ annotations: [Annotation],
+        in context: CGContext,
+        bounds: NSRect,
+        additionalSpotlightRect: NSRect? = nil
+    ) {
         var spotlightRects: [NSRect] = []
         for annotation in annotations {
             if let spotlight = annotation as? SpotlightAnnotation {
                 spotlightRects.append(spotlight.rect)
-            } else {
-                annotation.drawApplyingTransforms(in: context, bounds: bounds)
+                continue
             }
+            if !spotlightRects.isEmpty {
+                // 遇到 spotlight 之后的第一个普通标注：先对其下方内容叠加
+                // 暗化层，再绘制该标注（处于暗化层之上）。
+                SpotlightAnnotation.drawDimmingOverlay(
+                    highlightRects: spotlightRects,
+                    in: context,
+                    bounds: bounds
+                )
+                spotlightRects = []
+            }
+            annotation.drawApplyingTransforms(in: context, bounds: bounds)
         }
-        if let additionalSpotlightRect {
-            spotlightRects.append(additionalSpotlightRect)
+        if !spotlightRects.isEmpty || additionalSpotlightRect != nil {
+            if let additionalSpotlightRect {
+                spotlightRects.append(additionalSpotlightRect)
+            }
+            SpotlightAnnotation.drawDimmingOverlay(
+                highlightRects: spotlightRects,
+                in: context,
+                bounds: bounds
+            )
         }
-        SpotlightAnnotation.drawDimmingOverlay(
-            highlightRects: spotlightRects,
-            in: context,
-            bounds: bounds
-        )
     }
 
     // MARK: - Composite
+
+    /// 供后台导出合成的注解快照（主线程调用）。
+    /// annotations 为私有状态，此处拷贝值类型数组供 CompositeJob 跨线程传递。
+    func annotationsSnapshot() -> [Annotation] { annotations }
 
     func compositeImage(
         fallbackBaseImage: NSImage?,
@@ -1854,16 +2035,46 @@ class EditCanvasView: NSView {
         beautifyInnerShadowInset: CGFloat = 0
     ) -> NSImage? {
         guard let baseImage = previewImage ?? fallbackBaseImage else { return nil }
+        let snapshot = CompositeSnapshot(
+            baseImage: baseImage,
+            annotations: annotations,
+            viewBoundsSize: bounds.size,
+            annotationClipMask: annotationClipMask
+        )
+        return Self.composite(
+            from: snapshot,
+            beautifyPreset: beautifyPreset,
+            beautifyPadding: beautifyPadding,
+            beautifyShadowEnabled: beautifyShadowEnabled,
+            wallpaperImage: wallpaperImage,
+            beautifyInnerClipRadius: beautifyInnerClipRadius,
+            beautifyInnerShadowCornerRadius: beautifyInnerShadowCornerRadius,
+            beautifyInnerShadowInset: beautifyInnerShadowInset
+        )
+    }
+
+    /// 纯合成函数：不触碰任何视图状态，全部输入来自快照，可在后台线程执行。
+    /// 线程安全依据：NSImage 单线程独占绘制（macOS 10.6+ 文档允许）、
+    /// Annotation.draw 为纯 CGContext 绘制、位图上下文为当前线程私有。
+    nonisolated static func composite(
+        from snapshot: CompositeSnapshot,
+        beautifyPreset: BeautifyPreset? = nil,
+        beautifyPadding: CGFloat? = nil,
+        beautifyShadowEnabled: Bool = true,
+        wallpaperImage: NSImage? = nil,
+        beautifyInnerClipRadius: CGFloat? = BeautifyRenderer.innerCornerRadius,
+        beautifyInnerShadowCornerRadius: CGFloat = BeautifyRenderer.innerCornerRadius,
+        beautifyInnerShadowInset: CGFloat = 0
+    ) -> NSImage? {
+        let baseImage = snapshot.baseImage
 
         let innerImage: NSImage
-        if annotations.isEmpty {
+        if snapshot.annotations.isEmpty {
             innerImage = baseImage
-        } else if
-            let compositeRep = Self.makeCompositeBitmapRep(matching: baseImage),
-            let graphicsContext = NSGraphicsContext(bitmapImageRep: compositeRep)
-        {
+        } else if let composite = makeCompositeContext(matching: baseImage) {
+            let graphicsContext = NSGraphicsContext(cgContext: composite.context, flipped: false)
             let imageBounds = NSRect(origin: .zero, size: baseImage.size)
-            let annotationBounds = NSRect(origin: .zero, size: bounds.size)
+            let annotationBounds = NSRect(origin: .zero, size: snapshot.viewBoundsSize)
 
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = graphicsContext
@@ -1876,7 +2087,7 @@ class EditCanvasView: NSView {
             )
 
             let context = graphicsContext.cgContext
-            if let annotationClipMask {
+            if let annotationClipMask = snapshot.annotationClipMask {
                 _ = WindowEffects.clip(context, toAlphaOf: annotationClipMask, in: imageBounds)
             }
             context.saveGState()
@@ -1885,15 +2096,22 @@ class EditCanvasView: NSView {
                 let scaleY = imageBounds.height / annotationBounds.height
                 context.scaleBy(x: scaleX, y: scaleY)
             }
-            drawCommittedAnnotations(in: context, bounds: annotationBounds)
+            drawCommittedAnnotations(
+                snapshot.annotations,
+                in: context,
+                bounds: annotationBounds
+            )
             context.restoreGState()
             graphicsContext.flushGraphics()
 
             NSGraphicsContext.restoreGraphicsState()
 
-            let merged = NSImage(size: baseImage.size)
-            merged.addRepresentation(compositeRep)
-            innerImage = merged
+            if let mergedCG = composite.context.makeImage() {
+                let merged = NSImage(cgImage: mergedCG, size: baseImage.size)
+                innerImage = merged
+            } else {
+                innerImage = baseImage
+            }
         } else {
             innerImage = baseImage
         }
@@ -1915,22 +2133,33 @@ class EditCanvasView: NSView {
         return innerImage
     }
 
-    private static func makeCompositeBitmapRep(matching image: NSImage) -> NSBitmapImageRep? {
+    /// P2: 合成位图上下文。原实现固定 NSBitmapImageRep(.deviceRGB)，Display P3
+    /// 等广色域截图被压到 sRGB 导出褪色；且 NSBitmapImageRep 的 init 仅接受
+    /// NSColorSpaceName（无 displayP3 选项）。CGBitmapContext 支持任意 RGB
+    /// 色彩空间，直接采用源图色彩空间；非常规源（CMYK/indexed 等）回退
+    /// 设备 RGB。用户空间按"点"构建（scaleBy 像素/点比），与原
+    /// bitmapImageRep context 的坐标行为一致，调用方绘制代码无需改动。
+    nonisolated private static func makeCompositeContext(
+        matching image: NSImage
+    ) -> (context: CGContext, pixelSize: CGSize)? {
         guard let cgImage = image.cgImagePreservingBacking() else { return nil }
-        let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: cgImage.width,
-            pixelsHigh: cgImage.height,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
+        guard image.size.width > 0, image.size.height > 0 else { return nil }
+        let sourceSpace = cgImage.colorSpace
+        let space = (sourceSpace?.model == .rgb) ? sourceSpace! : CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: cgImage.width,
+            height: cgImage.height,
+            bitsPerComponent: 8,
             bytesPerRow: 0,
-            bitsPerPixel: 0
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.scaleBy(
+            x: CGFloat(cgImage.width) / image.size.width,
+            y: CGFloat(cgImage.height) / image.size.height
         )
-        rep?.size = image.size
-        return rep
+        return (context, CGSize(width: cgImage.width, height: cgImage.height))
     }
 
     func loadPreviewImage(_ image: NSImage) {
@@ -1964,7 +2193,15 @@ class EditCanvasView: NSView {
         activeTextField?.commit()
 
         func translatedAnnotations(_ source: [Annotation]) -> [Annotation] {
-            source.map { $0.translated(by: delta) }
+            source.map { annotation in
+                // P1-17: 马赛克平移后在新区位重采样。MosaicAnnotation.translated
+                // 仅平移 rect 复用旧 pixelatedImage，视口/选区平移后马赛克覆盖
+                // 新区域却显示旧位置像素，遮蔽错位。
+                if let mosaic = annotation as? MosaicAnnotation {
+                    return translatedMosaic(mosaic, by: delta)
+                }
+                return annotation.translated(by: delta)
+            }
         }
 
         func translatedSnapshot(_ snapshot: EditorSnapshot) -> EditorSnapshot {
@@ -2023,6 +2260,8 @@ class EditCanvasView: NSView {
     private func cancelInFlightInteraction() {
         currentPenPoints = nil
         currentMarkerPoints = nil
+        penLiveStroke.reset()
+        markerLiveStroke.reset()
         shapeStart = nil
         shapeCurrent = nil
         shapeRoughSeed = nil
@@ -2044,12 +2283,18 @@ class EditCanvasView: NSView {
     /// Append a point to a stroke buffer, dropping samples that are too
     /// close to the previous one. Sub-pixel-spaced samples just bloat the
     /// path and amplify noise without adding visible detail.
-    private func appendStrokePoint(_ point: NSPoint, to buffer: inout [NSPoint]?) {
+    /// P1-17: 同时增量维护平滑路径缓存（liveStroke），draw 不再全量重建。
+    private func appendStrokePoint(
+        _ point: NSPoint,
+        to buffer: inout [NSPoint]?,
+        liveStroke: inout LiveSmoothedStroke
+    ) {
         guard buffer != nil else { return }
         if let last = buffer?.last, hypot(point.x - last.x, point.y - last.y) < 1.0 {
             return
         }
         buffer?.append(point)
+        liveStroke.append(point)
     }
 
     /// Topmost annotation under `point` that the user can grab.
@@ -2871,18 +3116,28 @@ class EditCanvasView: NSView {
     /// Draw an SF Symbol tinted white, centered at `center`. Used for the
     /// rotate / delete / edit glyphs on the action buttons. `alpha` dims the
     /// glyph for disabled buttons (e.g. "−" when the badge is already at 1).
-    private func drawSymbolGlyph(
-        _ symbolName: String,
-        at center: NSPoint,
-        pointSize: CGFloat,
-        alpha: CGFloat = 1,
-        in context: CGContext
-    ) {
+    /// P2: 着色 glyph 按 (symbol, pointSize) 缓存。原实现每帧新建
+    /// NSImage(systemSymbolName:) + withSymbolConfiguration + 一张着色
+    /// 合成图（选中态每帧重绘多个按钮时重复分配）。绘制透明度仍由
+    /// draw(fraction:) 控制，不进缓存 key。symbol 种类有限，缓存加
+    /// 上限防理论上的无界增长。
+    private struct GlyphCacheKey: Hashable {
+        let symbol: String
+        let pointSize: CGFloat
+    }
+    private static var glyphCache: [GlyphCacheKey: NSImage] = [:]
+    private static let glyphCacheLimit = 32
+
+    private static func tintedSymbolGlyph(_ symbolName: String, pointSize: CGFloat) -> NSImage? {
+        let key = GlyphCacheKey(symbol: symbolName, pointSize: pointSize)
+        if let cached = glyphCache[key] {
+            return cached
+        }
         let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .bold)
         guard let img = NSImage(
             systemSymbolName: symbolName,
             accessibilityDescription: nil
-        )?.withSymbolConfiguration(cfg) else { return }
+        )?.withSymbolConfiguration(cfg) else { return nil }
 
         let tinted = NSImage(size: img.size, flipped: false) { rect in
             img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
@@ -2890,6 +3145,21 @@ class EditCanvasView: NSView {
             rect.fill(using: .sourceAtop)
             return true
         }
+        if glyphCache.count >= glyphCacheLimit {
+            glyphCache.removeAll(keepingCapacity: true)
+        }
+        glyphCache[key] = tinted
+        return tinted
+    }
+
+    private func drawSymbolGlyph(
+        _ symbolName: String,
+        at center: NSPoint,
+        pointSize: CGFloat,
+        alpha: CGFloat = 1,
+        in context: CGContext
+    ) {
+        guard let tinted = EditCanvasView.tintedSymbolGlyph(symbolName, pointSize: pointSize) else { return }
 
         let drawRect = NSRect(
             x: center.x - tinted.size.width / 2,
@@ -3227,21 +3497,12 @@ class EditCanvasView: NSView {
                     constraint: shiftIsDown ? .preserveAspectRatio : .none
                 )
                 guard newRect.width >= 4, newRect.height >= 4 else { return }
-                // Re-pixelate from the untouched base image so the mosaic
-                // always covers whatever content the new rect frames (rather
-                // than stretching the old pixels).
-                guard
-                    let baseImage = resolveBaseImageForEditing(),
-                    let region = MosaicTool.createMosaicRegion(
-                        rect: newRect,
-                        imageSize: bounds.size,
-                        baseImage: baseImage,
-                        blockSize: mosaic.blockSize
-                    )
-                else { return }
+                // P1-17: 拖拽期间只更新 rect 复用旧像素图（原每事件重像素化），
+                // mouseUp 在最终 rect 重像素化（finalizeMosaicHandleDragIfNeeded），
+                // 提交状态遮蔽的是新 rect 底图内容而非拉伸旧像素。
                 annotations[state.index] = MosaicAnnotation(
-                    rect: region.rect,
-                    pixelatedImage: region.pixelatedImage,
+                    rect: newRect,
+                    pixelatedImage: mosaic.pixelatedImage,
                     blockSize: mosaic.blockSize
                 )
             } else if let rect = state.original as? RectAnnotation {
@@ -3869,11 +4130,15 @@ final class EditableTextField: NSTextField, NSTextFieldDelegate {
         // Visible editing border so the user can tell where the field is on
         // screen (the rest of the field is fully transparent over the
         // canvas content).
+        // P2: 显式创建 layer 再配置——wantsLayer = true 只保证"将有
+        // layer"，init 期间立即访问 layer? 可能拿到 nil 导致样式丢失。
+        let fieldLayer = CALayer()
+        fieldLayer.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        fieldLayer.borderWidth = 1
+        fieldLayer.cornerRadius = 2
+        fieldLayer.backgroundColor = NSColor.black.withAlphaComponent(0.15).cgColor
+        layer = fieldLayer
         wantsLayer = true
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
-        layer?.borderWidth = 1
-        layer?.cornerRadius = 2
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.15).cgColor
     }
 
     private func updateAppearanceForCurrentMode() {

@@ -147,14 +147,48 @@ enum ImageOutputEncoder {
             pointSize: source.pointSize
         )
 
+        // P1-14: 原实现每步 `var pixels = buffer.pixels` + `Data(pixels)`
+        // 双复制（4K 图峰值 ~3×w*h*4 ≈ 99MB）。现改为：每步一次 scratch
+        // 拷贝 + CGDataProvider 零拷贝直接包装 scratch 内存，编码在
+        // withUnsafeBytes 作用域内完成（保证像素生命周期），峰值降至
+        // ~2×w*h*4（原始 buffer + scratch）。
         for step in [6, 10] {
-            let image = try quantizedImage(from: pixelBuffer, colorStep: step)
-            let data = try encodeImage(
-                image,
-                typeIdentifier: UTType.png.identifier,
-                pointSize: source.pointSize
-            )
-            guard data.count < best.count else { continue }
+            var scratch = pixelBuffer.pixels
+            quantizeRGBA(&scratch, colorStep: step)
+            let data: Data? = try scratch.withUnsafeBytes { buffer throws -> Data? in
+                guard let baseAddress = buffer.baseAddress,
+                      let provider = CGDataProvider(
+                        dataInfo: nil,
+                        data: baseAddress,
+                        size: buffer.count,
+                        releaseData: { _, _, _ in }
+                      ),
+                      let image = CGImage(
+                        width: pixelBuffer.width,
+                        height: pixelBuffer.height,
+                        bitsPerComponent: 8,
+                        bitsPerPixel: 32,
+                        bytesPerRow: pixelBuffer.width * 4,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGBitmapInfo(
+                            rawValue: CGBitmapInfo.byteOrder32Big.rawValue
+                                | CGImageAlphaInfo.premultipliedLast.rawValue
+                        ),
+                        provider: provider,
+                        decode: nil,
+                        shouldInterpolate: false,
+                        intent: .defaultIntent
+                      )
+                else {
+                    throw ImageOutputEncodingError.encodingFailed
+                }
+                return try encodeImage(
+                    image,
+                    typeIdentifier: UTType.png.identifier,
+                    pointSize: source.pointSize
+                )
+            }
+            guard let data, data.count < best.count else { continue }
             best = data
         }
 
@@ -262,37 +296,6 @@ enum ImageOutputEncoder {
         appendPNGChunk(type: "IDAT", payload: idat, to: &png)
         appendPNGChunk(type: "IEND", payload: Data(), to: &png)
         return png
-    }
-
-    private static func quantizedImage(from buffer: RGBAPixelBuffer, colorStep: Int) throws -> CGImage {
-        let width = buffer.width
-        let height = buffer.height
-        let bytesPerRow = width * 4
-        var pixels = buffer.pixels
-
-        quantizeRGBA(&pixels, colorStep: colorStep)
-
-        let data = Data(pixels)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let provider = CGDataProvider(data: data as CFData),
-              let quantized = CGImage(
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: bytesPerRow,
-                space: colorSpace,
-                bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: false,
-                intent: .defaultIntent
-              )
-        else {
-            throw ImageOutputEncodingError.encodingFailed
-        }
-        return quantized
     }
 
     private static func colorHistogram(from pixels: [UInt8]) -> [HistogramColor] {

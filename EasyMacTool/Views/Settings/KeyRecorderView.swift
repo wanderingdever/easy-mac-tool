@@ -14,6 +14,9 @@ struct KeyRecorderView: View {
     var validationMessage: (CGKeyCode, CGEventFlags) -> String? = { _, _ in nil }
     /// Shared mutex so only ONE recorder on screen can be recording at a time.
     var isGlobalRecording: Binding<Bool>
+    /// 允许录制无修饰键（编辑器内快捷键用——仅在编辑器窗口生效，无全局
+    /// 吞键风险）。默认 false：全局快捷键仍要求至少一个修饰键或功能键。
+    var allowsBareKey: Bool = false
 
     @State private var isRecording = false
     @State private var monitor: Any?
@@ -28,9 +31,11 @@ struct KeyRecorderView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 button
-                if !isUnset && !isRecording {
-                    clearButton
-                }
+                // 清除按钮恒占位：只在"已设置且非录制"时可点，其余状态透明
+                // 占位——保证所有行（已设置/未设置/录制中）布局等宽对齐。
+                clearButton
+                    .opacity(isUnset || isRecording ? 0 : 1)
+                    .disabled(isUnset || isRecording)
             }
             if let rejectionMessage {
                 Text(rejectionMessage)
@@ -64,7 +69,9 @@ struct KeyRecorderView: View {
                         .foregroundStyle(isUnset ? Color.secondary : DesignTokens.Colors.foreground)
                 }
             }
-            .frame(minWidth: 90)
+            // 固定宽度：所有行等宽居中，消除因内容长短（"⌘⇧A"/"未设置"/
+            // "按下快捷键…"）造成的输入框左边缘错位。
+            .frame(width: 104)
             .padding(.vertical, 5)
             .padding(.horizontal, 14)
             .background(
@@ -163,8 +170,10 @@ struct KeyRecorderView: View {
             let nsFlags = event.modifierFlags.intersection([.command, .option, .shift, .control])
             // Require at least one modifier unless the key is a function key.
             // Function keys are the only bare keys safe as global shortcuts.
+            // 编辑器内快捷键（allowsBareKey）放宽：仅在编辑器窗口生效，
+            // 允许无修饰的字母/回车等裸键。
             let keyCode = CGKeyCode(event.keyCode)
-            guard !nsFlags.isEmpty || KeyComboFormatter.isFunctionKey(keyCode) else {
+            guard !nsFlags.isEmpty || allowsBareKey || KeyComboFormatter.isFunctionKey(keyCode) else {
                 NSSound.beep()
                 return nil
             }

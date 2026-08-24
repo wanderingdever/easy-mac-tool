@@ -191,11 +191,20 @@ struct WindowSwitcherSettingsView: View {
 
     @ViewBuilder
     private var shortcutDetail: some View {
-        if let index = settings.shortcuts.firstIndex(where: { $0.id == selectedShortcutID }) {
+        if settings.shortcuts.contains(where: { $0.id == selectedShortcutID }) {
+            // P2: get/set 均按 id 定位元素——原先闭包捕获构造时的 index，
+            // 数组在两次 body 求值之间变化（删除/新增/重排）后 get 读到
+            // 错误元素、set 写错目标甚至越界崩溃。
             ShortcutDetailView(shortcut: Binding(
-                get: { settings.shortcuts[index] },
+                get: {
+                    // id 查不到（数组刚被并发修改的瞬态帧）时返回占位配置，
+                    // 下一帧外层 if 会移除整个详情视图。
+                    settings.shortcuts.first(where: { $0.id == selectedShortcutID })
+                        ?? ShortcutConfig(name: "", keyCode: 0, modifiers: [])
+                },
                 set: { newValue in
-                    if settings.shortcuts[index] != newValue {
+                    if let index = settings.shortcuts.firstIndex(where: { $0.id == selectedShortcutID }),
+                       settings.shortcuts[index] != newValue {
                         settings.shortcuts[index] = newValue
                     }
                 }

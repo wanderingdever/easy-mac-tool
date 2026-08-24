@@ -26,13 +26,19 @@ final class ImageMergeLauncher {
             windowController.show()
             return
         }
-
-        let urls = FinderSelection.currentImageFileURLs()
-        guard urls.count >= 2 else {
-            ToastWindow.show(message: L10n.imageMergeNeedTwoImages)
-            return
+        // P1-26/P1-28: Finder 查询（AppleScript IPC，Finder 忙时阻塞数秒）
+        // 后台执行，完成后回主线程按原顺序走打开分支。
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let urls = FinderSelection.currentImageFileURLs()
+            await MainActor.run {
+                guard let self else { return }
+                guard urls.count >= 2 else {
+                    ToastWindow.show(message: L10n.imageMergeNeedTwoImages)
+                    return
+                }
+                self.open(urls: urls)
+            }
         }
-        open(urls: urls)
     }
 
     func openFromShortcutSources() {
@@ -40,26 +46,29 @@ final class ImageMergeLauncher {
             windowController.show()
             return
         }
-
-        let finderURLs = FinderSelection.currentImageFileURLs()
-        if !finderURLs.isEmpty {
-            open(urls: finderURLs)
-            return
+        // P1-26/P1-28: Finder 查询后台执行；剪贴板读取留在 MainActor.run 内
+        //（pasteboard IPC 非本项范围）。
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let finderURLs = FinderSelection.currentImageFileURLs()
+            await MainActor.run {
+                guard let self else { return }
+                if !finderURLs.isEmpty {
+                    self.open(urls: finderURLs)
+                    return
+                }
+                let clipboardURLs = ClipboardImageSource.currentImageFileURLs()
+                if !clipboardURLs.isEmpty {
+                    self.open(urls: clipboardURLs)
+                    return
+                }
+                if let image = ClipboardImageSource.currentImage(),
+                   let item = ImageMergeDocument.item(fromClipboardImage: image) {
+                    self.present(document: ImageMergeDocument(items: [item]))
+                    return
+                }
+                self.openEmpty()
+            }
         }
-
-        let clipboardURLs = ClipboardImageSource.currentImageFileURLs()
-        if !clipboardURLs.isEmpty {
-            open(urls: clipboardURLs)
-            return
-        }
-
-        if let image = ClipboardImageSource.currentImage(),
-           let item = ImageMergeDocument.item(fromClipboardImage: image) {
-            present(document: ImageMergeDocument(items: [item]))
-            return
-        }
-
-        openEmpty()
     }
 
     func open(urls: [URL]) {
@@ -68,12 +77,17 @@ final class ImageMergeLauncher {
             windowController.show()
             return
         }
-
-        let result = ImageMergeDocument.loadItems(from: urls)
-        let document = ImageMergeDocument(items: result.items)
-        present(document: document)
-        if result.failedCount > 0 {
-            ToastWindow.show(message: L10n.imageMergeSomeImagesSkipped)
+        // P1-26: 新建窗口分支的图片读盘解码后台执行（原主线程逐个同步解码卡 UI）。
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = ImageMergeDocument.loadItems(from: urls)
+            await MainActor.run {
+                guard let self else { return }
+                let document = ImageMergeDocument(items: result.items)
+                self.present(document: document)
+                if result.failedCount > 0 {
+                    ToastWindow.show(message: L10n.imageMergeSomeImagesSkipped)
+                }
+            }
         }
     }
 

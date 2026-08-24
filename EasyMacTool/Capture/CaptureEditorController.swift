@@ -1,18 +1,5 @@
 import AppKit
 
-// TEMP-DEBUG: pin 编辑链路追踪日志
-func pinEditTrace(_ msg: String) {
-    let line = "[\(Date())] " + msg + "\n"
-    let url = URL(fileURLWithPath: "/tmp/pinedit.log")
-    if let handle = try? FileHandle(forWritingTo: url) {
-        defer { try? handle.close() }
-        handle.seekToEndOfFile()
-        handle.write(Data(line.utf8))
-    } else {
-        try? line.write(to: url, atomically: true, encoding: .utf8)
-    }
-}
-
 /// Hosts EasyMacTool's full `EditWindowController` in a borderless panel.
 ///
 /// Two modes:
@@ -129,11 +116,8 @@ final class CaptureEditorController {
 
         self.panel = panel
         self.editor = editor
-        pinEditTrace("present: panel=\(panel) hostView=\(hostView) override=\(overrideBaseImage != nil) autoStart=\(autoStartScrollCapture)")
         panel.orderFrontRegardless()
-        pinEditTrace("present: panel ordered front, isVisible=\(panel.isVisible) frame=\(panel.frame)")
         editor.show()
-        pinEditTrace("present: editor.show() returned, panel.isVisible=\(panel.isVisible)")
     }
 
     private static func fittedSize(for imageSize: NSSize, in visible: NSRect) -> NSSize {

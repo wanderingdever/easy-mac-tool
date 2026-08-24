@@ -112,9 +112,22 @@ final class RecordingHUDPanel {
     }
 
     func update(elapsedSeconds: Int) {
-        let minutes = elapsedSeconds / 60
-        let seconds = elapsedSeconds % 60
-        timeLabel.stringValue = String(format: "%02d:%02d", minutes, seconds)
+        // P2: >1h 切 HH:MM:SS（原 %02d:%02d 的分钟数溢出为 3 位数，
+        // "120:30" 与 UI 等宽字体布局不符）。
+        if elapsedSeconds >= 3600 {
+            timeLabel.stringValue = String(
+                format: "%02d:%02d:%02d",
+                elapsedSeconds / 3600,
+                (elapsedSeconds % 3600) / 60,
+                elapsedSeconds % 60
+            )
+        } else {
+            timeLabel.stringValue = String(
+                format: "%02d:%02d",
+                elapsedSeconds / 60,
+                elapsedSeconds % 60
+            )
+        }
     }
 
     /// Keeps the pause button glyph in sync with the engine's paused state.

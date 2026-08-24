@@ -359,14 +359,18 @@ final class HotkeyManager {
     }
 
     func stop() {
-        let snapshot = lifecycleLock.withLock { () -> (runLoop: CFRunLoop?, tap: CFMachPort?, threadExists: Bool) in
+        let snapshot = lifecycleLock.withLock { () -> (runLoop: CFRunLoop?, threadExists: Bool) in
             shouldStopTapThread = true
             pendingStartAfterStop = false
-            return (tapRunLoop, tap, tapThread != nil)
-        }
-        if let port = snapshot.tap {
+            // P2: tapEnable 纳入锁内——原先在锁外对 snapshot.tap 禁用，与
+            // start() 重建路径（tap 线程内 tap = port 后立即 tapEnable(true)）
+            // 存在并发窗口：stop 锁外读到旧引用后，线程可能已换上新 tap 并
+            // 启用，锁外禁用会误伤新会话。锁内操作保证与 tap 状态读写互斥。
             // 必须先禁用再 invalidate，彻底释放 system-level CGEventTap 资源。
-            CGEvent.tapEnable(tap: port, enable: false)
+            if let port = tap {
+                CGEvent.tapEnable(tap: port, enable: false)
+            }
+            return (tapRunLoop, tapThread != nil)
         }
         if let runLoop = snapshot.runLoop {
             // 从外部停止 run loop，绝不 join——停止与 tap 线程正在主线程上的工作
@@ -710,20 +714,38 @@ final class HotkeyManager {
         return shortcuts.first { !$0.isUnset && $0.keyCode == keyCode && $0.modifiers == modifiers }?.action
     }
 
-    // MARK: - EasyMacTool editor compatibility
+    // MARK: - Editor panel shortcuts（读 captureSettings，设置页改键即时生效）
 
-    static func currentFileSaveDisplayString() -> String {
-        "⌘S"
+    /// 编辑器「钉在屏幕」快捷键显示（工具栏 tooltip 用）。
+    static var currentEditorPinDisplayString: String {
+        shared.settings?.captureSettings.shortcut(for: .pin).displayString ?? "P"
     }
 
-    static func currentClipboardDisplayString() -> String {
-        "未设置"
+    /// 编辑器「保存到文件」快捷键显示。
+    static var currentEditorSaveDisplayString: String {
+        shared.settings?.captureSettings.shortcut(for: .save).displayString ?? "⌘S"
     }
 
-    static func eventMatchesClipboardHotkey(_ event: NSEvent) -> Bool { false }
-    static func eventMatchesFileSaveHotkey(_ event: NSEvent) -> Bool { false }
-    static func eventMatchesPreviousHistoryImageHotkey(_ event: NSEvent) -> Bool { false }
-    static func eventMatchesNextHistoryImageHotkey(_ event: NSEvent) -> Bool { false }
+    /// 编辑器「复制到剪贴板」快捷键显示。
+    static var currentEditorCopyDisplayString: String {
+        shared.settings?.captureSettings.shortcut(for: .copy).displayString ?? "↩"
+    }
+
+    /// 编辑器「取消」快捷键显示。
+    static var currentEditorCancelDisplayString: String {
+        shared.settings?.captureSettings.shortcut(for: .cancel).displayString ?? "X"
+    }
+
+    /// 编辑器「复制到剪贴板」快捷键匹配（OverlayWindowController 键盘链调用）。
+    /// 未设置（keyCode 0）时 matches 恒 false，快捷键停用。
+    static func eventMatchesClipboardHotkey(_ event: NSEvent) -> Bool {
+        shared.settings?.captureSettings.shortcut(for: .copy).matches(event) ?? false
+    }
+
+    /// 编辑器「保存到文件」快捷键匹配。
+    static func eventMatchesFileSaveHotkey(_ event: NSEvent) -> Bool {
+        shared.settings?.captureSettings.shortcut(for: .save).matches(event) ?? false
+    }
 }
 
 // `@convention(c)` bridge: cannot capture `self`, so we pass it via `userInfo`.

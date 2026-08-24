@@ -13,10 +13,19 @@ enum Localizer {
     private static let missing = "\u{0}EasyMacTool.l10n.missing\u{0}"
 
     /// (language, resolved bundle) — recomputed only when the language changes.
-    private static var cache: (lang: AppLanguage, bundle: Bundle)?
+    ///
+    /// P2: 锁保护——静态 var 无锁读写是数据竞争（后台路径调用
+    /// Localizer.string 时）。NSLock 保证读写互斥，命中路径仅一次
+    /// 加解锁，成本可忽略；Bundle 解析（首次含磁盘 IO）放锁外避免长持锁。
+    private nonisolated(unsafe) static var cache: (lang: AppLanguage, bundle: Bundle)?
+    private static let cacheLock = NSLock()
 
     private static func bundle(for lang: AppLanguage) -> Bundle {
-        if let cache, cache.lang == lang { return cache.bundle }
+        cacheLock.lock()
+        let cached = cache
+        cacheLock.unlock()
+        if let cached, cached.lang == lang { return cached.bundle }
+
         let resolved: Bundle
         if let path = Bundle.main.path(forResource: lang.lprojName, ofType: "lproj"),
            let lproj = Bundle(path: path) {
@@ -27,7 +36,10 @@ enum Localizer {
             // Running unbundled (e.g. `swift run`) — no .lproj on disk.
             resolved = .main
         }
+
+        cacheLock.lock()
         cache = (lang, resolved)
+        cacheLock.unlock()
         return resolved
     }
 

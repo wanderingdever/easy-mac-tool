@@ -594,7 +594,7 @@ class SelectionView: NSView {
             context.setLineWidth(borderWidth + 1)
             context.stroke(hoverRect.insetBy(dx: -1.5, dy: -1.5))
             // Size label
-            SelectionView.drawSizeLabel(context: context, rect: hoverRect)
+            SelectionView.drawSizeLabel(context: context, rect: hoverRect, visibleBounds: bounds)
             return
         }
 
@@ -641,9 +641,14 @@ class SelectionView: NSView {
             // Draw 8 control handles
             drawHandles(context: context, rect: rect)
             // Draw size label
-            SelectionView.drawSizeLabel(context: context, rect: rect)
+            SelectionView.drawSizeLabel(context: context, rect: rect, visibleBounds: bounds)
         } else if state == .selected, let selectionSizeLabelOverride {
-            SelectionView.drawSizeLabel(context: context, rect: rect, text: selectionSizeLabelOverride)
+            SelectionView.drawSizeLabel(
+                context: context,
+                rect: rect,
+                text: selectionSizeLabelOverride,
+                visibleBounds: bounds
+            )
         }
     }
 
@@ -689,7 +694,12 @@ class SelectionView: NSView {
         }
     }
 
-    static func drawSizeLabel(context: CGContext, rect: NSRect, text: String? = nil) {
+    static func drawSizeLabel(
+        context: CGContext,
+        rect: NSRect,
+        text: String? = nil,
+        visibleBounds: NSRect? = nil
+    ) {
         let text = text ?? "\(Int(rect.width)) x \(Int(rect.height))"
         let attrs: [NSAttributedString.Key: Any] = [
             .foregroundColor: NSColor.white,
@@ -698,8 +708,14 @@ class SelectionView: NSView {
         let size = text.size(withAttributes: attrs)
         // Position above the top-left corner of selection
         let labelX = rect.origin.x
-        let labelY = rect.origin.y + rect.height + 4  // Above top edge (AppKit coords: y increases upward)
-        let labelRect = NSRect(x: labelX, y: labelY, width: size.width + 8, height: size.height + 4)
+        var labelY = rect.origin.y + rect.height + 4  // Above top edge (AppKit coords: y increases upward)
+        let labelHeight = size.height + 4
+        // P2: 选区贴近屏幕顶边时标签越出可见区被裁剪——翻转到选区
+        // 内侧（顶边下方）绘制。
+        if let visibleBounds, labelY + labelHeight > visibleBounds.maxY {
+            labelY = rect.origin.y + rect.height - labelHeight - 4
+        }
+        let labelRect = NSRect(x: labelX, y: labelY, width: size.width + 8, height: labelHeight)
 
         // Draw background
         context.setFillColor(NSColor.black.withAlphaComponent(0.6).cgColor)

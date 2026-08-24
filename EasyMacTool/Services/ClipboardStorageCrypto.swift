@@ -45,7 +45,18 @@ enum ClipboardStorageCrypto {
         let addStatus = SecItemAdd(attributes as CFDictionary, nil)
         if addStatus == errSecSuccess || addStatus == errSecDuplicateItem {
             // A concurrent process may have won the race; read the canonical key.
-            return try key()
+            // 有界重试而非递归：SecItemAdd 持续返回 errSecDuplicateItem 时
+            // 递归会无限加深调用栈，这里最多重读 2 次后放弃。
+            for _ in 0..<2 {
+                var retryResult: CFTypeRef?
+                let retryStatus = SecItemCopyMatching(query as CFDictionary, &retryResult)
+                if retryStatus == errSecSuccess,
+                   let retryData = retryResult as? Data,
+                   retryData.count == 32 {
+                    return SymmetricKey(data: retryData)
+                }
+            }
+            throw CryptoError.keychain(addStatus)
         }
         throw CryptoError.keychain(addStatus)
     }

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -21,6 +22,19 @@ struct CaptureShortcut: Codable, Equatable {
 
     var displayString: String {
         KeyComboFormatter.format(keyCode: keyCode, modifiers: modifiers)
+    }
+
+    /// 编辑器内快捷键匹配：NSEvent 的修饰键转换成 CGEventFlags 四位后
+    /// 与本组合精确比对。未设置（keyCode 0）恒不匹配。
+    func matches(_ event: NSEvent) -> Bool {
+        guard keyCode != 0, CGKeyCode(event.keyCode) == keyCode else { return false }
+        let ns = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        var cg: CGEventFlags = []
+        if ns.contains(.command) { cg.insert(.maskCommand) }
+        if ns.contains(.option)  { cg.insert(.maskAlternate) }
+        if ns.contains(.shift)   { cg.insert(.maskShift) }
+        if ns.contains(.control) { cg.insert(.maskControl) }
+        return cg == modifiers
     }
 }
 
@@ -125,6 +139,12 @@ struct CaptureSettings: Codable, Equatable {
     var mergeImagesShortcut = CaptureSettings.defaultShortcut(for: .mergeImages)
     var longScreenshotShortcut = CaptureSettings.defaultShortcut(for: .longScreenshot)
 
+    // 编辑器面板内操作快捷键（仅编辑器窗口内生效，不进全局路由）。
+    var editorPinShortcut = CaptureSettings.defaultEditorShortcut(for: .pin)
+    var editorSaveShortcut = CaptureSettings.defaultEditorShortcut(for: .save)
+    var editorCopyShortcut = CaptureSettings.defaultEditorShortcut(for: .copy)
+    var editorCancelShortcut = CaptureSettings.defaultEditorShortcut(for: .cancel)
+
     /// 倒计时截图秒数（3...10）。
     var countdownSeconds = 3
 
@@ -149,6 +169,18 @@ struct CaptureSettings: Codable, Equatable {
         return CaptureShortcut(keyCode: keyCode, modifiers: modifiers)
     }
 
+    /// 编辑器内操作默认快捷键：钉图 P / 保存 ⌘S / 复制 ↩（Enter）/ 取消 X。
+    /// Enter 走 confirmFromKeyboard 分阶段逻辑（裁剪阶段=确认裁剪、
+    /// 编辑阶段=复制到剪贴板）；Esc 保持硬编码永远取消，不进配置。
+    static func defaultEditorShortcut(for action: EditorHotkeyAction) -> CaptureShortcut {
+        switch action {
+        case .pin:    return CaptureShortcut(keyCode: 0x23, modifiers: [])              // P
+        case .save:   return CaptureShortcut(keyCode: 0x01, modifiers: [.maskCommand])  // ⌘S
+        case .copy:   return CaptureShortcut(keyCode: 0x24, modifiers: [])              // ↩
+        case .cancel: return CaptureShortcut(keyCode: 0x07, modifiers: [])              // X
+        }
+    }
+
     // MARK: - Codable (backward compatibility)
 
     /// 自定义解码：旧版本持久化的 JSON 缺少新增字段（countdownScreenshotShortcut、
@@ -159,6 +191,7 @@ struct CaptureSettings: Codable, Equatable {
         case screenshotShortcut, countdownScreenshotShortcut, recordingShortcut
         case stopRecordingShortcut, colorPickerShortcut, pinClipboardImageShortcut
         case mergeImagesShortcut, longScreenshotShortcut
+        case editorPinShortcut, editorSaveShortcut, editorCopyShortcut, editorCancelShortcut
         case countdownSeconds, recordingFormat, showRecordingHUD
     }
 
@@ -172,6 +205,10 @@ struct CaptureSettings: Codable, Equatable {
          pinClipboardImageShortcut: CaptureShortcut? = nil,
          mergeImagesShortcut: CaptureShortcut? = nil,
          longScreenshotShortcut: CaptureShortcut? = nil,
+         editorPinShortcut: CaptureShortcut? = nil,
+         editorSaveShortcut: CaptureShortcut? = nil,
+         editorCopyShortcut: CaptureShortcut? = nil,
+         editorCancelShortcut: CaptureShortcut? = nil,
          countdownSeconds: Int = 3,
          recordingFormat: CaptureRecordingFormat = .mp4,
          showRecordingHUD: Bool = true) {
@@ -185,6 +222,10 @@ struct CaptureSettings: Codable, Equatable {
         self.pinClipboardImageShortcut = pinClipboardImageShortcut ?? Self.defaultShortcut(for: .pinClipboardImage)
         self.mergeImagesShortcut = mergeImagesShortcut ?? Self.defaultShortcut(for: .mergeImages)
         self.longScreenshotShortcut = longScreenshotShortcut ?? Self.defaultShortcut(for: .longScreenshot)
+        self.editorPinShortcut = editorPinShortcut ?? Self.defaultEditorShortcut(for: .pin)
+        self.editorSaveShortcut = editorSaveShortcut ?? Self.defaultEditorShortcut(for: .save)
+        self.editorCopyShortcut = editorCopyShortcut ?? Self.defaultEditorShortcut(for: .copy)
+        self.editorCancelShortcut = editorCancelShortcut ?? Self.defaultEditorShortcut(for: .cancel)
         self.countdownSeconds = countdownSeconds
         self.recordingFormat = recordingFormat
         self.showRecordingHUD = showRecordingHUD
@@ -202,6 +243,10 @@ struct CaptureSettings: Codable, Equatable {
         pinClipboardImageShortcut = Self.shortcut(from: c, key: .pinClipboardImageShortcut, fallback: .pinClipboardImage)
         mergeImagesShortcut = Self.shortcut(from: c, key: .mergeImagesShortcut, fallback: .mergeImages)
         longScreenshotShortcut = Self.shortcut(from: c, key: .longScreenshotShortcut, fallback: .longScreenshot)
+        editorPinShortcut = Self.editorShortcut(from: c, key: .editorPinShortcut, fallback: .pin)
+        editorSaveShortcut = Self.editorShortcut(from: c, key: .editorSaveShortcut, fallback: .save)
+        editorCopyShortcut = Self.editorShortcut(from: c, key: .editorCopyShortcut, fallback: .copy)
+        editorCancelShortcut = Self.editorShortcut(from: c, key: .editorCancelShortcut, fallback: .cancel)
         countdownSeconds = try c.decodeIfPresent(Int.self, forKey: .countdownSeconds) ?? 3
         recordingFormat = try c.decodeIfPresent(CaptureRecordingFormat.self, forKey: .recordingFormat) ?? .mp4
         showRecordingHUD = try c.decodeIfPresent(Bool.self, forKey: .showRecordingHUD) ?? true
@@ -216,6 +261,18 @@ struct CaptureSettings: Codable, Equatable {
     ) -> CaptureShortcut {
         guard let decoded = try? container.decodeIfPresent(CaptureShortcut.self, forKey: key) else {
             return defaultShortcut(for: fallback)
+        }
+        return decoded
+    }
+
+    /// 编辑器内快捷键解码：与全局快捷键同语义（缺失回默认、清除态保留）。
+    private static func editorShortcut(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        key: CodingKeys,
+        fallback: EditorHotkeyAction
+    ) -> CaptureShortcut {
+        guard let decoded = try? container.decodeIfPresent(CaptureShortcut.self, forKey: key) else {
+            return defaultEditorShortcut(for: fallback)
         }
         return decoded
     }
@@ -271,6 +328,26 @@ struct CaptureSettings: Codable, Equatable {
         case .longScreenshot: longScreenshotShortcut = shortcut
         }
     }
+
+    // MARK: - 编辑器内操作快捷键（仅编辑器窗口内生效）
+
+    func shortcut(for action: EditorHotkeyAction) -> CaptureShortcut {
+        switch action {
+        case .pin:    return editorPinShortcut
+        case .save:   return editorSaveShortcut
+        case .copy:   return editorCopyShortcut
+        case .cancel: return editorCancelShortcut
+        }
+    }
+
+    mutating func setShortcut(_ shortcut: CaptureShortcut, for action: EditorHotkeyAction) {
+        switch action {
+        case .pin:    editorPinShortcut = shortcut
+        case .save:   editorSaveShortcut = shortcut
+        case .copy:   editorCopyShortcut = shortcut
+        case .cancel: editorCancelShortcut = shortcut
+        }
+    }
 }
 
 enum CaptureHotkeyAction: String, CaseIterable, Identifiable {
@@ -295,6 +372,28 @@ enum CaptureHotkeyAction: String, CaseIterable, Identifiable {
         case .pinClipboardImage: return "钉住剪贴板图片"
         case .mergeImages: return "图片合并"
         case .longScreenshot: return "长截图"
+        }
+    }
+}
+
+/// 编辑器面板内操作快捷键（钉图/保存/复制/取消）。仅在截图编辑面板
+/// 打开时生效，不进全局 CGEventTap 路由（`CaptureHotkeyAction` 才走
+/// 全局匹配——无修饰的 P/X/Enter 若进全局路由会拦截系统打字）。
+/// 设置页可查看、可修改（KeyRecorderView）、可清除（keyCode 0 = 未设置）。
+enum EditorHotkeyAction: String, CaseIterable, Identifiable {
+    case pin      // 钉在屏幕
+    case save     // 保存到文件
+    case copy     // 复制到剪贴板
+    case cancel   // 取消
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .pin:    return "钉在屏幕"
+        case .save:   return "保存到文件"
+        case .copy:   return "复制到剪贴板"
+        case .cancel: return "取消"
         }
     }
 }

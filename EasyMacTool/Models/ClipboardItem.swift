@@ -354,7 +354,10 @@ final class ClipboardItem: Identifiable, Codable {
         makeThumbnailCGImage(from: imageData, max: maxSize).map(makeNSImage(from:))
     }
 
-    nonisolated private static func makeThumbnailCGImage(
+    /// P1-35(1): 改 internal——ClipboardManager 捕获路径在后台 readQueue
+    /// 预生成降采样缩略图（CGImage 跨隔离安全，SDK 声明 @unchecked Sendable），
+    /// 主线程 makeItem 直接包装为 NSImage，不再同步解码大图。
+    nonisolated static func makeThumbnailCGImage(
         from imageData: Data,
         max maxSize: CGFloat
     ) -> CGImage? {
@@ -367,7 +370,24 @@ final class ClipboardItem: Identifiable, Codable {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
     }
 
-    private static func makeNSImage(from image: CGImage) -> NSImage {
+    /// P1-35(4): 文件图片后台降采样解码（卡片 256px / 预览 1600px）。
+    /// 原先 NSImage(data:) 全尺寸构造，显示时按全图解码，大图文件的
+    /// 卡片滚动与预览打开内存峰值高。后台读取 + ImageIO 端降采样返回
+    /// CGImage（SDK 声明 @unchecked Sendable，跨隔离安全），主线程仅做
+    /// NSImage 包装（纯构造）。
+    nonisolated static func downsampledFileCGImage(
+        url: URL,
+        maxPixelSize: CGFloat
+    ) async -> CGImage? {
+        await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return makeThumbnailCGImage(from: data, max: maxPixelSize)
+        }.value
+    }
+
+    /// P1-35(1): 改 internal——ClipboardManager 主线程 makeItem 包装后台
+    /// 预生成的降采样 CGImage 时使用（纯构造，无解码成本）。
+    static func makeNSImage(from image: CGImage) -> NSImage {
         // Use actual pixel dimensions so memory-cost estimates remain correct.
         let size = NSSize(width: image.width, height: image.height)
         return NSImage(cgImage: image, size: size)

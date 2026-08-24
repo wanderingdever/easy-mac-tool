@@ -2,6 +2,12 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
+/// NSImage 跨 actor 传递包装。NSImage 绘制/编码在单线程独占使用时线程安全，
+/// 本包装仅为满足 Swift 6 Sendable 检查；接收方在 MainActor 消费。
+struct SendableImage: @unchecked Sendable {
+    let image: NSImage
+}
+
 nonisolated extension NSImage {
     static func imagePreservingPixelDimensions(from data: Data) -> NSImage? {
         if let rep = NSBitmapImageRep(data: data) {

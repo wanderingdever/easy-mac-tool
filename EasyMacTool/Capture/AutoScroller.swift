@@ -230,6 +230,14 @@ nonisolated final class AutoScroller: @unchecked Sendable {
             return blockingRect.contains(event.location) ? nil : passthrough
 
         case .keyDown:
+            // P1-23(1): 原无差别吞掉全系统 keyDown——事件 tap 是会话级的，
+            // 用户在其他 app 打字也被吞并意外终止捕获。仅当按键时指针位于
+            // 捕获区域内（键盘事件的 location 即当前光标位置）才视为
+            // "用户想结束捕获"：吞掉并结束；区域外的按键属于其他会话，放行。
+            guard blockingRect.contains(event.location) else {
+                return passthrough
+            }
+
             lock.lock()
             let wasCancelled = cancelledFlag
             cancelledFlag = true
@@ -277,23 +285,21 @@ nonisolated final class AutoScroller: @unchecked Sendable {
     deinit {
         // 防御性兜底：正常路径下 runLoop 自然结束或 stop() 已通过
         // removeInputBlockerOnMain 拆过 tap；此处仅覆盖异常早释放场景。
-        // CFMachPortInvalidate 一旦返回，tap 回调不会再触发，故可放心
-        // 异步派发 remove runloop source，无悬垂 takeUnretainedValue 风险。
-        // deinit 可能在任意线程执行；CFMachPort/CFRunLoop API 非线程安全，
-        // 故 source 的移除按线程同步或派发到主线程。
+        // P2: CFMachPort/CFRunLoop API 非线程安全且 tap 挂在主 runloop，
+        // 原实现 tap 的 disable/invalidate 在 deinit 线程（可能为任意
+        // 线程）同步调用属跨线程 invalidate。清理整体派发主线程执行；
+        // 闭包只捕获 CF 对象值（不捕获 self），invalidate 返回后 tap
+        // 回调不再触发，无悬垂风险。
         let tap = eventTap
         let source = runLoopSource
-        if let tap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-        }
-        if let source {
-            if Thread.isMainThread {
+        guard tap != nil || source != nil else { return }
+        DispatchQueue.main.async {
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                CFMachPortInvalidate(tap)
+            }
+            if let source {
                 CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            } else {
-                DispatchQueue.main.async {
-                    CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-                }
             }
         }
     }

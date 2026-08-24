@@ -1,7 +1,10 @@
 import AppKit
 import UniformTypeIdentifiers
 
-enum FinderSelection {
+/// P1-28: NSAppleScript executeAndReturnError 是同步 IPC，Finder 忙时可阻塞
+/// 数秒，不得在主线程调用。整个 enum 标 nonisolated，允许调用方在后台
+/// 线程执行 Finder 查询。
+nonisolated enum FinderSelection {
     /// Returns the URL when Finder has exactly one image file selected,
     /// otherwise nil. Triggers the Apple Events permission prompt on first
     /// use; on permission denial or any failure, returns nil.

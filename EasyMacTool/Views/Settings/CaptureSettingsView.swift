@@ -28,6 +28,11 @@ struct CaptureSettingsView: View {
     @State private var imageFilenameTemplate = Defaults.imageFilenameTemplate
     @State private var recordingFilenameTemplate = Defaults.recordingFilenameTemplate
     @State private var filenamePreset: FilenamePresetOption = .custom
+    /// P2: 最近一次预设选择的时间——预设应用是程序化写模板，会触发
+    /// onChange → syncFilenamePreset，把显式选择按模板内容回落（"恢复
+    /// 默认"与"简短"产出相同模板，sync 无法区分），造成 Picker 回显
+    /// 错乱。选择后短窗口内跳过重算。
+    @State private var presetPickedAt = Date.distantPast
     @FocusState private var filenameFocusTarget: FilenameField?
 
     var body: some View {
@@ -381,6 +386,10 @@ struct CaptureSettingsView: View {
 
     // MARK: - 快捷键
 
+    /// 快捷键行 label 统一列宽：最长"钉住剪贴板图片"7 字 ≈ 98pt + 余量，
+    /// 保证所有行（两组、长短 label）的输入框左边缘严格对齐。
+    private let shortcutLabelWidth: CGFloat = 112
+
     private var shortcutSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(title: "快捷键", systemImage: "keyboard")
@@ -399,7 +408,7 @@ struct CaptureSettingsView: View {
                                 .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                                .frame(minWidth: 0, alignment: .leading)
+                                .frame(width: shortcutLabelWidth, alignment: .leading)
                             Spacer(minLength: 0)
                             KeyRecorderView(
                                 keyCode: shortcutBinding(for: action).keyCode,
@@ -417,6 +426,53 @@ struct CaptureSettingsView: View {
                     }
                 }
             }
+            editorShortcutCard
+        }
+    }
+
+    /// 编辑器内操作快捷键（钉图/保存/复制/取消）：仅在截图编辑面板打开时
+    /// 生效，不进全局路由，支持无修饰键（allowsBareKey），可录制/清除/校验
+    /// 冲突，交互与全局快捷键一致。
+    private var editorShortcutCard: some View {
+        SettingsCard(spacing: 10) {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: DesignTokens.Settings.formRowGap),
+                    GridItem(.flexible()),
+                ],
+                alignment: .leading,
+                spacing: DesignTokens.Settings.contentSpacing
+            ) {
+                ForEach(EditorHotkeyAction.allCases) { action in
+                    HStack(spacing: DesignTokens.Settings.formRowGap) {
+                        Text(action.displayName)
+                            .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .frame(width: shortcutLabelWidth, alignment: .leading)
+                        Spacer(minLength: 0)
+                        KeyRecorderView(
+                            keyCode: editorShortcutBinding(for: action).keyCode,
+                            modifiers: editorShortcutBinding(for: action).modifiers,
+                            validationMessage: { keyCode, modifiers in
+                                settings.editorShortcutConflictMessage(
+                                    keyCode: keyCode,
+                                    modifiers: modifiers,
+                                    excluding: action
+                                )
+                            },
+                            isGlobalRecording: $globalRecording,
+                            allowsBareKey: true
+                        )
+                    }
+                }
+            }
+            Text("编辑器内快捷键仅在截图编辑面板打开时生效，支持无修饰键（如直接按字母或回车）；Esc 始终可取消截图。")
+                .scaledSystemFont(DesignTokens.SettingsTypography.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 560, alignment: .leading)
+                .padding(.horizontal, 4)
         }
     }
 
@@ -442,6 +498,17 @@ struct CaptureSettingsView: View {
     }
 
     private func shortcutBinding(for action: CaptureHotkeyAction) -> Binding<CaptureShortcut> {
+        Binding(
+            get: { settings.captureSettings.shortcut(for: action) },
+            set: { newValue in
+                var capture = settings.captureSettings
+                capture.setShortcut(newValue, for: action)
+                settings.captureSettings = capture
+            }
+        )
+    }
+
+    private func editorShortcutBinding(for action: EditorHotkeyAction) -> Binding<CaptureShortcut> {
         Binding(
             get: { settings.captureSettings.shortcut(for: action) },
             set: { newValue in

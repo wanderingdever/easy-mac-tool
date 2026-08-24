@@ -381,7 +381,15 @@ struct UninstallerSettingsView: View {
     private var forceQuitPresented: Binding<Bool> {
         Binding(
             get: { uninstaller.phase == .awaitingForceQuit },
-            set: { _ in }
+            set: { presented in
+                // P2: Esc / Cmd+. 等无按钮关闭路径只走 set(false)——原先
+                // 忽略 set 后 phase 不变、get 仍为 true，alert 关不掉或
+                // 立刻重新弹出。兜底走与"取消"按钮相同的取消流程
+                //（按钮路径已先改变 phase，guard 防止二次取消）。
+                if !presented, uninstaller.phase == .awaitingForceQuit {
+                    uninstaller.cancelForceQuit()
+                }
+            }
         )
     }
 
@@ -391,7 +399,12 @@ struct UninstallerSettingsView: View {
                 if case .awaitingProtectedConfirmation = uninstaller.phase { return true }
                 return false
             },
-            set: { _ in }
+            set: { presented in
+                // P2: 同 forceQuitPresented——无按钮关闭路径兜底取消。
+                if !presented, case .awaitingProtectedConfirmation = uninstaller.phase {
+                    uninstaller.cancelProtectedCleanup()
+                }
+            }
         )
     }
 

@@ -116,9 +116,18 @@ final class PermissionDragPanel: NSPanel {
             self?.closeForOutsideClickIfNeeded(event)
         }
         // Esc 关闭（监听鼠标的 localMonitor 已占用，keyDown 需独立注册）。
+        // P2: 仅当事件目标是本面板时才拦截——本面板 canBecomeKey=false，
+        // 正常不会成为键盘事件目标；原先无差别吞掉全 app 的 Esc，会在
+        // 用户于本 app 其他窗口（如设置页搜索框按 Esc 取消输入）时误关
+        // 面板。面板在其他 app 前台时的 Esc 关闭由下方 globalKeyMonitor
+        // 覆盖，点击外部关闭不受影响。
         let keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            guard event.window === self || event.windowNumber == self.windowNumber else {
+                return event
+            }
             if event.keyCode == 53 {
-                self?.closeFromUser()
+                self.closeFromUser()
                 return nil
             }
             return event

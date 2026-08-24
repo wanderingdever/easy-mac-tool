@@ -70,18 +70,36 @@ final class ScreenSnapshotProvider: ScreenSnapshotProviding {
         let delivery = ScreenSnapshotEventDelivery(eventHandler: eventHandler)
         let contentCache = contentCache
         let requiredDisplayIDs = Set(targets.map(\.displayID))
-        let cacheEpoch = cacheEpoch.current
+        let epochTracker = cacheEpoch
 
         let task = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return }
 
-            do {
-                let content = try await contentCache.captureContent(
-                    requiredDisplayIDs: requiredDisplayIDs,
-                    cacheEpoch: cacheEpoch
-                )
-                guard !Task.isCancelled else { return }
+            // P1-15: epoch 失效（屏幕重配触发 invalidateAndPrewarm advance）抛出的
+            // CancellationError 是合法失效而非捕获失败。原实现直接向全部 target
+            // 投递 .failure，屏幕重配瞬间误报"截图失败"。改为读取最新 epoch 有限
+            // 重试一次（prewarm 的新内容加载在途，重试会搭上该次加载）；重试后仍
+            // 取消则仅发 .finished 静默收尾，不发伪 failure。
+            var content: SCShareableContent?
+            var failure: Error?
+            for _ in 0..<2 {
+                do {
+                    content = try await contentCache.captureContent(
+                        requiredDisplayIDs: requiredDisplayIDs,
+                        cacheEpoch: epochTracker.current
+                    )
+                    break
+                } catch is CancellationError {
+                    continue
+                } catch {
+                    failure = error
+                    break
+                }
+            }
 
+            guard !Task.isCancelled else { return }
+
+            if let content {
                 await withTaskGroup(of: ScreenSnapshotEvent.self) { group in
                     for target in targets {
                         group.addTask {
@@ -100,10 +118,9 @@ final class ScreenSnapshotProvider: ScreenSnapshotProviding {
                         delivery.send(event)
                     }
                 }
-            } catch {
-                guard !Task.isCancelled else { return }
+            } else if let failure {
                 for target in targets {
-                    delivery.send(.failure(displayID: target.displayID, error: error))
+                    delivery.send(.failure(displayID: target.displayID, error: failure))
                 }
             }
 

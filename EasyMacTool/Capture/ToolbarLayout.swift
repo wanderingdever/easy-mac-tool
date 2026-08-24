@@ -157,20 +157,25 @@ extension ToolbarItemID {
         case .ellipse:   return "O"
         case .line:      return "L"
         case .arrow:     return "A"
-        case .pin:       return "P"
         case .pen:       return "D"
         case .marker:    return "H"
         case .mosaic:    return "M"
         case .eraser:    return "E"
         case .text:      return "T"
         case .numbered:  return "N"
-        case .save:      return HotkeyManager.currentFileSaveDisplayString()
-        case .confirm:   return HotkeyManager.currentClipboardDisplayString() ?? L10n.clipboardShortcutDefaultDisplay
+        case .pin:       return Self.displayOrNull(HotkeyManager.currentEditorPinDisplayString)
+        case .save:      return Self.displayOrNull(HotkeyManager.currentEditorSaveDisplayString)
+        case .confirm:   return Self.displayOrNull(HotkeyManager.currentEditorCopyDisplayString)
         case .undo:      return "⌘+Z"
         case .redo:      return "Z"
-        case .close:     return "X"
+        case .close:     return Self.displayOrNull(HotkeyManager.currentEditorCancelDisplayString)
         default:         return nil
         }
+    }
+
+    /// 快捷键被清除（"未设置"）时 tooltip 不显示快捷键后缀。
+    private static func displayOrNull(_ display: String) -> String? {
+        display == "未设置" ? nil : display
     }
 
     /// Icon tint in the resting state.

@@ -11,9 +11,10 @@ import os
 struct PermissionsSettingsView: View {
     nonisolated private static let logger = Logger(subsystem: "com.easymactool", category: "PermissionsSettings")
     @State private var launchAtLogin = false
-    // 权限状态本地缓存：每 2 秒定时刷新，让用户授权后回到设置窗口能看到
-    // 状态图标变绿。直接读 AccessibilityChecker 的静态计算属性不会触发
-    // SwiftUI 重绘，所以用 @State 显式持有并定时更新。
+    // 权限状态本地缓存：onAppear + 应用回到前台（didBecomeActive）时刷新
+    //——用户从系统设置授权后切回本窗口即能看到状态变绿。直接读
+    // AccessibilityChecker 的静态计算属性不会触发 SwiftUI 重绘，所以用
+    // @State 显式持有并更新（无定时轮询，避免常驻唤醒）。
     @State private var accessibilityGranted = AccessibilityChecker.isTrusted
     @State private var screenRecordingGranted = AccessibilityChecker.isScreenRecordingTrusted
 
@@ -68,7 +69,7 @@ struct PermissionsSettingsView: View {
     private var permissionsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(title: "权限", systemImage: "checkmark.shield")
-            Text("需要以下权限才能正常运行，点击「请求权限」后会同时调用系统 API 并打开系统设置；也可直接将弹出的应用图标拖入系统设置列表完成授权。授权后约 2 秒状态自动刷新。")
+            Text("需要以下权限才能正常运行，点击「请求权限」后会同时调用系统 API 并打开系统设置；也可直接将弹出的应用图标拖入系统设置列表完成授权。完成授权并回到本窗口后，状态会自动刷新。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -108,6 +108,7 @@ enum L10n {
     static var countdownSecondsSuffix: String { s("countdownSecondsSuffix") }
     static var windowShadowToggleLabel: String { s("windowShadowToggleLabel") }
     static var windowShadowToggleHint: String { s("windowShadowToggleHint") }
+    static var windowCaptureFailed: String { s("windowCaptureFailed") }
     static var windowShadowSizeLabel: String { s("windowShadowSizeLabel") }
     static var windowShadowSizeHint: String { s("windowShadowSizeHint") }
     static var savePathTitle: String { s("savePathTitle") }
@@ -159,6 +160,8 @@ enum L10n {
     static var selectedImagePinNoImage: String { s("selectedImagePinNoImage") }
     static var clipboardImagePinNoImage: String { s("clipboardImagePinNoImage") }
     static var clipboardTextPinNoText: String { s("clipboardTextPinNoText") }
+    static var clipboardHistoryLoadFailedReadonly: String { s("clipboardHistoryLoadFailedReadonly") }
+    static var clipboardImageReapplyFailed: String { s("clipboardImageReapplyFailed") }
     static var pinFromFinderHint: String { s("pinFromFinderHint") }
     static var pinFromClipboardHint: String { s("pinFromClipboardHint") }
     static var pinFromClipboardTextHint: String { s("pinFromClipboardTextHint") }
@@ -205,7 +208,6 @@ enum L10n {
     // Copy-to-clipboard shortcut (editor confirm)
     static var clipboardShortcutHeader: String { s("clipboardShortcutHeader") }
     static var clipboardShortcutHint: String { s("clipboardShortcutHint") }
-    static var clipboardShortcutDefaultDisplay: String { s("clipboardShortcutDefaultDisplay") }
 
     // History navigation shortcuts (editor)
     static var previousHistoryImageShortcutHeader: String { s("previousHistoryImageShortcutHeader") }

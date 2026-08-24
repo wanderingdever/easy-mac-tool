@@ -40,6 +40,10 @@ class CursorChipWindow: NSPanel {
         updatePosition()
         orderFrontRegardless()
 
+        // P2: 重注册前先移除旧 monitor（show 被二次调用时原实现直接
+        // 覆盖变量，旧 monitor 泄漏且持续触发回调）。
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
             self?.updatePosition()
         }
@@ -57,7 +61,15 @@ class CursorChipWindow: NSPanel {
 
     private func updatePosition() {
         let loc = NSEvent.mouseLocation
-        setFrameOrigin(NSPoint(x: loc.x + 15, y: loc.y - 40))
+        var origin = NSPoint(x: loc.x + 15, y: loc.y - 40)
+        // P2: 位置钳制到光标所在屏幕的 visibleFrame（原实现无钳制，
+        // 光标贴近屏幕右/下边缘时 chip 被推出屏外不可见）。
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(loc) }) {
+            let frame = screen.visibleFrame
+            origin.x = min(max(origin.x, frame.minX), frame.maxX - chipView.frame.width)
+            origin.y = min(max(origin.y, frame.minY), frame.maxY - chipView.frame.height)
+        }
+        setFrameOrigin(origin)
     }
 }
 

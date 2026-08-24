@@ -207,7 +207,7 @@ final class ToolbarSettingsPane: NSView {
         sideHint.stringValue = L10n.toolbarSettingsSideHint
         hiddenTitle.stringValue = L10n.toolbarSettingsHiddenTitle
         hiddenHint.stringValue = L10n.toolbarSettingsHiddenHint
-        footnote.stringValue = "拖动图标可调整顺序，拖到其他区域可移动或隐藏；悬停可查看工具名称。"
+        footnote.stringValue = L10n.toolbarSettingsFootnote
         resetButton.title = L10n.toolbarSettingsReset
         primaryGrid.refreshTooltips()
         sideGrid.refreshTooltips()

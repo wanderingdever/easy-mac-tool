@@ -47,6 +47,8 @@ struct ClipboardOverlayView: View {
     /// 右键 Tag 操作的目标分组 + 重命名弹窗状态。
     @State private var actionGroup: ClipboardGroup?
     @State private var showRenameGroupAlert: Bool = false
+    /// P2: 删除分组二次确认弹窗（actionGroup 持待删分组）。
+    @State private var showDeleteGroupAlert: Bool = false
     @State private var renameGroupName: String = ""
 
     /// 焦点管理：参考 Paste，默认焦点在卡片而非搜索框——这样用户呼出
@@ -353,6 +355,28 @@ struct ClipboardOverlayView: View {
         } message: {
             Text("输入新的分组名称")
         }
+        // P2: 删除分组二次确认——删除会连同分组内全部条目一起移除且不可
+        // 撤销，与清空历史同级别的破坏性操作（原先右键直接删除）。
+        .alert("删除分组？", isPresented: $showDeleteGroupAlert) {
+            Button("取消", role: .cancel) {
+                actionGroup = nil
+            }
+            Button("删除", role: .destructive) {
+                if let group = actionGroup {
+                    manager.deleteGroup(group.id)
+                    if activeGroupID == group.id { activeGroupID = nil }
+                }
+                actionGroup = nil
+            }
+        } message: {
+            if let group = actionGroup {
+                let count = manager.items.filter { $0.groupID == group.id }.count
+                return Text(count > 0
+                            ? "将删除分组「\(group.name)」及其中的 \(count) 条记录，此操作不可撤销。"
+                            : "将删除分组「\(group.name)」，此操作不可撤销。")
+            }
+            return Text("此操作不可撤销。")
+        }
     }
 
     // MARK: - Search bar (compact, centered)
@@ -528,8 +552,9 @@ struct ClipboardOverlayView: View {
                             showRenameGroupAlert = true
                         }
                         Button("删除") {
-                            manager.deleteGroup(group.id)
-                            if activeGroupID == group.id { activeGroupID = nil }
+                            // P2: 走二次确认弹窗（删除连同分组内条目一起移除）。
+                            actionGroup = group
+                            showDeleteGroupAlert = true
                         }
                     }
                 }
@@ -981,6 +1006,10 @@ private struct ClipboardKeyObserver: NSViewRepresentable {
                 return nil
             }
             if event.keyCode == 3 && event.modifierFlags.contains(.command) {
+                // P2: 与 Esc 策略对齐——模态弹窗（重命名/新建/删除分组、
+                // 清空确认等）打开时放行，避免抢走 alert 内文本框的
+                // 系统「查找」快捷键或干扰确认操作。
+                if isModalPresentation() { return event }
                 onCmdF()
                 return nil
             }
@@ -1148,18 +1177,22 @@ private struct ClipboardPreviewCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: reduceTransparency ? .clear : DesignTokens.Aurora.floatShadowColor, radius: 12, y: 4)
         .shadow(color: reduceTransparency ? .clear : DesignTokens.Aurora.brandGlow.opacity(0.4), radius: 10, y: 0)
-        .task {
+        .task(id: item.id) {
+            // 预览 A 开启时切到 B：视图 identity 不变原 .task 不会重跑，旧图/
+            // 旧链接元数据残留。绑定 item.id 强制重启，先清空再按新条目加载。
+            loadedFileImage = nil
+            loadedClipboardImage = nil
+            linkMeta = nil
             // 若为单图片文件，后台加载避免阻塞主线程。
-            // NSImage(contentsOf:) 是同步磁盘 I/O，在 .task（@MainActor）中
-            // 直接调用会冻结 UI。改用 Task.detached 在后台读取 Data，
-            // 再回主线程创建 NSImage(data:)。
+            // P1-35(4): 预览走 1600px 降采样（与 .image 预览的
+            // previewImage(maxPixelSize: 1600) 同口径）——原先
+            // NSImage(data:) 全尺寸构造，显示时整图解码。
             if case .file(let urls) = item.kind,
                let url = urls.first,
                urls.count == 1,
                ClipboardItem.isImageFile(url) {
-                let data = await Task.detached { try? Data(contentsOf: url) }.value
-                if let data {
-                    await MainActor.run { loadedFileImage = NSImage(data: data) }
+                if let cg = await ClipboardItem.downsampledFileCGImage(url: url, maxPixelSize: 1600) {
+                    loadedFileImage = ClipboardItem.makeNSImage(from: cg)
                 }
             }
             // 冷数据图片（>3天）：warmUpAsync() 从磁盘加载 TIFF Data + thumbnail。
@@ -1456,16 +1489,15 @@ private struct ClipboardCard: View {
         .transaction { $0.animation = nil }
         .task {
             // 单图片文件后台加载缩略图，避免阻塞主线程。
-            // NSImage(contentsOf:) 是同步磁盘 I/O，在 .task（@MainActor）中
-            // 直接调用会冻结 UI。改用 Task.detached 在后台读取 Data，
-            // 再回主线程创建 NSImage(data:)。
+            // P1-35(4): 卡片走 256px 降采样（与 image kind 的 256px 缩略图
+            // 同口径）——原先 NSImage(data:) 全尺寸构造，大图文件卡片
+            // 滚动时整图解码、内存峰值高。
             if case .file(let urls) = item.kind,
                let url = urls.first,
                urls.count == 1,
                ClipboardItem.isImageFile(url) {
-                let data = await Task.detached { try? Data(contentsOf: url) }.value
-                if let data {
-                    await MainActor.run { loadedFileImage = NSImage(data: data) }
+                if let cg = await ClipboardItem.downsampledFileCGImage(url: url, maxPixelSize: 256) {
+                    loadedFileImage = ClipboardItem.makeNSImage(from: cg)
                 }
             }
             // 冷数据图片（>3天）：warmUpAsync() 从磁盘加载 TIFF Data + thumbnail。

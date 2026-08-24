@@ -13,6 +13,13 @@ final class CaptureCoordinator {
     private var editorController: CaptureEditorController?
     private var countdownActive = false
 
+    /// P1-13: 任何捕获表面（截图遮罩/长截图选区遮罩/编辑器）激活时，
+    /// 拒绝弹出新的捕获表面。原各入口 guard 只查自身控制器互不交叉，
+    /// 截图遮罩期间按长截图热键会叠加第二个遮罩。
+    private var isAnyCaptureSurfaceActive: Bool {
+        overlayController != nil || regionOverlayController != nil || editorController != nil
+    }
+
     private init() {}
 
     func handle(_ action: CaptureHotkeyAction) {
@@ -37,7 +44,7 @@ final class CaptureCoordinator {
     }
 
     func presentScreenshot() {
-        guard overlayController == nil else { return }
+        guard !isAnyCaptureSurfaceActive else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
         let controller = OverlayWindowController(
             postCaptureAction: .edit,
@@ -66,7 +73,7 @@ final class CaptureCoordinator {
     /// 用独立 guard 避免与 presentScreenshot 的 overlayController 守卫耦合；
     /// onFinish 复用 presentScreenshot() 的完整截图流程。
     private func handleCountdownTrigger() {
-        guard overlayController == nil, !countdownActive else { return }
+        guard !isAnyCaptureSurfaceActive, !countdownActive else { return }
         countdownActive = true
         CountdownWindow.start(
             seconds: AppSettings.shared.captureSettings.countdownSeconds,
@@ -82,7 +89,7 @@ final class CaptureCoordinator {
     }
 
     private func presentRecording() {
-        guard overlayController == nil, !RecordingController.shared.isActive else { return }
+        guard !isAnyCaptureSurfaceActive, !RecordingController.shared.isActive else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
         let controller = OverlayWindowController(
             postCaptureAction: .record,
@@ -102,7 +109,7 @@ final class CaptureCoordinator {
     }
 
     private func presentLongScreenshot() {
-        guard regionOverlayController == nil, editorController == nil else { return }
+        guard !isAnyCaptureSurfaceActive else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
         regionOverlayController = CaptureOverlayController(mode: .scroll) { [weak self] result in
             guard let self else { return }
@@ -161,8 +168,7 @@ final class CaptureCoordinator {
     func openEditorFromPin(image: NSImage, completion: @escaping () -> Void = {}) {
         // 与参考实现一致：钉图编辑走 OverlayWindowController 的 preset 流程——
         // 先回到截图选区遮罩状态（所有屏幕进入选区），再自动进入编辑器编辑该图。
-        guard overlayController == nil,
-              editorController == nil,
+        guard !isAnyCaptureSurfaceActive,
               !RecordingController.shared.isActive
         else { return }
         Self.logger.info("[PinEdit] openEditorFromPin called, image=\(String(describing: image.size))")

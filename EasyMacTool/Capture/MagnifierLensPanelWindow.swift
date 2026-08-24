@@ -48,8 +48,14 @@ final class MagnifierLensPanelWindow: NSPanel {
     }
 
     private let lensView: MagnifierLensPanelView
-    private var mouseMonitor: Any?
     private let panelSize: NSSize
+
+    /// P1-19(3): 快照像素缓冲缓存。原 sample() 每次鼠标移动都新建 1×1
+    /// CGContext 并把整幅（可至 5K）截图绘制进去——每次 1-5ms 的主线程
+    /// 开销在 idle 悬停时逐事件发生。快照引用不变期间一次性解码为 RGBA
+    /// 缓冲，采样退化为数组取值；快照更换时重建，dismiss 释放。
+    private var pixelBuffer: SnapshotPixelBuffer?
+    private var bufferedSnapshot: CGImage?
 
     init() {
         let size = Self.computePanelSize()
@@ -73,17 +79,19 @@ final class MagnifierLensPanelWindow: NSPanel {
     }
 
     deinit {
-        stopTracking()
+        // P1-19(2): panel 自身的 mouse monitor 已删除（位置/内容更新统一由
+        // OverlayWindowController 的镜头生命周期监听驱动），无需清理。
     }
 
     func show() {
         orderFrontRegardless()
         updatePosition()
-        startTracking()
     }
 
     func dismiss() {
-        stopTracking()
+        // P1-19(3): 释放像素缓冲（5K 快照 RGBA ≈56MB）。
+        pixelBuffer = nil
+        bufferedSnapshot = nil
         orderOut(nil)
     }
 
@@ -94,6 +102,8 @@ final class MagnifierLensPanelWindow: NSPanel {
         format: Format
     ) {
         guard let snapshot else {
+            pixelBuffer = nil
+            bufferedSnapshot = nil
             lensView.clear()
             return
         }
@@ -102,8 +112,11 @@ final class MagnifierLensPanelWindow: NSPanel {
             screenFrame: screenFrame,
             snapshotSize: CGSize(width: snapshot.width, height: snapshot.height)
         )
-        let sample = MagnifierLensPanelSampler.sample(image: snapshot, at: pixelPoint)
-            ?? Sample(r: 0, g: 0, b: 0)
+        // P1-19(3): 优先走缓冲采样；缓冲构建失败回退原 1×1 context 路径。
+        let sample = bufferedSample(
+            snapshot: snapshot,
+            at: pixelPoint
+        ) ?? Sample(r: 0, g: 0, b: 0)
         lensView.update(
             sample: sample,
             pixelPoint: pixelPoint,
@@ -113,6 +126,19 @@ final class MagnifierLensPanelWindow: NSPanel {
             format: format
         )
         updatePosition()
+    }
+
+    /// P1-19(3): 缓冲采样——快照引用变化时重建一次性解码的像素缓冲，
+    /// 之后每次鼠标移动仅做数组取值。
+    private func bufferedSample(snapshot: CGImage, at point: CGPoint) -> Sample? {
+        if bufferedSnapshot !== snapshot {
+            bufferedSnapshot = snapshot
+            pixelBuffer = SnapshotPixelBuffer(image: snapshot)
+        }
+        if let pixelBuffer {
+            return pixelBuffer.sample(at: point)
+        }
+        return MagnifierLensPanelSampler.sample(image: snapshot, at: point)
     }
 
     func setFormat(_ format: Format) {
@@ -129,21 +155,9 @@ final class MagnifierLensPanelWindow: NSPanel {
     var currentPixelPoint: CGPoint { lensView.currentPixelPoint }
 
     // MARK: - Position tracking
-
-    private func startTracking() {
-        guard mouseMonitor == nil else { return }
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-            self?.updatePosition()
-            return event
-        }
-    }
-
-    private func stopTracking() {
-        if let m = mouseMonitor {
-            NSEvent.removeMonitor(m)
-            mouseMonitor = nil
-        }
-    }
+    // P1-19(2): 原 startTracking/stopTracking 的 local mouse monitor 已删除。
+    // 鼠标移动期间的位置与内容刷新统一由 OverlayWindowController 的镜头
+    // 生命周期监听驱动（update() 每次调用末尾执行 updatePosition()）。
 
     private func updatePosition() {
         let loc = NSEvent.mouseLocation
@@ -171,6 +185,59 @@ final class MagnifierLensPanelWindow: NSPanel {
             }
         }
         setFrameOrigin(origin)
+    }
+}
+
+/// P1-19(3): 快照的一次性解码 RGBA 像素缓冲。构建后采样退化为数组取值，
+/// 替代原"每次鼠标移动新建 1×1 CGContext 绘制整幅截图"的路径。
+final class SnapshotPixelBuffer {
+    private let bytes: [UInt8]
+    let width: Int
+    let height: Int
+    private let bytesPerRow: Int
+
+    init?(image: CGImage) {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        self.width = width
+        self.height = height
+        let bytesPerRow = width * 4
+        self.bytesPerRow = bytesPerRow
+
+        var data = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let drew = data.withUnsafeMutableBytes { ptr -> Bool in
+            guard let context = CGContext(
+                data: ptr.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return false
+            }
+            context.draw(
+                image,
+                in: CGRect(x: 0, y: 0, width: width, height: height)
+            )
+            return true
+        }
+        guard drew else { return nil }
+        bytes = data
+    }
+
+    func sample(at point: CGPoint) -> MagnifierLensPanelWindow.Sample? {
+        let x = Int(point.x.rounded(.down))
+        let y = Int(point.y.rounded(.down))
+        guard x >= 0, y >= 0, x < width, y < height else { return nil }
+        let offset = y * bytesPerRow + x * 4
+        return MagnifierLensPanelWindow.Sample(
+            r: Int(bytes[offset]),
+            g: Int(bytes[offset + 1]),
+            b: Int(bytes[offset + 2])
+        )
     }
 }
 
@@ -296,6 +363,41 @@ final class MagnifierLensPanelView: NSView {
     private static let labelFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     private static let tipFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+
+    /// P1-19(3): 色值行标签的 CTLine/测量缓存。标签文本固定（本地化常量），
+    /// 原实现每帧重建 CTLine + 两次 bounds 测量，idle 悬停时逐帧放大开销；
+    /// labelColor 随明暗外观变化，以外观 token 进 key。动态值行（坐标/色值
+    /// 数字）仍每帧构建。
+    private struct LabelLineKey: Hashable {
+        let text: String
+        let isDark: Bool
+    }
+    private struct CachedLabelLine {
+        let inkHeight: CGFloat
+        let typographicWidth: CGFloat
+    }
+    private static var labelLineCache: [LabelLineKey: CachedLabelLine] = [:]
+
+    private static func cachedLabelLineMetrics(
+        _ text: String,
+        attrs: [NSAttributedString.Key: Any],
+        isDark: Bool
+    ) -> CachedLabelLine {
+        let key = LabelLineKey(text: text, isDark: isDark)
+        if let cached = labelLineCache[key] {
+            return cached
+        }
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: attrs)
+        )
+        let inkBounds = CTLineGetBoundsWithOptions(line, [.useGlyphPathBounds])
+        let entry = CachedLabelLine(
+            inkHeight: inkBounds.height,
+            typographicWidth: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        )
+        labelLineCache[key] = entry
+        return entry
+    }
     /// Fixed slot sized from the widest valid `#RRGGBB` candidate so the HEX
     /// value stays aligned while sampled characters change.
     private static let hexValueSlotWidth: CGFloat = {
@@ -367,7 +469,16 @@ final class MagnifierLensPanelView: NSView {
         guard let snapshot else { return }
 
         // Source region (in pixels) = display size / zoom factor.
-        let regionSize = max(2, rect.width / CGFloat(Defaults.magnifierLensPanelMagnification))
+        // P2: regionSize 原按点计算（rect.width / magnification），而
+        // currentPixelPoint / snapshot 均为像素空间——Retina 上实际采样
+        // 区域只有预期一半，视觉放大倍数翻倍。先推导快照像素/点比例。
+        let snapshotScale = screenFrame.width > 0
+            ? CGFloat(snapshot.width) / screenFrame.width
+            : 1
+        let regionSize = max(
+            2,
+            rect.width * snapshotScale / CGFloat(Defaults.magnifierLensPanelMagnification)
+        )
         let sourceX = max(0, currentPixelPoint.x - regionSize / 2)
         let sourceY = max(0, currentPixelPoint.y - regionSize / 2)
         let clampedWidth = min(regionSize, CGFloat(snapshot.width) - sourceX)
@@ -576,23 +687,18 @@ final class MagnifierLensPanelView: NSView {
             width: Self.hexValueSlotWidth,
             height: MagnifierLensPanelLayout.infoRowHeight
         )
-        let sourceLabelLine = CTLineCreateWithAttributedString(
-            NSAttributedString(string: label, attributes: labelAttrs)
-        )
-        let sourceLabelInkBounds = CTLineGetBoundsWithOptions(
-            sourceLabelLine,
-            [.useGlyphPathBounds]
+        // P1-19(3): 标签测量走缓存（label 固定，仅明暗外观影响颜色）。
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .vibrantDark]) == .darkAqua
+        let labelMetrics = Self.cachedLabelLineMetrics(
+            label,
+            attrs: labelAttrs,
+            isDark: isDark
         )
         let swatchSide = min(
             MagnifierLensPanelLayout.infoRowHeight,
-            max(8, floor(sourceLabelInkBounds.height))
+            max(8, floor(labelMetrics.inkHeight))
         )
-        let measuredLabelWidth = ceil(CGFloat(CTLineGetTypographicBounds(
-            sourceLabelLine,
-            nil,
-            nil,
-            nil
-        )))
+        let measuredLabelWidth = ceil(labelMetrics.typographicWidth)
         let labelWidth = min(
             measuredLabelWidth,
             max(

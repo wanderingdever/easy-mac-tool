@@ -217,6 +217,60 @@ final class AppSettings: ObservableObject {
         return nil
     }
 
+    /// 编辑器内快捷键冲突检测：与全局快捷键（切换器/剪贴板/布局/capture）、
+    /// 其他编辑器快捷键、编辑器工具切换键（无修饰字母 V R O L A D H M E F T N）
+    /// 冲突时返回提示文案。编辑器快捷键仅在编辑器窗口生效，无修饰键本身
+    /// 安全，但不能覆盖工具切换键或与其他快捷键撞车造成歧义。
+    func editorShortcutConflictMessage(keyCode: CGKeyCode,
+                                       modifiers: CGEventFlags,
+                                       excluding action: EditorHotkeyAction) -> String? {
+        // 1. 全局快捷键冲突（切换器/剪贴板/布局 + 系统保留组合）。
+        if let message = Self.globalShortcutConflictDescription(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            switcherShortcuts: shortcuts,
+            clipboardShortcut: clipboardShortcut,
+            layoutShortcuts: windowLayoutShortcuts,
+            excludingWindowShortcutID: nil
+        ) {
+            return message
+        }
+        // 2. 全局 capture 快捷键冲突。
+        for candidate in CaptureHotkeyAction.allCases {
+            let shortcut = captureSettings.shortcut(for: candidate)
+            if shortcut.keyCode == keyCode && shortcut.modifiers == modifiers {
+                return "已被\(candidate.displayName)快捷键使用"
+            }
+        }
+        // 3. 其他编辑器快捷键冲突。
+        for candidate in EditorHotkeyAction.allCases where candidate != action {
+            let shortcut = captureSettings.shortcut(for: candidate)
+            if shortcut.keyCode == keyCode && shortcut.modifiers == modifiers {
+                return "已被编辑器「\(candidate.displayName)」快捷键使用"
+            }
+        }
+        // 4. 无修饰字母与编辑器工具切换键冲突（EditorKeyboardShortcut 键位：
+        //    V R O L A D H M E F T N 的 HID keyCode）。
+        let toolKeyCodes: Set<CGKeyCode> = [
+            0x09,  // V
+            0x0F,  // R
+            0x1F,  // O
+            0x25,  // L
+            0x00,  // A
+            0x02,  // D
+            0x04,  // H
+            0x2E,  // M
+            0x0E,  // E
+            0x03,  // F
+            0x11,  // T
+            0x2D,  // N
+        ]
+        if modifiers.isEmpty && toolKeyCodes.contains(keyCode) {
+            return "已被编辑器工具切换键使用"
+        }
+        return nil
+    }
+
     /// Shared layout-shortcut conflict check, used by both the switcher and
     /// layout shortcut recorders so conflicts are always reported in both
     /// directions.

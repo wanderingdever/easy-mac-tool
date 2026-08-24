@@ -190,59 +190,10 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
     private var systemAudioCaptureState = RecordingSystemAudioCaptureState()
     private var streamConfigurationGeneration = 0
 
-    /// Enable or disable system-audio delivery for the current stream. The
-    /// mute gate closes immediately; ScreenCaptureKit stops delivering audio
-    /// once the asynchronous configuration update completes.
-    func setSystemAudioEnabled(_ enabled: Bool) {
-        audioOptions.systemAudio = enabled
-        systemAudioCaptureState.request(enabled)
-        updateSystemAudioMuteGate()
-        scheduleSystemAudioConfigurationUpdate()
-    }
-
-    /// Enable or disable microphone capture for the current recording. Turning
-    /// it off pauses AVAudioEngine instead of continuing to receive voice data.
-    func setMicrophoneEnabled(_ enabled: Bool) {
-        audioOptions.microphone = enabled
-        microphoneEnabled.set(enabled)
-
-        if let recorder = microphoneRecorder {
-            if enabled, state == .recording {
-                do {
-                    try recorder.resume()
-                } catch {
-                    handleMicrophoneStartFailure(error)
-                }
-            } else {
-                recorder.pause()
-            }
-        } else if RecordingMicrophoneActivationPolicy.shouldStartCapture(
-            isEnabled: enabled,
-            hasRecorder: false,
-            isRecording: state == .recording,
-            trackArmed: microphoneTrackArmed
-        ) {
-            startMicrophoneRecording()
-        }
-    }
-
-    /// Apply an input-device choice to the active recording as well as future
-    /// lazy microphone starts.
-    func setMicrophoneDeviceUID(_ uid: String?) {
-        guard audioOptions.microphoneDeviceUID != uid else { return }
-        audioOptions.microphoneDeviceUID = uid
-
-        guard state == .recording || state == .paused else { return }
-        stopMicrophoneRecording()
-        if RecordingMicrophoneActivationPolicy.shouldStartCapture(
-            isEnabled: microphoneEnabled.get(),
-            hasRecorder: false,
-            isRecording: state == .recording,
-            trackArmed: microphoneTrackArmed
-        ) {
-            startMicrophoneRecording()
-        }
-    }
+    // P2: 原公开的 setSystemAudioEnabled / setMicrophoneEnabled /
+    // setMicrophoneDeviceUID（录制中实时切换音频）无任何调用者——
+    // RecordingController 始终按启动时 Defaults 传入 audioOptions。
+    // 死代码删除（实时切换音频的静音闸门机制保留在内部路径）。
 
     private func updateSystemAudioMuteGate() {
         systemAudioMuted.set(!systemAudioCaptureState.mayWriteAudio)
@@ -367,19 +318,32 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    /// P2: 公开控制方法标 @MainActor——类本身 nonisolated，原实现 state
+    /// 等普通属性在主线程（HUD/控制器）与 SCStream 回调线程（onStopped）
+    /// 间无同步访问，标注意味着所有状态变更收敛到主线程。
+    @MainActor
     func pauseRecording() {
         guard state == .recording else { return }
         state = .paused
         pauseStartTime = Date()
         capturePaused.set(true)
         microphoneRecorder?.pause()
-        DispatchQueue.main.async { [weak self] in
-            self?.progressTimer?.invalidate()
-            self?.progressTimer = nil
-            self?.onPauseChanged?(true)
+        // P2: 已在主线程时同步 invalidate（原 async 延迟一拍，暂停后
+        // timer 仍可能 fire 一次，HUD 计时多跳一格）。
+        if Thread.isMainThread {
+            progressTimer?.invalidate()
+            progressTimer = nil
+            onPauseChanged?(true)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.progressTimer?.invalidate()
+                self?.progressTimer = nil
+                self?.onPauseChanged?(true)
+            }
         }
     }
 
+    @MainActor
     func resumeRecording() {
         guard state == .paused else { return }
         if let pauseStartTime {
@@ -405,12 +369,18 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
                 startMicrophoneRecording()
             }
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.startProgressTimer()
-            self?.onPauseChanged?(false)
+        if Thread.isMainThread {
+            startProgressTimer()
+            onPauseChanged?(false)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.startProgressTimer()
+                self?.onPauseChanged?(false)
+            }
         }
     }
 
+    @MainActor
     func stopRecording() {
         guard state == .recording || state == .paused else { return }
         state = .stopping
@@ -426,6 +396,7 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    @MainActor
     func cancelRecording() {
         guard state == .recording || state == .paused else { return }
         state = .stopping
@@ -505,7 +476,11 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
                 self?.handleSystemAudioSampleBuffer(sampleBuffer)
             }
             output.onStopped = { [weak self] in
-                self?.stopRecording()
+                // P2: stopRecording 已标 @MainActor（状态收敛主线程），
+                // SCStream 回调线程投递主线程执行。
+                Task { @MainActor [weak self] in
+                    self?.stopRecording()
+                }
             }
             streamOutput = output
 
@@ -531,9 +506,15 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
             }
 
             DispatchQueue.main.async { [weak self] in
-                self?.elapsedSeconds = 0
-                self?.onProgress?(0)
-                self?.startProgressTimer()
+                guard let self else { return }
+                self.elapsedSeconds = 0
+                self.onProgress?(0)
+                // beginCapture 的 await 窗口内用户可能已暂停（此时 timer 尚未
+                // 创建，pauseRecording 的 invalidate 落空）。仅确为录制态才
+                // 启动计时，否则暂停期间 HUD 计时会继续走。
+                if self.state == .recording {
+                    self.startProgressTimer()
+                }
             }
         } catch {
             fail(error)
@@ -629,7 +610,13 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
               let input = systemAudioInput
         else { return }
 
-        let presentationTime = adjustedTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        var presentationTime = adjustedTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        // P1-20(2): 首包 PTS 早于 session 锚点（session 已由另一路流先启动）
+        // 时 AVAssetWriterInput.append 返回 false 被静默丢弃，成片开头音频
+        // 缺失。钳制 PTS 不早于锚点（仅影响毫秒级首包，代价远小于丢包）。
+        if let anchor = referenceAnchor, CMTimeCompare(presentationTime, anchor) < 0 {
+            presentationTime = anchor
+        }
         if !sessionStarted {
             startWriterSession(at: presentationTime)
         }
@@ -663,7 +650,12 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
               let input = microphoneInput
         else { return }
 
-        let presentationTime = adjustedTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        var presentationTime = adjustedTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        // P1-20(2): 同系统音频——首包 PTS 钳制到 session 锚点，防止
+        // append 失败被静默丢弃导致开头音频缺失。
+        if let anchor = referenceAnchor, CMTimeCompare(presentationTime, anchor) < 0 {
+            presentationTime = anchor
+        }
         if !sessionStarted {
             startWriterSession(at: presentationTime)
         }
@@ -1097,7 +1089,10 @@ nonisolated private final class MicrophoneRecorder: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private let outputFormat: AVAudioFormat
     private let deviceUID: String?
-    private var paused = false
+    /// P1-20(3): paused 原为普通 Bool——主线程写（pause/resume/stop）、
+    /// render 线程读（handle），存在跨线程撕裂窗口。改用 LockedFlag
+    ///（与 RecordingEngine 的 capturePaused 同款原语）。
+    private let paused = LockedFlag()
     private var tapInstalled = false
 
     var onSampleBuffer: (@Sendable (CMSampleBuffer) -> Void)?
@@ -1155,15 +1150,23 @@ nonisolated private final class MicrophoneRecorder: @unchecked Sendable {
     }
 
     func pause() {
-        guard !paused else { return }
-        paused = true
+        guard !paused.get() else { return }
+        paused.set(true)
         engine.pause()
     }
 
     func resume() throws {
-        guard paused else { return }
-        try engine.start()
-        paused = false
+        guard paused.get() else { return }
+        // P1-20(3): 先清暂停标记再启动 engine——start 成功后 tap 回调
+        // 立即触发，若仍读到 paused=true 会丢弃恢复后的头几包（杂音/
+        // 缺音）。启动失败则回滚标记。
+        paused.set(false)
+        do {
+            try engine.start()
+        } catch {
+            paused.set(true)
+            throw error
+        }
     }
 
     func stop() {
@@ -1172,11 +1175,11 @@ nonisolated private final class MicrophoneRecorder: @unchecked Sendable {
             tapInstalled = false
         }
         engine.stop()
-        paused = false
+        paused.set(false)
     }
 
     private func handle(buffer: AVAudioPCMBuffer) {
-        guard !paused else { return }
+        guard !paused.get() else { return }
 
         let frameCapacity = AVAudioFrameCount(
             Double(buffer.frameLength) * outputFormat.sampleRate / buffer.format.sampleRate

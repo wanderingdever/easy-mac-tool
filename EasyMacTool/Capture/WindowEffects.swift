@@ -4,7 +4,8 @@ import QuartzCore
 /// Post-processing for window captures: clip the four corners to the rounded
 /// shape of a real macOS window, and add a soft system-style drop shadow.
 /// Applied only to single-window screenshots, never to free-drag regions.
-enum WindowEffects {
+/// 纯 CG/位图处理，标记 nonisolated 供后台合成线程调用。
+nonisolated enum WindowEffects {
     /// Fallback corner radius when a real WindowServer alpha mask is not
     /// available. Normal clicked-window captures use the system-provided mask
     /// instead, because macOS varies the actual corner shape by OS/window style.
@@ -184,28 +185,56 @@ enum WindowEffects {
 
         let scaleX = CGFloat(pixelWidth) / max(pointSize.width, 1)
         let scaleY = CGFloat(pixelHeight) / max(pointSize.height, 1)
-        let scale = max(scaleX, scaleY)
-        let radius = min(radiusPoints, min(pointSize.width, pointSize.height) / 2)
 
         context.clear(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
         context.scaleBy(x: scaleX, y: scaleY)
 
-        let layer = CALayer()
-        layer.frame = CGRect(origin: .zero, size: pointSize)
-        layer.backgroundColor = NSColor.white.cgColor
-        layer.cornerRadius = radius
-        layer.cornerCurve = .continuous
-        layer.contentsScale = scale
-        layer.rasterizationScale = scale
-        layer.masksToBounds = true
-        layer.render(in: context)
+        // P2: 原实现创建无宿主 window 的 CALayer 并 layer.render(in:)——
+        // layer 树脱离窗口上下文的渲染路径未定义（依赖 Core Animation 的
+        // 隐式渲染环境）。改为纯 CGPath 填充：16pt 级圆角下普通圆角与
+        // 连续曲率圆角的视觉差异 <1px。
+        let radius = min(radiusPoints, min(pointSize.width, pointSize.height) / 2)
+        let fillPath = CGPath(
+            roundedRect: CGRect(origin: .zero, size: pointSize),
+            cornerWidth: radius,
+            cornerHeight: radius,
+            transform: nil
+        )
+        context.setFillColor(NSColor.white.cgColor)
+        context.addPath(fillPath)
+        context.fillPath()
 
         return context.makeImage()
     }
 
     private static func alphaMask(from source: CGImage, width: Int, height: Int) -> CGImage? {
         guard width > 0, height > 0 else { return nil }
+        // P1-19(4): alpha-only 位图上下文直接提取 alpha（原实现先绘制到
+        // RGBA 缓冲再双层循环逐像素抽取 alpha——4K 窗口约 800 万次迭代）。
+        // draw 把 source 的 alpha 写入上下文，makeImage 即得 mask。
+        // alpha-only 格式不消费色彩空间（C API 允许 NULL）；Swift 桥接的
+        // space 参数为非可选，传 deviceGray 占位。格式不被运行时接受时
+        // 回退原逐像素路径。
+        if let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+        ) {
+            context.interpolationQuality = .high
+            context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+            if let mask = context.makeImage() {
+                return mask
+            }
+        }
+        return legacyAlphaMask(from: source, width: width, height: height)
+    }
 
+    /// P1-19(4): alpha-only 上下文不可用时的回退路径（原实现）。
+    private static func legacyAlphaMask(from source: CGImage, width: Int, height: Int) -> CGImage? {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bytesPerPixel = 4
         let bytesPerRow = width * bytesPerPixel
