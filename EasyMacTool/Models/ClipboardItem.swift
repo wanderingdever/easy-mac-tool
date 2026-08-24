@@ -321,6 +321,48 @@ final class ClipboardItem: Identifiable, Codable {
         }
     }
 
+    /// 内存优化：只加载缩略图不保留原图 Data。原 TIFF 已在磁盘
+    /// （images/{id}.tiff），常驻内存仅需缩略图（卡片滚动零延迟）；
+    /// 原图在 reapply/预览时经 warmUpAsync 按需读盘。
+    /// 启动加载热数据（loadFromDisk）使用——原先热图连原图 Data 一起
+    /// 常驻（预算 96MB），现在热图也只填缩略图（~0.25MB/张）。
+    func warmUpThumbnailOnlyAsync() async {
+        guard case .image(_, let thumbnail) = kind,
+              thumbnail == nil,
+              let url = imageFileURL else { return }
+        let prepared: (thumbnail: CGImage?, pixelSize: (width: Int, height: Int)?)? = await Task.detached {
+            guard let fileData = ClipboardStorageCrypto.openFileOrLegacy(at: url) else { return nil }
+            // data 读出生成缩略图后即丢弃（局部变量随作用域释放）
+            return (
+                thumbnail: Self.makeThumbnailCGImage(from: fileData, max: 256),
+                pixelSize: Self.readPixelSize(from: fileData)
+            )
+        }.value
+        guard let prepared, let thumbCG = prepared.thumbnail else { return }
+        await MainActor.run {
+            // 重新检查：await 期间可能已被 warmUpAsync 全量填充
+            guard case .image(let curData, let curThumb) = self.kind,
+                  curData == nil, curThumb == nil else { return }
+            self.kind = .image(nil, thumbnail: Self.makeNSImage(from: thumbCG))
+            self._cachedSearchableText = nil
+            if self.imagePixelSize == nil {
+                self.imagePixelSize = prepared.pixelSize
+            }
+        }
+    }
+
+    /// 内存优化：释放常驻的原图 TIFF Data（保留缩略图）。仅在确认磁盘
+    /// 已有对应文件后调用（saveToDisk 成功 / loadFromDisk 加载的历史条目）。
+    /// 释放后 reapply/预览走 warmUpAsync 按需读盘。
+    func releaseImageData() {
+        guard case .image(let data, let thumbnail) = kind, data != nil else { return }
+        kind = .image(nil, thumbnail: thumbnail)
+        // data 释放后由 data 派生的懒加载缓存一并失效
+        Self.fullImageCache.removeObject(forKey: id as NSUUID)
+        _cachedAttributedString = nil
+        _cachedSearchableText = nil
+    }
+
     /// Produces a bounded decoded image for the expanded preview. ImageIO does
     /// the expensive decode/downsample work off the main actor; the returned
     /// NSImage is already backed by the target-sized CGImage.

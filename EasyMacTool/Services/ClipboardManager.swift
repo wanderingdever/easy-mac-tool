@@ -188,7 +188,13 @@ final class ClipboardManager: ObservableObject {
     }
     /// 热数据阈值：3 天内的 image 条目在启动时加载 data/thumbnail 到内存；
     /// 超过 3 天的 image 条目仅加载元数据，访问时通过 warmUp() 从磁盘恢复。
+    /// 内存优化（本地化）：热图启动时也只加载缩略图（warmUpThumbnailOnlyAsync），
+    /// 原 TIFF Data 仅最近 `recentImageDataRetention` 条常驻，其余按需读盘。
     private static let hotDataCutoff: TimeInterval = 3 * 24 * 60 * 60
+    /// 内存优化：仅最近 N 条图片条目在内存保留原图 TIFF Data——刚复制的
+    /// 条目立即 reapply 概率最高，保住"复制即可粘贴回"的即时性；更早的
+    /// 条目在确认落盘后释放 Data（releaseImageDataBeyondRetention）。
+    private static let recentImageDataRetention = 5
     /// Full directory scans recover orphaned image files left by crashes. They
     /// are intentionally infrequent because normal deletions use the explicit
     /// `pendingImageDeletions` set and do not need to enumerate the directory.
@@ -787,6 +793,15 @@ final class ClipboardManager: ObservableObject {
         currentReapplyTask?.cancel()
         currentReapplyTask = Task { [weak self] in
             guard let self, !Task.isCancelled, token == reapplyToken else { return }
+            // 内存优化（本地化）：批量条目中原图 Data 可能已释放（落盘后非
+            // 最近条目）。batchPieces 对 data==nil 的图片会静默跳过，装配前
+            // 先按需 warmUp 读盘（选中集通常少量，顺序加载可接受）。
+            for item in selected {
+                if case .image(let data, _) = item.kind, data == nil, item.imageFileURL != nil {
+                    await item.warmUpAsync()
+                }
+            }
+            guard !Task.isCancelled, token == reapplyToken else { return }
             let allFiles = selected.allSatisfy { if case .file = $0.kind { return true } else { return false } }
             if allFiles {
                 let pb = NSPasteboard.general
@@ -1215,6 +1230,20 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
+    /// 内存优化（本地化）：释放非最近 `recentImageDataRetention` 条图片的
+    /// 常驻原图 Data（缩略图保留，卡片滚动不受影响）。仅在 saveToDisk
+    /// 确认图片已写入磁盘后调用——释放后 reapply/预览经 warmUpAsync
+    /// 按需读盘，MRU 语义：reapply 会 moveToFront，重新进入保留区。
+    private func releaseImageDataBeyondRetention() {
+        guard items.count > Self.recentImageDataRetention else { return }
+        for item in items.dropFirst(Self.recentImageDataRetention) {
+            // 仅释放磁盘已有对应文件的条目（新捕获未落盘的跳过，
+            // 待下轮保存成功后再释放）
+            guard item.imageFileURL != nil else { continue }
+            item.releaseImageData()
+        }
+    }
+
     // MARK: - Persistence
 
     /// 防抖保存：合并短时间内的多次变更为一次磁盘写入。
@@ -1320,6 +1349,11 @@ final class ClipboardManager: ObservableObject {
                         }
                     }
                 }
+                // 内存优化（本地化）：图片与元数据确认落盘后，释放非最近
+                // recentImageDataRetention 条图片的常驻原图 Data（缩略图保留，
+                // reapply/预览经 warmUpAsync 按需读盘）。回主线程执行
+                //（ClipboardItem 是 @MainActor 隔离）。
+                Task { @MainActor in self.releaseImageDataBeyondRetention() }
             } catch {
                 Self.logger.error("[ClipboardManager] Save failed: \(error.localizedDescription, privacy: .public)")
                 // 删除清单并回集合（回主线程修改 @MainActor 状态），
@@ -1441,8 +1475,13 @@ final class ClipboardManager: ObservableObject {
                 // off the main actor; sequencing caps disk and decoded-image
                 // peaks and avoids passing actor-isolated ClipboardItem values
                 // through a task group.
+                // 内存优化（本地化）：热图也只加载缩略图（原图 TIFF 已在磁盘，
+                // reapply/预览时经 warmUpAsync 按需读盘）。原先热图连原图
+                // Data 一起常驻（预算 96MB），现在常驻仅缩略图（~0.25MB/张）。
+                // 冷数据本来就只填缩略图（warmUpAsync 由访问路径触发时才会
+                // 填 data），冷热统一为"缩略图常驻 + 原图按需"。
                 for item in hotImageItems {
-                    await item.warmUpAsync()
+                    await item.warmUpThumbnailOnlyAsync()
                 }
             }
         }

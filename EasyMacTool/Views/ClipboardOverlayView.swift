@@ -1500,12 +1500,12 @@ private struct ClipboardCard: View {
                     loadedFileImage = ClipboardItem.makeNSImage(from: cg)
                 }
             }
-            // 冷数据图片（>3天）：warmUpAsync() 从磁盘加载 TIFF Data + thumbnail。
-            // 之前卡片渲染路径完全不触发 warmUp，冷数据图片显示空白 NSImage()。
-            // warmUpAsync 内部用 Task.detached 在后台读盘，回主线程更新 kind，
-            // 避免阻塞主线程。
-            if case .image(let data, _) = item.kind, data == nil, item.imageFileURL != nil {
-                await item.warmUpAsync()
+            // 冷数据图片（>3天）：从磁盘加载缩略图。
+            // 内存优化（本地化）：卡片渲染只需缩略图——warmUpThumbnailOnlyAsync
+            // 读盘生成缩略图后丢弃原图 Data（原先 warmUpAsync 会把 Data 常驻内存，
+            // 滚动浏览越多图片内存越高）。原图在 reapply/预览时按需读盘。
+            if case .image(_, let thumb) = item.kind, thumb == nil, item.imageFileURL != nil {
+                await item.warmUpThumbnailOnlyAsync()
             }
             // 链接条目：后台预加载网页标题 + 站点图标（类 Paste 链接预览）。
             // LinkMetadataCache 内部去重 + 缓存，网络失败静默降级。
