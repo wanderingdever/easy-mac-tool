@@ -42,7 +42,14 @@ nonisolated struct ScreenCapturer {
                 return nil
             }
         } else {
-            semaphore.wait()
+            // Default 5s cap so a stuck SCScreenshotManager never freezes the
+            // calling thread (often the main thread, e.g. EditWindowController's
+            // composite fallback) indefinitely.
+            let waitResult = semaphore.wait(timeout: .now() + .seconds(5))
+            if waitResult == .timedOut {
+                task.cancel()
+                return nil
+            }
         }
         return resultBox.get()
     }
@@ -79,7 +86,14 @@ nonisolated struct ScreenCapturer {
                 return nil
             }
         } else {
-            semaphore.wait()
+            // Default 5s cap so a stuck SCScreenshotManager never freezes the
+            // calling thread (often the main thread, e.g. EditWindowController's
+            // composite fallback) indefinitely.
+            let waitResult = semaphore.wait(timeout: .now() + .seconds(5))
+            if waitResult == .timedOut {
+                task.cancel()
+                return nil
+            }
         }
         return resultBox.get()
     }
