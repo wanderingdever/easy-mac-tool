@@ -1,14 +1,13 @@
 import AppKit
 import ApplicationServices
 
-/// Drives a constant-speed automatic scroll over a screen region by posting
-/// synthetic scroll-wheel events, so long-screenshot capture no longer needs
-/// the user to scroll by hand. Uniform steps mean evenly-spaced frames, which
-/// the stitcher can align far more reliably than uneven manual scrolling.
+/// 自动滚动控制器 —— 照搬 capcap 最新源码（`capcap/Capture/AutoScroller.swift`）。
 ///
-/// The loop posts one fixed scroll step, waits for the screen to settle, asks
-/// the caller to capture a frame, and repeats. When several consecutive frames
-/// report no new content, the page has bottomed out and the loop finishes.
+/// 通过向目标区域发送合成滚动事件驱动匀速自动滚动：每步 post 一个固定滚动量，
+/// 等待页面稳定，让调用方截图，重复；连续多步无新内容即认为到底并结束。
+///
+/// 适配说明：项目默认 MainActor 隔离，循环在后台队列执行，类必须显式
+/// nonisolated。
 nonisolated final class AutoScroller: @unchecked Sendable {
     /// What a single capture step revealed, reported back by the caller.
     enum StepResult {
@@ -48,8 +47,8 @@ nonisolated final class AutoScroller: @unchecked Sendable {
     /// and let only EasyMacTool's own events through.
     private static let syntheticTag: Int64 = 0x6361_7063_0001  // "capc" + marker
 
-    private nonisolated(unsafe) var eventTap: CFMachPort?
-    private nonisolated(unsafe) var runLoopSource: CFRunLoopSource?
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
 
     private let lock = NSLock()
     private var cancelledFlag = false
@@ -129,15 +128,6 @@ nonisolated final class AutoScroller: @unchecked Sendable {
             }
 
             if stallCount >= stallThreshold {
-                // 关键修复：先拆除 input blocker（event tap），再回调
-                // onFinished。否则当 onFinished 的 guard 失败（编辑器已
-                // 释放或 isScrollCapturing 已翻转）时，stop() 永不被调用
-                // → tap 残留主 runloop → 回调 takeUnretainedValue 访问已
-                // 释放实例致崩溃；残留 tap 还吞掉全系统 keyDown
-                // （handleTappedEvent 的 .keyDown 分支 return nil），用户
-                // 键盘全局失灵只能强制登出。onFinished 此后仅负责 UI 收尾，
-                // 不再承担 tap 生命周期管理。
-                removeInputBlockerOnMain()
                 if !cancelled {
                     Task { @MainActor in onFinished() }
                 }
@@ -160,9 +150,9 @@ nonisolated final class AutoScroller: @unchecked Sendable {
             return
         }
 
-        // Stamp the event so the input-blocking tap recognises it as EasyMacTool's
-        // own scroll and lets it through (untagged scroll over the region is
-        // the user's, and gets dropped).
+        // Stamp the event so the input-blocking tap recognises it as
+        // EasyMacTool's own scroll and lets it through (untagged scroll over
+        // the region is the user's, and gets dropped).
         event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
         event.location = location
         event.post(tap: .cghidEventTap)
@@ -174,8 +164,8 @@ nonisolated final class AutoScroller: @unchecked Sendable {
     /// events while the pointer is inside the capture region, so manual
     /// scrolling or clicking can't disturb the page mid-capture. Any key press
     /// finishes the capture and is swallowed so it does not affect the page.
-    /// EasyMacTool's own synthetic scroll carries `syntheticTag` and is always let
-    /// through.
+    /// EasyMacTool's own synthetic scroll carries `syntheticTag` and is always
+    /// let through.
     private func installInputBlocker() {
         let types: [CGEventType] = [
             .keyDown,
@@ -222,22 +212,15 @@ nonisolated final class AutoScroller: @unchecked Sendable {
             return passthrough
 
         case .scrollWheel:
-            // EasyMacTool's synthetic auto-scroll is tagged — it must pass, or the
-            // page never moves. Untagged scroll over the region is the user's.
+            // EasyMacTool's synthetic auto-scroll is tagged — it must pass, or
+            // the page never moves. Untagged scroll over the region is the
+            // user's.
             if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticTag {
                 return passthrough
             }
             return blockingRect.contains(event.location) ? nil : passthrough
 
         case .keyDown:
-            // P1-23(1): 原无差别吞掉全系统 keyDown——事件 tap 是会话级的，
-            // 用户在其他 app 打字也被吞并意外终止捕获。仅当按键时指针位于
-            // 捕获区域内（键盘事件的 location 即当前光标位置）才视为
-            // "用户想结束捕获"：吞掉并结束；区域外的按键属于其他会话，放行。
-            guard blockingRect.contains(event.location) else {
-                return passthrough
-            }
-
             lock.lock()
             let wasCancelled = cancelledFlag
             cancelledFlag = true
@@ -252,8 +235,8 @@ nonisolated final class AutoScroller: @unchecked Sendable {
             return nil
 
         default:
-            // Mouse clicks / drags: EasyMacTool posts no synthetic ones, so anything
-            // inside the capture region is the user's — drop it.
+            // Mouse clicks / drags: EasyMacTool posts no synthetic ones, so
+            // anything inside the capture region is the user's — drop it.
             return blockingRect.contains(event.location) ? nil : passthrough
         }
     }
@@ -283,24 +266,9 @@ nonisolated final class AutoScroller: @unchecked Sendable {
     }
 
     deinit {
-        // 防御性兜底：正常路径下 runLoop 自然结束或 stop() 已通过
-        // removeInputBlockerOnMain 拆过 tap；此处仅覆盖异常早释放场景。
-        // P2: CFMachPort/CFRunLoop API 非线程安全且 tap 挂在主 runloop，
-        // 原实现 tap 的 disable/invalidate 在 deinit 线程（可能为任意
-        // 线程）同步调用属跨线程 invalidate。清理整体派发主线程执行；
-        // 闭包只捕获 CF 对象值（不捕获 self），invalidate 返回后 tap
-        // 回调不再触发，无悬垂风险。
-        let tap = eventTap
-        let source = runLoopSource
-        guard tap != nil || source != nil else { return }
-        DispatchQueue.main.async {
-            if let tap {
-                CGEvent.tapEnable(tap: tap, enable: false)
-                CFMachPortInvalidate(tap)
-            }
-            if let source {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
+        if let eventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: false)
+            CFMachPortInvalidate(eventTap)
         }
     }
 }

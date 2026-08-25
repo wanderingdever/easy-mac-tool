@@ -1,7 +1,14 @@
 import AppKit
-import ScreenCaptureKit
 import Vision
 
+/// 长截图捕获器 —— 照搬 capcap 最新源码（`capcap/Capture/ScrollCapturer.swift`）。
+///
+/// 单向向下 append 模型：settle 稳定帧（两帧字节相同）→ Vision 平移注册
+/// （sticky/scrollbar 排除）→ 去重 → 增量预览；`stopAndStitch` 用 frames +
+/// overlaps 数组最终拼接。
+///
+/// 适配说明：项目默认 MainActor 隔离，captureSynchronously/stopAndStitch 在
+/// 后台队列调用，类必须显式 nonisolated。
 nonisolated final class ScrollCapturer: @unchecked Sendable {
     private struct ImageFormat {
         let bitsPerComponent: Int
@@ -40,10 +47,6 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
 
     private var frames: [CapturedFrame] = []
     private var overlaps: [Int] = []
-    /// 已接受帧总数。`frames` 退化为"仅末帧"（见 captureFrame），故不能
-    /// 再用 `frames.count` 做帧预算判断；该计数器替代它。最终 stitch
-    /// 直接复用 previewBitmap，不再需要早期帧的像素。
-    private var acceptedFrameCount: Int = 0
 
     // MARK: - Sticky element exclusion state
     //
@@ -68,14 +71,6 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
     private var previewScale: CGFloat = 1
     private var previewPointWidth: CGFloat = 0
 
-    /// P1-24: 会话内缓存的 SCShareableContent（仅 captureQueue 访问）。
-    /// 滚动会话中排除窗口 ID 不变，缓存可避免 captureSettledFrame 每次
-    /// 轮询都全量枚举窗口。捕获失败时置 nil 自愈（下一步重新预取）。
-    private var cachedShareableContent: SCShareableContent?
-    /// P2: Vision 对齐连续失败计数——连续多次拿不到正向位移但帧间差异
-    /// 明显时，回退逐行像素匹配（见 findOverlap）。
-    private var visionFailureStreak = 0
-
     init(
         rect: CGRect,
         screen: NSScreen,
@@ -84,34 +79,19 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         self.captureRect = rect
         self.screen = screen
         self.excludedWindowNumbers = excludingWindowNumbers
-    }
 
-    /// 首帧异步捕获：在 captureQueue 上执行，完成后回主线程。
-    ///
-    /// 首帧是拼接基准（页面顶部），滚动启动必须等它完成——原先在 init
-    /// 内主线程同步捕获，SCK 卡顿时会冻结 UI 且与主队列回调存在死锁
-    /// 风险。返回 false 表示首帧捕获失败，调用方应中止本次长截图。
-    func captureInitialFrame(completion: @escaping @MainActor @Sendable (Bool) -> Void) {
-        captureQueue.async {
-            var ok = false
-            if
-                let image = ScreenCapturer.capture(
-                    rect: self.captureRect,
-                    screen: self.screen,
-                    excludingWindowNumbers: self.excludedWindowNumbers,
-                    timeout: self.initialCaptureTimeout
-                ),
-                let bitmap = self.bitmapData(from: image)
-            {
-                let firstFrame = CapturedFrame(image: image, bitmap: bitmap)
-                self.frames.append(firstFrame)
-                self.acceptedFrameCount = 1
-                self.initPreview(from: firstFrame)
-                ok = true
-            }
-            Task { @MainActor in
-                completion(ok)
-            }
+        if
+            let image = ScreenCapturer.capture(
+                rect: rect,
+                screen: screen,
+                excludingWindowNumbers: excludingWindowNumbers,
+                timeout: initialCaptureTimeout
+            ),
+            let bitmap = bitmapData(from: image)
+        {
+            let firstFrame = CapturedFrame(image: image, bitmap: bitmap)
+            frames.append(firstFrame)
+            initPreview(from: firstFrame)
         }
     }
 
@@ -122,7 +102,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
             // One last frame so the final scrolled state is never missed.
             self.captureFrame(expectedShiftPoints: 0)
 
-            guard self.acceptedFrameCount > 0 else {
+            guard !self.frames.isEmpty else {
                 result = nil
                 Task { @MainActor in
                     completion(result)
@@ -130,7 +110,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
                 return
             }
 
-            if self.acceptedFrameCount == 1 {
+            if self.frames.count == 1 {
                 result = self.frames[0].image
                 Task { @MainActor in
                     completion(result)
@@ -167,12 +147,6 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
     /// Returns the settled image, or the most-recent capture if settlement
     /// times out (so the loop still progresses rather than failing hard).
     private func captureSettledFrame() -> NSImage? {
-        // P1-24: 会话内首次捕获时预取并缓存 SCShareableContent，后续每步
-        // 复用（排除窗口 ID 会话内不变；SCScreenshotManager 请求仍逐帧发起）。
-        if cachedShareableContent == nil {
-            cachedShareableContent = ScreenCapturer.prefetchShareableContent()
-        }
-
         var previousData: Data? = nil
         var lastImage: NSImage? = nil
         var waitNs: UInt64 = 12_000_000   // start polling at 12ms
@@ -187,12 +161,8 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
                 rect: captureRect,
                 screen: screen,
                 excludingWindowNumbers: excludedWindowNumbers,
-                timeout: remaining,
-                prefetchedContent: cachedShareableContent
+                timeout: remaining
             ) else {
-                // 捕获失败可能是缓存的 content 与实际窗口状态漂移（如
-                // display 热插拔后缓存失效）——弃用缓存，下一步重新预取。
-                cachedShareableContent = nil
                 sleepUntilDeadline(min(0.03, deadline.timeIntervalSinceNow))
                 continue
             }
@@ -235,7 +205,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
 
     @discardableResult
     private func captureFrame(expectedShiftPoints _: CGFloat) -> FrameOutcome {
-        guard acceptedFrameCount < maxFrames else {
+        guard frames.count < maxFrames else {
             return .atFrameLimit
         }
         guard
@@ -254,7 +224,6 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
 
         guard let previousFrame = frames.last else {
             frames.append(candidateFrame)
-            acceptedFrameCount = 1
             initPreview(from: candidateFrame)
             return .appended
         }
@@ -270,11 +239,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
             return .noNewContent
         }
 
-        // 帧像素已 stitch 进 previewBitmap；原 CapturedFrame 不再需要。
-        // 只保留末帧供下一次 findOverlap（overlaps[] 已记录所有偏移）。
-        // 原实现累积全部帧，Retina 全屏长截图峰值可达数 GB。
-        frames = [candidateFrame]
-        acceptedFrameCount += 1
+        frames.append(candidateFrame)
         overlaps.append(overlap)
         appendToPreview(candidateFrame.bitmap, overlapPixels: overlap)
         return .appended
@@ -286,10 +251,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         previewScale = CGFloat(frame.bitmap.height) / max(frame.image.size.height, 1)
         previewPointWidth = frame.image.size.width
 
-        // P2: 初始容量从 10 倍帧高降为 2 倍——多数长截图最终高度远小于
-        // 10 倍帧高，原值一次性多占数倍内存；扩容走倍增策略（见
-        // appendToPreview），摊销后拷贝成本不变。
-        let initialCapacity = frame.bitmap.height * 2
+        let initialCapacity = frame.bitmap.height * 10
         guard let output = makeOutputBitmap(
             from: frame.bitmap,
             totalHeightPixels: initialCapacity
@@ -316,9 +278,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
 
         let neededHeight = previewHeightPixels + newRows
         if neededHeight > previewBitmap.height {
-            // P2: 倍增扩容（容量×2 与所需高度的较大者），替代原先
-            // "needed + 5×帧高" 的线性增长——摊销后 realloc 次数 O(log n)。
-            let newCapacity = max(neededHeight, previewBitmap.height * 2)
+            let newCapacity = neededHeight + bitmap.height * 5
             guard let grown = makeOutputBitmap(
                 from: bitmap,
                 totalHeightPixels: newCapacity
@@ -364,23 +324,43 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
     // MARK: - Final Stitch
 
     private func stitchAcceptedFrames() -> NSImage? {
-        // previewBitmap 已含全部已接受帧按 overlaps 拼接的结果：
-        // initPreview 写入首帧，appendToPreview 逐帧 stitch 新内容行。
-        // 原实现二次分配 totalHeightPixels 全高图并遍历 frames 重建，与
-        // frames 并存峰值翻倍（Retina 全屏长截图可达数 GB）。现直接截取
-        // previewBitmap 前 previewHeightPixels 行返回——previewHeightPixels
-        // 的累加公式（首帧高 + Σ(帧高 - overlap)）与原 totalHeightPixels 等价，
-        // 像素内容一致。previewBitmap 容量可能 > previewHeightPixels（预分配
-        // 与扩容），makeImage(pixelHeight:) 只取前 previewHeightPixels 行。
-        guard let previewBitmap, previewHeightPixels > 0 else {
-            // 兜底：仅 initPreview 分配失败（系统内存不足）时到达，
-            // 此时无法重建完整拼接，降级返回当前末帧。
-            return frames.first?.image
+        guard let firstFrame = frames.first else { return nil }
+
+        let bitmapHeight = firstFrame.bitmap.height
+        let scale = CGFloat(bitmapHeight) / max(firstFrame.image.size.height, 1)
+
+        let totalHeightPixels = overlaps.reduce(bitmapHeight) { partialResult, overlap in
+            partialResult + (bitmapHeight - overlap)
         }
-        let totalHeightPoints = CGFloat(previewHeightPixels) / previewScale
-        return previewBitmap.makeImage(
-            pointSize: NSSize(width: previewPointWidth, height: totalHeightPoints),
-            pixelHeight: previewHeightPixels
+        let totalHeightPoints = CGFloat(totalHeightPixels) / scale
+
+        guard let stitchedBitmap = makeOutputBitmap(
+            from: firstFrame.bitmap,
+            totalHeightPixels: totalHeightPixels
+        ) else {
+            return firstFrame.image
+        }
+
+        var destinationRow = 0
+
+        for index in frames.indices {
+            let sourceStartRow = index == 0 ? 0 : overlaps[index - 1]
+            let rowsToCopy = bitmapHeight - sourceStartRow
+
+            copyRows(
+                from: frames[index].bitmap,
+                sourceStartRow: sourceStartRow,
+                rowCount: rowsToCopy,
+                to: stitchedBitmap,
+                destinationStartRow: destinationRow
+            )
+
+            destinationRow += rowsToCopy
+        }
+
+        return stitchedBitmap.makeImage(
+            pointSize: NSSize(width: firstFrame.image.size.width, height: totalHeightPoints),
+            pixelHeight: totalHeightPixels
         )
     }
 
@@ -449,11 +429,11 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         do {
             try handler.perform([request])
         } catch {
-            return visionFailureResult(previous: previous, current: current, height: height)
+            return height
         }
 
         guard let observation = request.results?.first as? VNImageTranslationAlignmentObservation else {
-            return visionFailureResult(previous: previous, current: current, height: height)
+            return height
         }
 
         // alignmentTransform.ty is the pixel distance the source (current frame)
@@ -470,84 +450,10 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
             detectStickyHeader(current: current, previous: previous)
         }
 
-        guard newContentPx > 0 else {
-            return visionFailureResult(previous: previous, current: current, height: height)
-        }
-
-        visionFailureStreak = 0
+        guard newContentPx > 0 else { return height }
 
         let overlap = height - newContentPx
         return max(0, min(height, overlap))
-    }
-
-    /// P2: Vision 对齐失败路径的统一出口。连续多次（≥5）拿不到正向位移
-    /// 但帧间差异明显（identical 检查已在上游通过）时，回退到逐行像素
-    /// 匹配估算重叠——覆盖 Vision 在低纹理/高噪声页面上持续给出 ty<=0
-    /// 导致长截图提前中断的场景。未达阈值或像素匹配也无结果时维持
-    /// `height`（全重叠 → 上游判 .noNewContent）。
-    private func visionFailureResult(
-        previous: BitmapData,
-        current: BitmapData,
-        height: Int
-    ) -> Int {
-        visionFailureStreak += 1
-        if visionFailureStreak >= 5 {
-            return pixelRowOverlap(previous: previous, current: current)
-        }
-        return height
-    }
-
-    /// P2: 逐行像素匹配回退。对候选偏移（新内容行数从小到大，即重叠从
-    /// 大到小）验证 previous 底部行与 current 顶部行是否逐行吻合，返回
-    /// 第一个吻合的重叠行数。采样列避开滚动条区域，每候选最多比对
-    /// ~32 行控制成本；无吻合返回 height（与 Vision 失败语义一致）。
-    private func pixelRowOverlap(previous: BitmapData, current: BitmapData) -> Int {
-        let height = min(previous.height, current.height)
-        let width = min(previous.width, current.width)
-        guard height > 0, width > 0 else { return height }
-
-        let scanWidth = max(40, width - scrollbarWidthPx)
-        let columnStart = max(4, scanWidth / 10)
-        let columnEnd = max(columnStart + 1, min(scanWidth - 4, (scanWidth * 9) / 10))
-        let columnStep = max(1, (columnEnd - columnStart) / 24)
-
-        var columns: [Int] = []
-        var column = columnStart
-        while column <= columnEnd {
-            columns.append(column)
-            column += columnStep
-        }
-        guard !columns.isEmpty else { return height }
-
-        // 与 captureFrame 的 minimumNewRows 同口径：小于该值的新内容
-        // 行数即使匹配也会被上游丢弃，直接从它开始搜。
-        let minimumNewRows = max(8, height / 200)
-        guard minimumNewRows < height else { return height }
-
-        for newRows in minimumNewRows...(height - 1) {
-            let overlap = height - newRows
-            let rowStep = max(1, overlap / 32)
-
-            var diff = 0
-            var samples = 0
-            var row = 0
-            while row < overlap {
-                let previousRow = previous.height - overlap + row
-                for col in columns {
-                    diff += pixelDiff(
-                        previous.pixel(x: col, y: previousRow),
-                        current.pixel(x: col, y: row)
-                    )
-                    samples += 1
-                }
-                row += rowStep
-            }
-
-            if samples > 0, diff / samples < 3 {
-                return overlap
-            }
-        }
-        return height
     }
 
     // MARK: - Sticky element detection
@@ -878,26 +784,15 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         /// Builds a CGImage covering the top `pixelHeight` rows of this bitmap.
         /// Shared by `makeImage(pointSize:pixelHeight:)` (the preview/output
         /// pipeline) and by `findOverlap` (Apple Vision input).
-        ///
-        /// P2: 全高（pixelHeight == height）结果缓存——重叠检测每步都要
-        /// 把 previous 帧重建为 CGImage，`Data(buffer:)` 会全量拷贝像素，
-        /// Retina 全屏帧每步白白多拷贝数 MB。帧位图内容创建后不再变化，
-        /// 缓存安全（仅 captureQueue 访问）。
-        private var fullHeightCGImageCache: CGImage?
-
         func makeCGImage(pixelHeight: Int) -> CGImage? {
             guard pixelHeight > 0, pixelHeight <= height else { return nil }
-
-            if pixelHeight == height, let cached = fullHeightCGImageCache {
-                return cached
-            }
 
             let byteCount = pixelHeight * bytesPerRow
             let buffer = UnsafeBufferPointer(start: data, count: byteCount)
             let imageData = Data(buffer: buffer)
 
             guard let provider = CGDataProvider(data: imageData as CFData) else { return nil }
-            guard let cgImage = CGImage(
+            return CGImage(
                 width: width,
                 height: pixelHeight,
                 bitsPerComponent: imageFormat.bitsPerComponent,
@@ -909,12 +804,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
                 decode: nil,
                 shouldInterpolate: false,
                 intent: .defaultIntent
-            ) else { return nil }
-
-            if pixelHeight == height {
-                fullHeightCGImageCache = cgImage
-            }
-            return cgImage
+            )
         }
 
         var bytesPerPixelValue: Int { bytesPerPixel }

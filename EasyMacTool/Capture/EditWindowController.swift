@@ -168,8 +168,8 @@ class EditWindowController {
     private var scrollCaptureHintWindow: ScrollCaptureHintWindow?
     private var autoScroller: AutoScroller?
     private var manualScrollCaptureTimer: DispatchSourceTimer?
-    /// Key monitor while EasyMacTool is deactivated for scroll capture, so any key
-    /// stops scrolling and moves on to crop mode.
+    /// Key monitor while EasyMacTool is deactivated for scroll capture, so any
+    /// key stops scrolling and moves on to crop mode.
     private var scrollCaptureKeyMonitor: Any?
 
     // Crop mode state — shown between scroll capture and the editor so the
@@ -1463,18 +1463,18 @@ class EditWindowController {
         toolbars.forEach { $0.setScrollCaptureActive(true) }
         hostSelectionView?.scrollCaptureActive = true
         updateEditorInteractionState()
-        // The first SCK capture now runs asynchronously on ScrollCapturer's
-        // own capture queue (captureInitialFrame). Forcing the view to
-        // redraw + commit here — before that capture is dispatched — keeps
-        // the window backing store free of the pre-scroll-capture chrome
-        // (green dashed border and corner handles), which would otherwise
-        // be baked into the first frame and carried into the stitched output.
+        // The first SCK capture runs synchronously on the main thread inside
+        // ScrollCapturer.init, blocking the run loop on a semaphore. Without
+        // forcing the view to redraw + commit here, the window backing store
+        // still shows the pre-scroll-capture chrome (green dashed border and
+        // corner handles), which would appear baked into the first frame and
+        // get carried into the stitched output.
         hostSelectionView?.display()
         CATransaction.flush()
 
         // Show the persistent hint inside the selection *before* the capturer
-        // takes its first frame, then exclude its window from the capture so
-        // it never bleeds into the stitched long screenshot.
+        // takes its first (synchronous) frame, then exclude its window from the
+        // capture so it never bleeds into the stitched long screenshot.
         let hintText = mode == .automatic ? L10n.scrollCaptureHint : L10n.scrollCaptureManualHint
         let hintWindow = ScrollCaptureHintWindow(text: hintText)
         hintWindow.present(in: selectionRect)
@@ -1497,20 +1497,11 @@ class EditWindowController {
         // AutoScroller's event tap; manual mode intentionally lets it pass.
         hostSelectionView?.window?.ignoresMouseEvents = true
         NSApp.deactivate()
-        // 首帧（拼接基准）在后台捕获完成后才启动滚动；滚动工具栏/控制钮
-        // 位于选区外、overlay 走 sharingType 排除，时机后移不影响帧内容。
-        capturer.captureInitialFrame { [weak self] ok in
-            guard let self, self.isScrollCapturing else { return }
-            guard ok else {
-                self.stopScrollCapture()
-                return
-            }
-            switch mode {
-            case .automatic:
-                self.startAutoScroll(capturer: capturer)
-            case .manual:
-                self.startManualScrollCapture(capturer: capturer)
-            }
+        switch mode {
+        case .automatic:
+            startAutoScroll(capturer: capturer)
+        case .manual:
+            startManualScrollCapture(capturer: capturer)
         }
     }
 
@@ -1527,15 +1518,10 @@ class EditWindowController {
         let stepPoints = max(60, min(180, selectionRect.height * 0.15))
         let center = CGPoint(x: captureRect.midX, y: captureRect.midY)
 
-        // P1-23(2): AutoScroller 以 units .pixel 写入 wheel1（像素语义），
-        // stepPoints 是逻辑点——Retina 上实际滚动距离减半。传前乘
-        // backingScaleFactor 换算为像素。
-        let stepPixels = Int((stepPoints * screen.backingScaleFactor).rounded())
-
         let scroller = AutoScroller(
             centerPoint: center,
             blockingRect: captureRect,
-            stepPixels: stepPixels,
+            stepPixels: Int(stepPoints),
             onKeyPressed: { [weak self] in
                 guard let self, self.isScrollCapturing else { return }
                 self.stopScrollCapture()
@@ -1568,7 +1554,6 @@ class EditWindowController {
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(80))
         // 项目默认 MainActor 隔离：此闭包若未显式标注 @Sendable 会继承编辑器的
         // @MainActor 隔离，而定时器却在后台队列触发，入口处隔离检查即崩溃。
-        // 显式 @Sendable 强制闭包非隔离，使阻塞式截图在定时器后台队列直接执行。
         let handler: @Sendable () -> Void = { [weak capturer] in
             _ = capturer?.captureSynchronously(expectedShiftPoints: 0)
         }
@@ -3425,6 +3410,14 @@ private final class ScrollCaptureHintWindow: NSPanel {
         )
         setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
         orderFrontRegardless()
+    }
+
+    /// 会话内切换模式时更新文案并重排。复用同一窗口（不新建）至关重要：
+    /// 新建窗口的 windowNumber 不同，会从捕获引擎的排除名单中漏出，
+    /// 被拼进长截图。
+    func update(text: String, in selectionRect: NSRect) {
+        label.stringValue = text
+        present(in: selectionRect)
     }
 
     func dismiss() {
