@@ -568,10 +568,12 @@ struct ClipboardOverlayView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 26, height: 26)
-                        .background(Capsule().fill(.ultraThinMaterial))
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(.ultraThinMaterial))
+                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .contentShape(Rectangle())
                 .help("新建分组")
                 .accessibilityLabel("新建分组")
             }
@@ -602,15 +604,29 @@ struct ClipboardOverlayView: View {
                              : AnyShapeStyle(Color.primary.opacity(0.95)))
             .padding(.horizontal, 10)
             .frame(height: 26)
-            .background(Capsule().fill(isActive
-                                       ? DesignTokens.Aurora.tint.opacity(0.14)
-                                       : Color.primary.opacity(0.16)))
-            .overlay(Capsule().strokeBorder(isActive
-                                            ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
-                                            : AnyShapeStyle(Color.primary.opacity(0.12)),
-                                            lineWidth: isActive ? 1.2 : 1))
+            // 用固定圆角 RoundedRectangle 而非 Capsule：Capsule 的圆角半径
+            // 由渲染时的 frame 决定（min(w,h)/2），点击切换 isActive 时字体
+            // weight 变化导致标签宽度变化、行内重排，布局中间态的异常 frame
+            // 会把圆角压成 0，间歇性出现无圆角直角边框；固定 13pt（26 高）
+            // 圆角后不随 frame 变化，彻底消除该渲染问题。
+            .background(RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(isActive
+                      ? DesignTokens.Aurora.tint.opacity(0.14)
+                      : Color.primary.opacity(0.16)))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(isActive
+                              ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                              : AnyShapeStyle(Color.primary.opacity(0.12)),
+                              lineWidth: isActive ? 1.2 : 1))
         }
-        .buttonStyle(.borderless)
+        // .plain 样式：完全无系统按钮 chrome。.borderless 在 macOS 26 上
+        // 点击后仍可能绘制系统焦点/悬停高亮（表现为胶囊外侧多一个方框，
+        // 「全部」标签因默认选中、点击无状态变化不触发重绘而最明显）。
+        .buttonStyle(.plain)
+        // 禁用 SwiftUI focus ring（双保险）。
+        .focusEffectDisabled()
+        // plain 样式下用胶囊 shape 撑满点击区域，避免只命中文字/图标。
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 
     private func filterRow(_ kind: ClipboardItem.ContentKind?, label: String) -> some View {
@@ -778,6 +794,22 @@ struct ClipboardOverlayView: View {
                                         selectedIndex = index
                                         focusTarget = .cards
                                         reapply(item)
+                                    }
+                                    // 文本卡片附加操作：生成二维码（文本 kind 且未超过
+                                    // 二维码 M 级载荷上限时可用）。合并进卡片主菜单——
+                                    // 若在 ClipboardCard 内部再挂 contextMenu 会遮蔽
+                                    // 外层菜单，导致只剩二维码操作、删除等入口消失。
+                                    if case .text(let text) = item.kind,
+                                       TextQRCodeWindowController.canGenerateQRCode(for: text) {
+                                        Button("生成二维码") {
+                                            let cursor = NSEvent.mouseLocation
+                                            let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) })
+                                                ?? NSScreen.main
+                                                ?? NSScreen.screens.first
+                                            if let screen {
+                                                TextQRCodeWindowController.present(text: text, screen: screen)
+                                            }
+                                        }
                                     }
                                     Divider()
                                     Menu("添加到分组") {
@@ -1516,22 +1548,8 @@ private struct ClipboardCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(item.typeLabel)，\(item.title)，来源 \(item.sourceAppName ?? "未知应用")")
         .accessibilityValue(item.footerText)
-        // 文本卡片右键菜单：生成二维码（EasyMacTool TextQRCodeWindowController）。
-        // 仅文本 kind 且未超过二维码 M 级载荷上限时可用。
-        .contextMenu {
-            if case .text(let text) = item.kind,
-               TextQRCodeWindowController.canGenerateQRCode(for: text) {
-                Button("生成二维码") {
-                    let cursor = NSEvent.mouseLocation
-                    let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) })
-                        ?? NSScreen.main
-                        ?? NSScreen.screens.first
-                    if let screen {
-                        TextQRCodeWindowController.present(text: text, screen: screen)
-                    }
-                }
-            }
-        }
+        // 卡片自身不再挂 contextMenu：子视图菜单会遮蔽外层卡片菜单
+        // （预览/复制/分组/删除/生成二维码），导致右键只剩单一操作。
     }
 
     // MARK: - Top header
