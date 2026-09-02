@@ -39,10 +39,9 @@ enum AccessibilityChecker {
     }
 
     /// Triggers the system's NATIVE permission request flow for ALL missing
-    /// permissions, opens macOS System Settings to the FIRST missing
+    /// permissions and opens macOS System Settings to the FIRST missing
     /// permission's pane (one pane at a time to avoid opening multiple System
-    /// Settings windows), AND shows the draggable app-icon panel so the user
-    /// can drop EasyMacTool into the System Settings permission list.
+    /// Settings windows).
     ///
     /// On macOS 15+ (Sequoia), `CGRequestScreenCaptureAccess()` 常静默失败，
     /// 不会把 app 加入系统列表。辅助功能的 `AXIsProcessTrustedWithOptions`
@@ -87,9 +86,6 @@ enum AccessibilityChecker {
             }
         }
 
-        // 显示可拖拽的应用图标浮窗（ChatGPT 式）：用户可把 EasyMacTool 直接
-        // 拖进系统设置权限列表。替代旧的"打开自带设置窗口到权限页"步骤。
-        PermissionDragPanel.present()
         return true
     }
 
