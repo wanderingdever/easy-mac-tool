@@ -166,8 +166,6 @@ class EditWindowController {
     /// capture. Excluded from the capture so it never appears in
     /// the stitched long screenshot.
     private var scrollCaptureHintWindow: ScrollCaptureHintWindow?
-    private var autoScroller: AutoScroller?
-    private var manualScrollCaptureTimer: DispatchSourceTimer?
     /// Key monitor while EasyMacTool is deactivated for scroll capture, so any
     /// key stops scrolling and moves on to crop mode.
     private var scrollCaptureKeyMonitor: Any?
@@ -1408,49 +1406,17 @@ class EditWindowController {
         if isScrollCapturing {
             stopScrollCapture()
         } else {
-            showScrollCaptureModeMenu()
+            startScrollCapture()
         }
     }
 
-    private enum ScrollCaptureMode {
-        case automatic
-        case manual
-    }
-
-    private func showScrollCaptureModeMenu() {
-        canvasView?.commitActiveTextEditing()
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.addItem(ClosureMenuItem(title: L10n.scrollCaptureAutoScroll) { [weak self] in
-            DispatchQueue.main.async {
-                self?.startScrollCapture(mode: .automatic)
-            }
-        })
-        menu.addItem(ClosureMenuItem(title: L10n.scrollCaptureManualScroll) { [weak self] in
-            DispatchQueue.main.async {
-                self?.startScrollCapture(mode: .manual)
-            }
-        })
-        popUpToolbarMenu(menu, anchoredTo: .scrollCapture)
-    }
-
-    private func startScrollCapture(mode: ScrollCaptureMode) {
+    private func startScrollCapture() {
         guard isScrollCaptureAllowed else { return }
         guard !isScrollCaptureBusy else { return }
         guard canvasView?.hasPreviewImage != true else { return }
 
         if isBeautifyActive {
             deactivateBeautify()
-        }
-
-        if mode == .automatic {
-            // Automatic scroll posts synthetic events; without Accessibility
-            // access EasyMacTool cannot move the target page.
-            guard AutoScroller.isPermitted else {
-                AutoScroller.requestPermission()
-                ToastWindow.show(message: L10n.autoScrollPermissionNeeded, on: screen)
-                return
-            }
         }
 
         isScrollCapturing = true
@@ -1463,19 +1429,14 @@ class EditWindowController {
         toolbars.forEach { $0.setScrollCaptureActive(true) }
         hostSelectionView?.scrollCaptureActive = true
         updateEditorInteractionState()
-        // The first SCK capture runs synchronously on the main thread inside
-        // ScrollCapturer.init, blocking the run loop on a semaphore. Without
-        // forcing the view to redraw + commit here, the window backing store
-        // still shows the pre-scroll-capture chrome (green dashed border and
-        // corner handles), which would appear baked into the first frame and
-        // get carried into the stitched output.
+        // 事件驱动抓帧：首帧由 captureLoop 异步抓取（SCScreenshotManager）。
+        // 进入滚动捕获模式前强制重绘提交，确保选中框/角柄等编辑器 chrome
+        // 不残留进首帧画面。
         hostSelectionView?.display()
         CATransaction.flush()
 
-        // Show the persistent hint inside the selection *before* the capturer
-        // takes its first (synchronous) frame, then exclude its window from the
-        // capture so it never bleeds into the stitched long screenshot.
-        let hintText = mode == .automatic ? L10n.scrollCaptureHint : L10n.scrollCaptureManualHint
+        // 在抓帧前显示选区内提示，并从抓帧中排除提示窗，避免混入拼接结果。
+        let hintText = L10n.scrollCaptureManualHint
         let hintWindow = ScrollCaptureHintWindow(text: hintText)
         hintWindow.present(in: selectionRect)
         scrollCaptureHintWindow = hintWindow
@@ -1488,92 +1449,27 @@ class EditWindowController {
         capturer.onPreviewUpdated = { [weak self] image in
             self?.updateScrollPreview(image)
         }
+        capturer.onAccessibilityUnavailable = { [weak self] in
+            guard let self else { return }
+            ToastWindow.show(message: L10n.scrollCaptureAccessibilityNeeded, on: self.screen, duration: 4)
+        }
         scrollCapturer = capturer
         installScrollCaptureKeyMonitor()
         showScrollCaptureControl()
         toolbars.forEach { $0.isHidden = true }
-        // The overlay stays click-through so scroll input reaches the page
-        // underneath. Automatic mode drops the user's input through
-        // AutoScroller's event tap; manual mode intentionally lets it pass.
+        // The overlay stays click-through so the user's scroll input reaches
+        // the page underneath; ScrollCapturer 监听全局滚轮/滚动条拖动事件
+        // （CGEventTap）驱动抓帧拼接。
         hostSelectionView?.window?.ignoresMouseEvents = true
         NSApp.deactivate()
-        switch mode {
-        case .automatic:
-            startAutoScroll(capturer: capturer)
-        case .manual:
-            startManualScrollCapture(capturer: capturer)
-        }
-    }
-
-    /// Runs constant-speed automatic scrolling over the capture region. The
-    /// cursor is left unconstrained so the user can reach the stop button;
-    /// the synthetic scroll events are aimed at the region by event location.
-    private func startAutoScroll(capturer: ScrollCapturer) {
-        // Scroll ~15% of the capture height per step. Smaller steps give
-        // ~85% inter-frame overlap, which keeps the Vision-based
-        // translational image registration well inside its reliable range
-        // even on pages with repetitive content or imperfectly-detected
-        // sticky elements. Larger steps caused visible content skips in
-        // testing.
-        let stepPoints = max(60, min(180, selectionRect.height * 0.15))
-        let center = CGPoint(x: captureRect.midX, y: captureRect.midY)
-
-        let scroller = AutoScroller(
-            centerPoint: center,
-            blockingRect: captureRect,
-            stepPixels: Int(stepPoints),
-            onKeyPressed: { [weak self] in
-                guard let self, self.isScrollCapturing else { return }
-                self.stopScrollCapture()
-            }
-        )
-        autoScroller = scroller
-        scroller.start(
-            captureStep: {
-                switch capturer.captureSynchronously(expectedShiftPoints: stepPoints) {
-                case .appended: return .progressed
-                case .noNewContent: return .stalled
-                case .atFrameLimit: return .finished
-                }
-            },
-            onFinished: { [weak self] in
-                guard let self, self.isScrollCapturing else { return }
-                self.stopScrollCapture()
-            }
-        )
-    }
-
-    /// Samples the selected region while the user scrolls manually. Duplicate
-    /// frames are ignored by `ScrollCapturer`, so steady polling gives the user
-    /// a forgiving capture window without adding a second stitching path.
-    private func startManualScrollCapture(capturer: ScrollCapturer) {
-        let timer = DispatchSource.makeTimerSource(
-            queue: DispatchQueue(label: "EasyMacTool.manual-scroll-capture", qos: .userInitiated)
-        )
-        manualScrollCaptureTimer = timer
-        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(80))
-        // 项目默认 MainActor 隔离：此闭包若未显式标注 @Sendable 会继承编辑器的
-        // @MainActor 隔离，而定时器却在后台队列触发，入口处隔离检查即崩溃。
-        let handler: @Sendable () -> Void = { [weak capturer] in
-            _ = capturer?.captureSynchronously(expectedShiftPoints: 0)
-        }
-        timer.setEventHandler(handler: handler)
-        timer.resume()
-    }
-
-    private func stopManualScrollCapture() {
-        manualScrollCaptureTimer?.setEventHandler {}
-        manualScrollCaptureTimer?.cancel()
-        manualScrollCaptureTimer = nil
+        // 事件驱动方案：滚动事件触发抓帧，静止不抓帧。
+        Task { await capturer.start() }
     }
 
     private func stopScrollCapture() {
         guard isScrollCapturing else { return }
         isScrollCapturing = false
         isScrollCaptureFinalizing = true
-        autoScroller?.stop()
-        autoScroller = nil
-        stopManualScrollCapture()
         removeScrollCaptureKeyMonitor()
         let finishingCapturer = scrollCapturer
         finishingCapturer?.onPreviewUpdated = nil
@@ -2484,9 +2380,6 @@ class EditWindowController {
         cancelActiveColorSampler()
         isScrollCapturing = false
         isScrollCaptureFinalizing = false
-        autoScroller?.stop()
-        autoScroller = nil
-        stopManualScrollCapture()
         removeScrollCaptureKeyMonitor()
         scrollCapturer = nil
         isCropping = false
@@ -2735,9 +2628,8 @@ class EditWindowController {
         return windowBaseImage ?? WindowEffects.roundedCorners(image)
     }
 
-    /// While scroll capture runs EasyMacTool is deactivated, so a local key monitor
-    /// would not fire. In automatic mode the event tap in `AutoScroller` is
-    /// the primary path; this global monitor also covers manual mode.
+    /// While scroll capture runs EasyMacTool is deactivated, so a local key
+    /// monitor would not fire; this global monitor covers manual mode.
     private func installScrollCaptureKeyMonitor() {
         removeScrollCaptureKeyMonitor()
         scrollCaptureKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in

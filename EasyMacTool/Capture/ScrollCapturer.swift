@@ -1,641 +1,730 @@
 import AppKit
-import Vision
+import ApplicationServices
+import CoreGraphics
+@preconcurrency import ScreenCaptureKit
+import os
 
-/// 长截图捕获器 —— 照搬 capcap 最新源码（`capcap/Capture/ScrollCapturer.swift`）。
+/// 长截图捕获器 —— 事件驱动抓帧方案。
 ///
-/// 单向向下 append 模型：settle 稳定帧（两帧字节相同）→ Vision 平移注册
-/// （sticky/scrollbar 排除）→ 去重 → 增量预览；`stopAndStitch` 用 frames +
-/// overlaps 数组最终拼接。
+/// 不再持续录屏：用 CGEventTap（.defaultTap，AX 权限）监听全局
+/// `scrollWheel`（滚轮/触控板）与 `leftMouseDragged`（滚动条拖动）事件，
+/// 滚动发生且位于选区时置"待抓帧"标志；后台 `captureLoop`（80ms 周期）
+/// 检测到标志后用 `SCScreenshotManager` 抓取选区单帧，做**像素位移检测**
+/// 并拼接进累积位图。不滚动 → 不抓帧 → 零持续资源占用。
 ///
-/// 适配说明：项目默认 MainActor 隔离，captureSynchronously/stopAndStitch 在
-/// 后台队列调用，类必须显式 nonisolated。
-nonisolated final class ScrollCapturer: @unchecked Sendable {
-    private struct ImageFormat {
-        let bitsPerComponent: Int
-        let bitsPerPixel: Int
-        let bitmapInfo: CGBitmapInfo
-        let colorSpace: CGColorSpace
-    }
-
-    private struct CapturedFrame {
-        let image: NSImage
-        let bitmap: BitmapData
-    }
-
-    /// Result of a single capture attempt, used by auto-scroll to decide
-    /// whether the page kept producing fresh content or has bottomed out.
-    enum FrameOutcome {
-        /// A new frame with fresh content was stitched in.
-        case appended
-        /// The frame was a duplicate, too similar, or failed — no progress.
-        case noNewContent
-        /// The frame budget is exhausted; capturing should stop.
-        case atFrameLimit
-    }
+/// 位移以抓帧内容实测为准（帧间像素匹配），不依赖滚动事件 delta；
+/// 回滚/动画中间帧无可靠匹配时跳过（宁缺毋滥），stitched 单向单调。
+///
+/// sticky header（固定顶栏）通过像素冻结检测（帧间同位置顶部行相同）识别，
+/// 位移检测与拼接都从 header 之下开始，避免顶栏重复拼接。
+///
+/// 对外接口：init(rect:screen:excludingWindowNumbers:) / onPreviewUpdated /
+/// start() / stopAndStitch(completion:)。项目默认 MainActor 隔离，事件回调
+/// 与帧处理在后台执行，类必须显式 nonisolated。
+nonisolated final class ScrollCapturer: NSObject, @unchecked Sendable {
+    nonisolated private static let logger = Logger(subsystem: "com.easymactool", category: "ScrollCapturer")
 
     var onPreviewUpdated: ((NSImage) -> Void)?
+    /// 事件 tap 创建失败（缺辅助功能权限）时回调一次，用于 UI 提示。
+    /// 回退为定时器轮询抓帧，期间用户授权后自动恢复事件驱动。
+    var onAccessibilityUnavailable: (() -> Void)?
 
     private let captureRect: CGRect
     private let screen: NSScreen
-    /// EasyMacTool's own scroll-capture chrome (e.g. the hint toast) — excluded
-    /// from every captured frame so it never appears in the stitched image.
     private let excludedWindowNumbers: [CGWindowID]
-    private let captureQueue = DispatchQueue(label: "EasyMacTool.scroll-capture", qos: .userInitiated)
-    private let maxFrames = 100
-    private let initialCaptureTimeout: TimeInterval = 3.0
-    private let settledCaptureTimeout: TimeInterval = 1.5
 
-    private var frames: [CapturedFrame] = []
-    private var overlaps: [Int] = []
+    // MARK: 拼接状态（仅 frameQueue 访问）
 
-    // MARK: - Sticky element exclusion state
-    //
-    // Pages with persistent UI (scrollbars on the right, sticky nav bars
-    // at the top) confuse Vision's translational image registration: the
-    // scrollbar slider sits in a different place between frames at a
-    // different rate than page content, and a sticky header doesn't move
-    // at all. Vision treats both regions as evidence and reports a
-    // translation that splits the difference — typically much smaller
-    // than the page's actual scroll offset. We detect both regions once
-    // per session from the first usable frame pair and crop them out of
-    // every image fed into Vision afterwards.
-    private var scrollbarWidthPx: Int = 0
-    private var scrollbarDetected: Bool = false
-    private var stickyHeaderPx: Int = 0
-    private var stickyHeaderDetectionDone: Bool = false
-    private var stickyHeaderSamplesTaken: Int = 0
-
-    // Incremental preview state
+    private var stitched: BitmapData?
+    private var stitchedHeight = 0
     private var previewBitmap: BitmapData?
-    private var previewHeightPixels: Int = 0
-    private var previewScale: CGFloat = 1
-    private var previewPointWidth: CGFloat = 0
+    private var previewHeight = 0
+    /// 预览位图对累积位图的行采样步长（1/N 行），减小预览生成开销。
+    private let previewStride = 2
+    /// 预览位图字节熔断上限（800MB）。超过后停止 preview 增长，stitched 仍继续累积完整图。
+    /// 参考 MEMORY_ANALYSIS_REPORT_2026-08-24.md：3000×60000×4 ≈ 720MB，800MB 留余量。
+    private let previewByteCap = 800 * 1024 * 1024
+    /// 预览是否已达字节熔断上限。置 true 后 appendPreview 直接返回，不再 grow/写入。
+    private var previewCapped = false
+    private var pointWidth: CGFloat = 0
+    private var pixelScale: CGFloat = 2
+    private var frameWidth = 0
+    private var frameHeight = 0
+    private var hasFrame = false
 
-    init(
-        rect: CGRect,
-        screen: NSScreen,
-        excludingWindowNumbers: [CGWindowID] = []
-    ) {
+    // 上一帧缓存（位移检测 + sticky header 检测）
+    /// 上一帧顶部区域 [topStart .. topStart+maxShift+verify) 的拷贝（RGBA）。
+    /// 滚动 D 行后 current[x] == previous[D+x]，位移检测用 previous 顶部区域
+    /// 匹配 current 顶部；新内容在 current 底部。
+    private var prevTop: [UInt8] = []
+    private var prevTopRows = 0
+
+    // sticky header
+    private var stickyHeaderPx = 0
+    private var stickySamples: [Int] = []
+    private var stickyCommitted = false
+
+    private var lastPreviewTime: TimeInterval = 0
+
+    // 检测参数
+    private let captureInterval: TimeInterval = 0.08  // captureLoop tick 间隔（秒），滚动时最高 ~12.5fps
+    private let maxShift = 600      // 帧间位移上限（px）：事件驱动帧间隔大，需覆盖快速/惯性滚动
+    private let verifyRows = 48     // 位移检测比较行数：加大验证窗口显著降低自相似误匹配
+    private let minNewRows = 8      // 最少新内容行
+    private let diffThreshold = 10  // 匹配阈值（平均 RGB diff）
+    private let maxCaptureRetry = 1 // 匹配失败（可能动画中间帧）后最多重试次数
+
+    // MARK: 事件监听与抓帧（事件驱动）
+
+    /// 事件 tap 与 captureLoop / frameQueue 之间共享的"待抓帧"标志。
+    private let eventLock = NSLock()
+    private var pendingCapture = false
+    private var retryCount = 0
+    /// 事件 tap 不可用时的轮询回退模式：每个周期强制抓一帧，
+    /// 静止帧由 isStaticFrame / 去重逻辑自然丢弃。
+    private var pollFallback = false
+    private var lastTapRetryUptime: TimeInterval = 0
+
+    private nonisolated(unsafe) var eventTap: CFMachPort?
+    private nonisolated(unsafe) var tapRunLoop: CFRunLoop?
+    private nonisolated(unsafe) var tapThread: Thread?
+    private nonisolated(unsafe) var captureTask: Task<Void, Never>?
+    /// 复用首帧获取的 SCShareableContent，避免每帧重新枚举窗口。
+    private nonisolated(unsafe) var cachedContent: SCShareableContent?
+
+    private let activeLock = NSLock()
+    private var isActive = false
+
+    /// tap 回调经静态弱引用访问 capturer，避免 userInfo 野指针。
+    private static nonisolated(unsafe) weak var activeCapturer: ScrollCapturer?
+
+    /// 帧处理与 finalize 串行执行，避免并发访问拼接状态。
+    private let frameQueue = DispatchQueue(label: "EasyMacTool.scroll-frames", qos: .userInitiated)
+
+    init(rect: CGRect, screen: NSScreen, excludingWindowNumbers: [CGWindowID] = []) {
         self.captureRect = rect
         self.screen = screen
         self.excludedWindowNumbers = excludingWindowNumbers
+        super.init()
+    }
 
-        if
-            let image = ScreenCapturer.capture(
-                rect: rect,
-                screen: screen,
-                excludingWindowNumbers: excludingWindowNumbers,
-                timeout: initialCaptureTimeout
-            ),
-            let bitmap = bitmapData(from: image)
-        {
-            let firstFrame = CapturedFrame(image: image, bitmap: bitmap)
-            frames.append(firstFrame)
-            initPreview(from: firstFrame)
+    // MARK: - 生命周期
+
+    /// 异步启动：事件 tap + 首帧 + captureLoop。
+    func start() async {
+        activeLock.withLock { isActive = true }
+        Self.activeCapturer = self
+        startEventTap()
+        // 首帧：初始化累积位图 + 预览
+        await captureFrame()
+        if eventTap == nil {
+            // 无辅助功能权限：tap 创建失败，无法感知滚动事件。
+            // 回退为轮询抓帧保证功能可用；提示用户授权，授权后自动恢复事件驱动。
+            Self.logger.error("event tap unavailable — falling back to timer polling")
+            eventLock.withLock { pollFallback = true }
+            Self.promptAccessibilityPermission()
+            onAccessibilityUnavailable?()
         }
+        startCaptureLoop()
     }
 
     func stopAndStitch(completion: @escaping @MainActor @Sendable (NSImage?) -> Void) {
-        captureQueue.async {
-            var result: NSImage?
-
-            // One last frame so the final scrolled state is never missed.
-            self.captureFrame(expectedShiftPoints: 0)
-
-            guard !self.frames.isEmpty else {
-                result = nil
-                Task { @MainActor in
-                    completion(result)
-                }
-                return
-            }
-
-            if self.frames.count == 1 {
-                result = self.frames[0].image
-                Task { @MainActor in
-                    completion(result)
-                }
-                return
-            }
-
-            result = self.stitchAcceptedFrames()
-
+        activeLock.withLock { isActive = false }
+        Self.activeCapturer = nil
+        stopEventTap()
+        captureTask?.cancel()
+        captureTask = nil
+        cachedContent = nil
+        // 必须强持有 self：EditWindowController 在 stopScrollCapture 返回后
+        // 会释放其对 capturer 的引用；若此处用 weak，capturer 会在 finalize
+        // 闭包执行前 deinit，导致 finalizeImage 返回 nil（"结束无长图"）。
+        // 闭包 → capturer → frameQueue 无循环引用。
+        frameQueue.async { [self] in
+            let image = self.finalizeImage()
             Task { @MainActor in
-                completion(result)
+                completion(image)
             }
         }
     }
 
-    /// Captures a frame synchronously and reports the outcome. Used by the
-    /// auto-scroll loop: it scrolls a fixed step, then calls this to learn
-    /// whether the step revealed new content (keep going) or not (page end).
-    func captureSynchronously(expectedShiftPoints: CGFloat) -> FrameOutcome {
-        var outcome: FrameOutcome = .noNewContent
-        captureQueue.sync {
-            outcome = captureFrame(expectedShiftPoints: expectedShiftPoints)
-        }
-        return outcome
+    deinit {
+        stopEventTap()
+        captureTask?.cancel()
+        cachedContent = nil
     }
 
-    /// Captures a frame, polling until two consecutive captures produce
-    /// byte-identical raw pixel data (the page has stopped re-rendering)
-    /// or a timeout elapses. This guards the Vision-based overlap detector
-    /// against measuring an in-progress smooth-scroll animation — without
-    /// it, fast synthetic scrolls catch the page mid-render and Vision
-    /// reports partial offsets that defeat the stitching loop.
-    ///
-    /// Returns the settled image, or the most-recent capture if settlement
-    /// times out (so the loop still progresses rather than failing hard).
-    private func captureSettledFrame() -> NSImage? {
-        var previousData: Data? = nil
-        var lastImage: NSImage? = nil
-        var waitNs: UInt64 = 12_000_000   // start polling at 12ms
-        let deadline = Date().addingTimeInterval(settledCaptureTimeout)
-
-        // ~20 iterations × 12–80ms backoff ≈ up to ~1s total wait, which is
-        // more than enough for typical smooth-scroll animations (150–300ms).
-        for _ in 0..<20 {
-            let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else { break }
-            guard let image = ScreenCapturer.capture(
-                rect: captureRect,
-                screen: screen,
-                excludingWindowNumbers: excludedWindowNumbers,
-                timeout: remaining
-            ) else {
-                sleepUntilDeadline(min(0.03, deadline.timeIntervalSinceNow))
-                continue
-            }
-
-            // Compare raw pixel bytes from the CGImage's data provider —
-            // a deterministic per-pixel signature. Two consecutive identical
-            // signatures mean the compositor isn't drawing anything new, so
-            // the page is settled. Using raw bytes avoids the encode /
-            // compress overhead of tiffRepresentation, which matters on
-            // high-DPI displays where the loop runs many times per step.
-            guard
-                let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                let signature = cgImage.dataProvider?.data as Data?
-            else {
-                sleepUntilDeadline(min(Double(waitNs) / 1_000_000_000, deadline.timeIntervalSinceNow))
-                continue
-            }
-
-            if let prev = previousData, prev == signature {
-                return image
-            }
-
-            previousData = signature
-            lastImage = image
-            sleepUntilDeadline(min(Double(waitNs) / 1_000_000_000, deadline.timeIntervalSinceNow))
-            // Geometric backoff so we don't busy-poll for long animations.
-            waitNs = min(waitNs * 3 / 2, 80_000_000)
-        }
-
-        // Timeout — return whatever we have. The caller's dedup check
-        // (imagesAreNearlyIdentical) will still catch the no-progress case
-        // and report .noNewContent appropriately.
-        return lastImage
-    }
-
-    private func sleepUntilDeadline(_ interval: TimeInterval) {
-        guard interval > 0 else { return }
-        Thread.sleep(forTimeInterval: interval)
-    }
+    // MARK: - 事件监听
 
     @discardableResult
-    private func captureFrame(expectedShiftPoints _: CGFloat) -> FrameOutcome {
-        guard frames.count < maxFrames else {
-            return .atFrameLimit
+    private func startEventTap() -> Bool {
+        guard eventTap == nil else { return true }
+        let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
+            | CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, _, event, _ in
+                ScrollCapturer.activeCapturer?.handleEvent(event: event)
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: nil
+        ) else {
+            Self.logger.error("event tap create failed — needs Accessibility permission")
+            return false
         }
-        guard
-            let image = captureSettledFrame(),
-            let bitmap = bitmapData(from: image)
-        else {
-            return .noNewContent
+        eventTap = tap
+        // tap 通过局部捕获传入线程（旧写法在闭包里再读 self?.eventTap，
+        // 与 stop 路径存在竞态）。
+        let thread = Thread { [weak self, tap] in
+            let runLoop = CFRunLoopGetCurrent()
+            self?.tapRunLoop = runLoop
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            CFRunLoopAddSource(runLoop, source, .commonModes)
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(runLoop, source, .commonModes)
         }
-
-        let candidateFrame = CapturedFrame(image: image, bitmap: bitmap)
-
-        if let previousFrame = frames.last,
-           imagesAreNearlyIdentical(previousFrame.bitmap, candidateFrame.bitmap) {
-            return .noNewContent
-        }
-
-        guard let previousFrame = frames.last else {
-            frames.append(candidateFrame)
-            initPreview(from: candidateFrame)
-            return .appended
-        }
-
-        let overlap = findOverlap(
-            previous: previousFrame.bitmap,
-            current: candidateFrame.bitmap
-        )
-
-        let minimumNewRows = max(8, candidateFrame.bitmap.height / 200)
-        let newRows = candidateFrame.bitmap.height - overlap
-        guard newRows >= minimumNewRows else {
-            return .noNewContent
-        }
-
-        frames.append(candidateFrame)
-        overlaps.append(overlap)
-        appendToPreview(candidateFrame.bitmap, overlapPixels: overlap)
-        return .appended
+        thread.name = "EasyMacTool.scroll-event-tap"
+        tapThread = thread
+        thread.start()
+        return true
     }
 
-    // MARK: - Incremental Preview
-
-    private func initPreview(from frame: CapturedFrame) {
-        previewScale = CGFloat(frame.bitmap.height) / max(frame.image.size.height, 1)
-        previewPointWidth = frame.image.size.width
-
-        let initialCapacity = frame.bitmap.height * 10
-        guard let output = makeOutputBitmap(
-            from: frame.bitmap,
-            totalHeightPixels: initialCapacity
-        ) else { return }
-
-        copyRows(
-            from: frame.bitmap,
-            sourceStartRow: 0,
-            rowCount: frame.bitmap.height,
-            to: output,
-            destinationStartRow: 0
-        )
-
-        previewBitmap = output
-        previewHeightPixels = frame.bitmap.height
-        emitPreviewImage()
+    static func promptAccessibilityPermission() {
+        // kAXTrustedCheckOptionPrompt 是全局 var，Swift 6 并发检查下不可直接
+        // 引用；用字面量 key 与 AccessibilityChecker.request 保持一致。
+        let options: CFDictionary = [
+            "AXTrustedCheckOptionPrompt" as CFString: kCFBooleanTrue
+        ] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    private func appendToPreview(_ bitmap: BitmapData, overlapPixels: Int) {
-        guard var previewBitmap else { return }
+    private func stopEventTap() {
+        if let runLoop = tapRunLoop {
+            CFRunLoopStop(runLoop)
+            tapRunLoop = nil
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            eventTap = nil
+        }
+        tapThread = nil
+    }
 
-        let newRows = bitmap.height - overlapPixels
-        guard newRows > 0 else { return }
+    /// tap 线程回调：观察滚轮/滚动条拖动事件，命中选区则置"待抓帧"标志。
+    private func handleEvent(event: CGEvent) {
+        guard activeLock.withLock({ isActive }) else { return }
+        let location = event.location
+        let shouldCapture: Bool
+        switch event.type {
+        case .scrollWheel:
+            shouldCapture = selectionContainsQuartz(location)
+        case .leftMouseDragged:
+            shouldCapture = scrollbarRegionContainsQuartz(location)
+        default:
+            shouldCapture = false
+        }
+        if shouldCapture {
+            eventLock.withLock { pendingCapture = true }
+        }
+    }
 
-        let neededHeight = previewHeightPixels + newRows
-        if neededHeight > previewBitmap.height {
-            let newCapacity = neededHeight + bitmap.height * 5
-            guard let grown = makeOutputBitmap(
-                from: bitmap,
-                totalHeightPixels: newCapacity
-            ) else { return }
-            copyRows(
-                from: previewBitmap,
-                sourceStartRow: 0,
-                rowCount: previewHeightPixels,
-                to: grown,
-                destinationStartRow: 0
+    /// 选区在全局 Quartz 坐标（主屏左上原点、Y 向下，即 CGEvent.location 空间）中的矩形。
+    /// captureRect 是 AppKit 全局坐标（主屏左下原点、Y 向上）；X 两空间同向，
+    /// Y 必须绕【主屏】高度翻转。旧实现用目标屏自身 frame.maxY 做翻转，在副屏位于
+    /// 主屏上/下方的排布下会整体偏移一个屏高，导致事件永远命中不了选区。
+    private func selectionQuartzRect() -> CGRect? {
+        guard let primaryScreen = NSScreen.screens.first else { return nil }
+        let primaryHeight = primaryScreen.frame.height
+        return CGRect(
+            x: captureRect.minX,
+            y: primaryHeight - captureRect.maxY,
+            width: captureRect.width,
+            height: captureRect.height
+        )
+    }
+
+    private func selectionContainsQuartz(_ point: CGPoint) -> Bool {
+        guard let rect = selectionQuartzRect() else { return false }
+        return rect.insetBy(dx: -40, dy: -40).contains(point)
+    }
+
+    /// 选区右缘滚动条拖动区（x ∈ [maxX-24, maxX]，y 全选区 + 缓冲）。
+    private func scrollbarRegionContainsQuartz(_ point: CGPoint) -> Bool {
+        guard let rect = selectionQuartzRect() else { return false }
+        let bar = CGRect(x: rect.maxX - 24, y: rect.minY - 20, width: 24, height: rect.height + 40)
+        return bar.contains(point)
+    }
+
+    // MARK: - 抓帧（captureLoop）
+
+    private func startCaptureLoop() {
+        guard captureTask == nil else { return }
+        captureTask = Task.detached(priority: .userInitiated) { [self] in
+            while !Task.isCancelled {
+                // 回退模式下每个周期都要求抓帧；同时节流重试创建事件 tap，
+                // 用户中途授权后自动切回事件驱动（滚动不到时不产生重复帧）。
+                var sleepInterval = captureInterval
+                if eventLock.withLock({ pollFallback }) {
+                    reattemptTapCreationIfFallback()
+                    eventLock.withLock {
+                        pendingCapture = true
+                        pollFallback = (eventTap == nil)
+                        if !pollFallback { pendingCapture = false }
+                        sleepInterval = 0.15
+                    }
+                }
+                let shouldCapture = eventLock.withLock { () -> Bool in
+                    guard pendingCapture else { return false }
+                    pendingCapture = false
+                    return true
+                }
+                if shouldCapture {
+                    await self.captureFrame()
+                }
+                try? await Task.sleep(nanoseconds: UInt64(sleepInterval * 1_000_000_000))
+            }
+        }
+    }
+
+    /// 回退模式期间每 2s 重试一次 tap 创建；成功即退出回退。
+    /// （start() 已确认过失败，此处只需轻量重试。）
+    private func reattemptTapCreationIfFallback() {
+        let now = ProcessInfo.processInfo.systemUptime
+        eventLock.withLock {
+            guard now - lastTapRetryUptime >= 2.0 else { return }
+            lastTapRetryUptime = now
+        }
+        _ = startEventTap()
+    }
+
+    /// 抓取选区单帧（排除 hint 窗）→ 帧处理。处理结果决定是否重试。
+    private func captureFrame() async {
+        guard activeLock.withLock({ isActive }) else { return }
+        do {
+            let content: SCShareableContent
+            if let cachedContent {
+                content = cachedContent
+            } else {
+                content = try await SCShareableContent.current
+                cachedContent = content
+            }
+            guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                Self.logger.error("display not found in shareable content")
+                return
+            }
+
+            let excluded = excludedWindowNumbers.compactMap { id in
+                content.windows.first(where: { $0.windowID == id })
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+
+            let scale = max(screen.backingScaleFactor, 1)
+            let displayBounds = CGDisplayBounds(display.displayID)
+            let localRect = CGRect(
+                x: captureRect.origin.x - displayBounds.origin.x,
+                y: captureRect.origin.y - displayBounds.origin.y,
+                width: captureRect.width,
+                height: captureRect.height
             )
-            self.previewBitmap = grown
-            previewBitmap = grown
+
+            let config = SCStreamConfiguration()
+            config.sourceRect = localRect
+            config.width = max(Int(ceil(captureRect.width * scale)), 1)
+            config.height = max(Int(ceil(captureRect.height * scale)), 1)
+            config.showsCursor = false
+            config.capturesAudio = false
+            if #available(macOS 14.0, *) {
+                config.colorSpaceName = CGColorSpace.sRGB
+            }
+
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            frameQueue.async { [weak self] in
+                guard let self else { return }
+                let consumed = self.handleFrame(cgImage: image)
+                self.eventLock.withLock {
+                    if consumed {
+                        self.retryCount = 0
+                    } else if self.retryCount < self.maxCaptureRetry {
+                        self.retryCount += 1
+                        self.pendingCapture = true  // 可能为动画中间帧，下个 tick 重试一次
+                    } else {
+                        self.retryCount = 0
+                    }
+                }
+            }
+        } catch {
+            Self.logger.error("capture failed: \(error.localizedDescription, privacy: .public)")
         }
-
-        copyRows(
-            from: bitmap,
-            sourceStartRow: overlapPixels,
-            rowCount: newRows,
-            to: previewBitmap,
-            destinationStartRow: previewHeightPixels
-        )
-
-        previewHeightPixels += newRows
-        emitPreviewImage()
     }
 
-    private func emitPreviewImage() {
-        guard let previewBitmap, previewHeightPixels > 0 else { return }
+    // MARK: - 帧处理（frameQueue 串行）
 
-        let totalHeightPoints = CGFloat(previewHeightPixels) / previewScale
+    /// CGImage → RGBA（R,G,B,A, premultipliedLast, 大端）字节帧。
+    private struct RGBAFrame {
+        let data: [UInt8]
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+    }
+
+    private func convertToRGBA(_ image: CGImage) -> RGBAFrame? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerRow = width * 4
+        var data = [UInt8](repeating: 0, count: height * bytesPerRow)
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        guard let context = CGContext(
+            data: &data,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo.rawValue
+        ) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return RGBAFrame(data: data, width: width, height: height, bytesPerRow: bytesPerRow)
+    }
+
+    private func handleFrame(cgImage: CGImage) -> Bool {
+        guard let frame = convertToRGBA(cgImage) else { return true }
+        return frame.data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return true }
+            return handleFrame(base: base, width: frame.width, height: frame.height, bytesPerRow: frame.bytesPerRow)
+        }
+    }
+
+    /// 返回 false 表示位移匹配失败（可能为动画中间帧），由 captureLoop 决定重试。
+    private func handleFrame(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) -> Bool {
+        guard hasFrame else {
+            firstFrame(base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+            hasFrame = true
+            return true
+        }
+        guard width == frameWidth, height == frameHeight else { return true }
+
+        if !stickyCommitted {
+            // 提交 sticky header 的帧立即用新 header 拼接会与旧 prevTop
+            // （topStart=0）错位，误拼 H 行已存在内容（预览重复块）。
+            // 提交帧只刷新 prevTop，下一帧起才用新 header 拼接。
+            if detectStickyHeader(base: base, width: width, height: height, bytesPerRow: bytesPerRow) {
+                updatePrevBuffers(base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+                return true
+            }
+        }
+
+        // 静止检测：current 顶部与上一帧顶部几乎相同 → 页面没滚动。
+        if isStaticFrame(base: base, width: width, height: height, bytesPerRow: bytesPerRow) {
+            Self.logger.info("skip static frame")
+            updatePrevBuffers(base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+            return true
+        }
+
+        var consumed = true
+        if let d = findShift(base: base, width: width, height: height, bytesPerRow: bytesPerRow) {
+            guard d > 0 else {
+                Self.logger.info("skip zero-shift d=0")
+                updatePrevBuffers(base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+                return true
+            }
+            appendRows(base: base, width: width, height: height, bytesPerRow: bytesPerRow,
+                       sourceStart: height - d, rowCount: d)
+            Self.logger.info("append d=\(d, privacy: .public) total=\(self.stitchedHeight, privacy: .public)")
+        } else {
+            Self.logger.info("skip no-shift")
+            consumed = false
+        }
+        updatePrevBuffers(base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+        return consumed
+    }
+
+    /// current 内容区顶部与上一帧顶部区域同位置相同 → 页面未滚动。
+    private func isStaticFrame(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) -> Bool {
+        let header = stickyHeaderPx
+        guard header + verifyRows <= height else { return false }
+        guard prevTop.count >= prevTopRows * bytesPerRow, prevTopRows >= verifyRows else { return false }
+        let cols = sampledColumns(width: width, count: 16)
+        guard !cols.isEmpty else { return false }
+        var diff = 0
+        for r in 0..<verifyRows {
+            let cur = base + (header + r) * bytesPerRow
+            let prevRowOffset = r * bytesPerRow
+            for c in cols {
+                let o = c * 4
+                diff += abs(Int(cur[o + 0]) - Int(prevTop[prevRowOffset + o + 0]))
+                     + abs(Int(cur[o + 1]) - Int(prevTop[prevRowOffset + o + 1]))
+                     + abs(Int(cur[o + 2]) - Int(prevTop[prevRowOffset + o + 2]))
+            }
+        }
+        return diff / (verifyRows * cols.count) < 3
+    }
+
+    /// 首帧：初始化累积位图 + 预览位图，拷贝全帧。
+    private func firstFrame(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) {
+        frameWidth = width
+        frameHeight = height
+        pointWidth = captureRect.width
+        pixelScale = CGFloat(height) / max(captureRect.height, 1)
+
+        guard let stitched = createBitmap(width: width, capacity: height * 10),
+              let preview = createBitmap(width: width, capacity: (height * 10) / previewStride) else {
+            return
+        }
+        self.stitched = stitched
+        self.previewBitmap = preview
+
+        appendRows(base: base, width: width, height: height, bytesPerRow: bytesPerRow,
+                   sourceStart: 0, rowCount: height)
+        updatePrevBuffers(base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+        emitPreview()
+    }
+
+    /// 像素位移检测：滚动 D 行后 current[x] == previous[D+x]（内容上移 D）。
+    /// current 内容区顶部 [header..header+verify) 与上一帧顶部区域的
+    /// [d..d+verify) 匹配，d = D。返回 d；无匹配/匹配模糊返回 nil。
+    private func findShift(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) -> Int? {
+        let header = stickyHeaderPx
+        guard header + verifyRows <= height else { return nil }
+        guard prevTop.count >= prevTopRows * bytesPerRow, prevTopRows > 0 else { return nil }
+
+        let cols = sampledColumns(width: width, count: 24)
+        guard !cols.isEmpty else { return nil }
+
+        var bestD = -1
+        var bestDiff = Int.max
+        var secondBest = Int.max
+        let comparisons = verifyRows * cols.count
+        for d in 0...maxShift {
+            guard d + verifyRows <= prevTopRows else { continue }
+            var diff = 0
+            for r in 0..<verifyRows {
+                let cur = base + (header + r) * bytesPerRow
+                let prevRowOffset = (d + r) * bytesPerRow
+                for c in cols {
+                    let o = c * 4
+                    diff += abs(Int(cur[o + 0]) - Int(prevTop[prevRowOffset + o + 0]))
+                         + abs(Int(cur[o + 1]) - Int(prevTop[prevRowOffset + o + 1]))
+                         + abs(Int(cur[o + 2]) - Int(prevTop[prevRowOffset + o + 2]))
+                }
+            }
+            let avg = diff / comparisons
+            if avg < bestDiff {
+                secondBest = bestDiff
+                bestDiff = avg
+                bestD = d
+            } else if avg < secondBest {
+                secondBest = avg
+            }
+        }
+        // 唯一性：最优必须显著优于次优（页面自相似导致多候选接近时拒绝本帧，
+        // 避免误选 d 造成接缝错位/重复）；低纹理内容等有纹理时再拼接。
+        guard bestD >= 0, bestDiff < diffThreshold, bestDiff * 2 < secondBest else { return nil }
+        return bestD
+    }
+
+    /// sticky header 像素冻结检测：比较当前帧与上一帧同位置顶部行，
+    /// 连续相同行数即 header 高度；取两次采样稳定值后提交。
+    /// 返回 true 表示本帧**刚提交** header（调用方应跳过本帧拼接）。
+    private func detectStickyHeader(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) -> Bool {
+        guard prevTop.count >= prevTopRows * bytesPerRow, prevTopRows > 0, height >= prevTopRows else { return false }
+        let cols = sampledColumns(width: width, count: 16)
+        guard !cols.isEmpty else { return false }
+
+        // 只扫描前 100 行：prevTopRows 较大时避免把整段静止内容误判为 header。
+        let scanRows = min(prevTopRows, 100)
+        var frozen = 0
+        for r in 0..<scanRows {
+            let cur = base + r * bytesPerRow
+            let prevRowOffset = r * bytesPerRow
+            var diff = 0
+            for c in cols {
+                let o = c * 4
+                diff += abs(Int(cur[o + 0]) - Int(prevTop[prevRowOffset + o + 0]))
+                     + abs(Int(cur[o + 1]) - Int(prevTop[prevRowOffset + o + 1]))
+                     + abs(Int(cur[o + 2]) - Int(prevTop[prevRowOffset + o + 2]))
+            }
+            if diff / max(cols.count, 1) > 8 { break }
+            frozen += 1
+        }
+
+        stickySamples.append(frozen)
+        guard stickySamples.count >= 2 else { return false }
+        let a = stickySamples[0]
+        let b = stickySamples[1]
+        var justCommitted = false
+        if abs(a - b) <= 5, a >= 10, a <= height * 6 / 10 {
+            stickyHeaderPx = min(a, b)
+            justCommitted = true
+            Self.logger.info("sticky header = \(self.stickyHeaderPx, privacy: .public)")
+        }
+        stickyCommitted = true
+        return justCommitted
+    }
+
+    /// 将 current 的 [sourceStart, sourceStart+rowCount) 行（RGBA）追加到
+    /// 累积位图，并同步采样进预览位图。开头做接缝防重复校验。
+    private func appendRows(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int,
+                            sourceStart: Int, rowCount: Int) {
+        guard rowCount > 0, self.stitched != nil else { return }
+
+        // 防重复：待拼行与 stitched 尾部几乎相同 → 拒绝（防止 d 误判把旧行重拼，
+        // 接缝出现重复块/横线）。
+        if stitchedHeight >= rowCount {
+            let checkRows = min(rowCount, 32)
+            let cols = sampledColumns(width: width, count: 16)
+            var diff = 0
+            for r in 0..<checkRows {
+                let src = base + (sourceStart + r) * bytesPerRow
+                let dst = stitched!.data + (stitchedHeight - rowCount + r) * stitched!.bytesPerRow
+                for c in cols {
+                    let o = c * 4
+                    diff += abs(Int(src[o + 0]) - Int(dst[o + 0]))
+                         + abs(Int(src[o + 1]) - Int(dst[o + 1]))
+                         + abs(Int(src[o + 2]) - Int(dst[o + 2]))
+                }
+            }
+            if diff / (checkRows * max(cols.count, 1)) < 3 {
+                Self.logger.info("skip duplicate append")
+                return
+            }
+        }
+
+        if stitchedHeight + rowCount > stitched!.height {
+            growStitched(needed: stitchedHeight + rowCount)
+        }
+        guard let stitched else { return }
+        let dst = stitched.data
+        let dstBytesPerRow = stitched.bytesPerRow
+        let rowBytes = min(width * 4, bytesPerRow)
+        for r in 0..<rowCount {
+            let srcRow = base + (sourceStart + r) * bytesPerRow
+            let dstRow = dst + (stitchedHeight + r) * dstBytesPerRow
+            memcpy(dstRow, srcRow, rowBytes)
+        }
+        let oldHeight = stitchedHeight
+        stitchedHeight += rowCount
+        appendPreview(from: stitched, startRow: oldHeight, count: rowCount)
+        maybeEmitPreview()
+    }
+
+    private func appendPreview(from s: BitmapData, startRow: Int, count: Int) {
+        guard let previewBitmap else { return }
+        // 字节熔断：预览位图超过上限后停止增长（stitched 仍继续累积完整图）。
+        // 把隐式越界转成显式提示，避免长时间运行下 CG image 区域无限堆积。
+        if previewCapped { return }
+        let rowsToAdd = (startRow..<startRow + count).filter { $0 % previewStride == 0 }.count
+        guard rowsToAdd > 0 else { return }
+        if previewHeight + rowsToAdd > previewBitmap.height {
+            let newCapacity = previewHeight + rowsToAdd + s.height * 5 / previewStride
+            let projectedBytes = newCapacity * previewBitmap.bytesPerRow
+            if projectedBytes > previewByteCap {
+                Self.logger.warning("preview byte cap reached: projected=\(projectedBytes) cap=\(self.previewByteCap); freezing preview, stitched continues")
+                previewCapped = true
+                return
+            }
+            guard let grown = createBitmap(width: s.width,
+                                           capacity: newCapacity) else { return }
+            copyRows(from: previewBitmap, sourceStartRow: 0, rowCount: previewHeight, to: grown, destinationStartRow: 0)
+            self.previewBitmap = grown
+        }
+        // P0 修复：必须引用 grow 之后的 self.previewBitmap（新的大容量位图），
+        // 而非函数入口 guard let 绑定的局部常量（旧的小容量位图）。
+        // 旧写法在 grow 分支触发后仍写旧位图，previewHeight 已越过其容量，
+        // 导致 memcpy 越过末尾 → SIGSEGV（见 CRASH_LOG_REVIEW_2026-09-02.md 第二节）。
+        guard let target = self.previewBitmap else { return }
+        for row in startRow..<startRow + count where row % previewStride == 0 {
+            copyRows(from: s, sourceStartRow: row, rowCount: 1, to: target, destinationStartRow: previewHeight)
+            previewHeight += 1
+        }
+    }
+
+    private func growStitched(needed: Int) {
+        guard let stitched, needed > stitched.height else { return }
+        guard let grown = createBitmap(width: stitched.width, capacity: needed + frameHeight * 5) else { return }
+        copyRows(from: stitched, sourceStartRow: 0, rowCount: stitchedHeight, to: grown, destinationStartRow: 0)
+        self.stitched = grown
+    }
+
+    private func updatePrevBuffers(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) {
+        // 缓存当前帧顶部区域 [topStart .. topStart + maxShift + verify)，供下一帧位移检测。
+        let topStart = stickyCommitted ? min(stickyHeaderPx, height - 1) : 0
+        let T = maxShift + verifyRows
+        let topRows = min(T, height - topStart)
+        let topBytes = topRows * bytesPerRow
+        if prevTop.count < topBytes {
+            prevTop = [UInt8](repeating: 0, count: topBytes)
+        }
+        prevTop.withUnsafeMutableBytes { dst in
+            _ = memcpy(dst.baseAddress!, base + topStart * bytesPerRow, topBytes)
+        }
+        prevTopRows = topRows
+    }
+
+    // MARK: - 预览 / 输出
+
+    private func maybeEmitPreview() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastPreviewTime > 0.1 else { return }
+        lastPreviewTime = now
+        emitPreview()
+    }
+
+    private func emitPreview() {
+        guard let previewBitmap, previewHeight > 0 else { return }
+        let totalHeightPoints = CGFloat(stitchedHeight) / pixelScale
         guard let image = previewBitmap.makeImage(
-            pointSize: NSSize(width: previewPointWidth, height: totalHeightPoints),
-            pixelHeight: previewHeightPixels
+            pointSize: NSSize(width: pointWidth, height: totalHeightPoints),
+            pixelHeight: previewHeight
         ) else { return }
-
         DispatchQueue.main.async { [weak self] in
-            guard self != nil else { return }
             self?.onPreviewUpdated?(image)
         }
     }
 
-    // MARK: - Final Stitch
-
-    private func stitchAcceptedFrames() -> NSImage? {
-        guard let firstFrame = frames.first else { return nil }
-
-        let bitmapHeight = firstFrame.bitmap.height
-        let scale = CGFloat(bitmapHeight) / max(firstFrame.image.size.height, 1)
-
-        let totalHeightPixels = overlaps.reduce(bitmapHeight) { partialResult, overlap in
-            partialResult + (bitmapHeight - overlap)
-        }
-        let totalHeightPoints = CGFloat(totalHeightPixels) / scale
-
-        guard let stitchedBitmap = makeOutputBitmap(
-            from: firstFrame.bitmap,
-            totalHeightPixels: totalHeightPixels
-        ) else {
-            return firstFrame.image
-        }
-
-        var destinationRow = 0
-
-        for index in frames.indices {
-            let sourceStartRow = index == 0 ? 0 : overlaps[index - 1]
-            let rowsToCopy = bitmapHeight - sourceStartRow
-
-            copyRows(
-                from: frames[index].bitmap,
-                sourceStartRow: sourceStartRow,
-                rowCount: rowsToCopy,
-                to: stitchedBitmap,
-                destinationStartRow: destinationRow
-            )
-
-            destinationRow += rowsToCopy
-        }
-
-        return stitchedBitmap.makeImage(
-            pointSize: NSSize(width: firstFrame.image.size.width, height: totalHeightPoints),
-            pixelHeight: totalHeightPixels
+    private func finalizeImage() -> NSImage? {
+        guard let stitched, stitchedHeight > 0 else { return nil }
+        let totalHeightPoints = CGFloat(stitchedHeight) / pixelScale
+        return stitched.makeImage(
+            pointSize: NSSize(width: pointWidth, height: totalHeightPoints),
+            pixelHeight: stitchedHeight
         )
     }
 
-    // MARK: - Overlap Detection
+    // MARK: - 图像工具
 
-    /// Computes how many rows at the top of `current` overlap with the bottom of
-    /// `previous`, using Apple Vision's translational image registration. Vision
-    /// is significantly more accurate than per-row pixel matching on content
-    /// where neighbouring rows look nearly identical (text, code, chat logs):
-    /// it considers the whole image as a 2D signal rather than scoring rows
-    /// independently, so it doesn't snap to wrong-but-locally-plausible offsets.
-    ///
-    /// The returned value is in pixels and lies in
-    /// `0...min(previous.height, current.height)`.
-    private func findOverlap(
-        previous: BitmapData,
-        current: BitmapData
-    ) -> Int {
-        let height = min(previous.height, current.height)
-        guard height > 0 else { return 0 }
-
-        // One-time scrollbar detection on the first usable frame pair.
-        // Once cached, the right `scrollbarWidthPx` columns of every frame
-        // are kept out of Vision's view to stop the moving slider from
-        // poisoning the translation estimate.
-        if !scrollbarDetected {
-            detectScrollbar(current: current, previous: previous)
+    /// 创建 RGBA（premultipliedLast）位图缓冲，容量 capacity 行。
+    private func createBitmap(width: Int, capacity: Int) -> BitmapData? {
+        guard capacity > 0,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: width,
+                  pixelsHigh: capacity,
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .deviceRGB,
+                  bitmapFormat: [],
+                  bytesPerRow: 0,
+                  bitsPerPixel: 32
+              ),
+              rep.bitmapData != nil else {
+            return nil
         }
-
-        guard let previousCG = previous.makeCGImage(pixelHeight: previous.height),
-              let currentCG = current.makeCGImage(pixelHeight: current.height) else {
-            return height
-        }
-
-        // Crop sticky-UI regions out of the Vision inputs. The X crop is
-        // safe because Vision measures Y translation independently per
-        // column. The Y crop is safe because both images get the same
-        // top trimmed — the residual Y shift Vision reports is therefore
-        // the shift of post-header content, which is exactly the scroll
-        // distance we want.
-        // Use the common extent (min of both CGImages) so the crop is
-        // always in-bounds for both — guarantees `cropping(to:)`
-        // succeeds and Vision sees same-sized inputs.
-        let commonWidth = min(currentCG.width, previousCG.width)
-        let commonHeight = min(currentCG.height, previousCG.height)
-        let cropWidth = max(0, commonWidth - scrollbarWidthPx)
-        let cropY = stickyHeaderDetectionDone
-            ? min(stickyHeaderPx, commonHeight / 5)
-            : 0
-        let cropHeight = commonHeight - cropY
-
-        let visionPrevious: CGImage
-        let visionCurrent: CGImage
-        if cropWidth >= 50 && cropHeight >= 50 && (scrollbarWidthPx > 0 || cropY > 0) {
-            let cropRect = CGRect(x: 0, y: cropY, width: cropWidth, height: cropHeight)
-            visionPrevious = previousCG.cropping(to: cropRect) ?? previousCG
-            visionCurrent = currentCG.cropping(to: cropRect) ?? currentCG
-        } else {
-            visionPrevious = previousCG
-            visionCurrent = currentCG
-        }
-
-        let request = VNTranslationalImageRegistrationRequest(targetedCGImage: visionPrevious)
-        let handler = VNImageRequestHandler(cgImage: visionCurrent, options: [:])
-
-        do {
-            try handler.perform([request])
-        } catch {
-            return height
-        }
-
-        guard let observation = request.results?.first as? VNImageTranslationAlignmentObservation else {
-            return height
-        }
-
-        // alignmentTransform.ty is the pixel distance the source (current frame)
-        // must be shifted to align with the target (previous frame). For a page
-        // that scrolled DOWN between frames, this comes out positive and equals
-        // the height of newly-revealed content at the bottom of `current`.
-        // Because both Vision inputs were cropped identically, ty is the same
-        // shift we would see in the original frame coordinates — apply directly.
-        let newContentPx = Int(observation.alignmentTransform.ty.rounded())
-
-        // First time we see a real shift, try to learn where the sticky
-        // header ends so subsequent frames can crop it out.
-        if newContentPx > 5 && !stickyHeaderDetectionDone {
-            detectStickyHeader(current: current, previous: previous)
-        }
-
-        guard newContentPx > 0 else { return height }
-
-        let overlap = height - newContentPx
-        return max(0, min(height, overlap))
+        let format = ImageFormat(
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+        return BitmapData(rep: rep, format: format)
     }
 
-    // MARK: - Sticky element detection
-
-    /// Scans the right edge of the frame pair looking for columns whose
-    /// pixels differ between the two captures. Those columns are where the
-    /// scrollbar slider lives — it moves while the page scrolls, while
-    /// page content shifts vertically. Identifying and cropping it out
-    /// keeps Vision from anchoring on the slider's bounding box.
-    private func detectScrollbar(current: BitmapData, previous: BitmapData) {
-        defer { scrollbarDetected = true }
-
-        let width = min(current.width, previous.width)
-        let height = min(current.height, previous.height)
-        guard width > 80, height > 40 else { return }
-
-        let maxScan = min(50, width / 8)
-        let sampleStart = height / 5
-        let sampleEnd = (height * 4) / 5
-        let sampleStep = max(1, (sampleEnd - sampleStart) / 30)
-
-        var detectedWidth = 0
-        var sawQuietAfterMoving = false
-
-        for offset in 0..<maxScan {
-            let column = width - 1 - offset
-            var totalDiff = 0
-            var samples = 0
-
-            var row = sampleStart
-            while row < sampleEnd {
-                let lhs = current.pixel(x: column, y: row)
-                let rhs = previous.pixel(x: column, y: row)
-                totalDiff +=
-                    abs(Int(lhs.r) - Int(rhs.r)) +
-                    abs(Int(lhs.g) - Int(rhs.g)) +
-                    abs(Int(lhs.b) - Int(rhs.b))
-                samples += 1
-                row += sampleStep
-            }
-
-            guard samples > 0 else { continue }
-            let avg = totalDiff / samples
-
-            if avg > 8 {
-                detectedWidth = offset + 1
-            } else if detectedWidth > 0 {
-                // First quiet column past the moving region — scrollbar
-                // edge found, stop scanning.
-                sawQuietAfterMoving = true
-                break
-            }
-        }
-
-        // Only commit a width if the scan actually observed a moving →
-        // quiet transition at the edge. Without that boundary, the
-        // "moving" region might just be content (e.g., an animation
-        // taking up the whole right area), not a scrollbar.
-        if sawQuietAfterMoving && detectedWidth >= 3 && detectedWidth <= 40 {
-            // Small buffer past the detected edge to absorb anti-aliasing
-            // fringe and any 1–2 px misalignment in our column sampling.
-            scrollbarWidthPx = detectedWidth + 4
-        }
-    }
-
-    /// Scans top-to-bottom looking for the first row that genuinely differs
-    /// between the two captures. Rows above that boundary held identical
-    /// pixels in both frames, which is the signature of a sticky element
-    /// (top nav bar, toolbar, banner). Multiple samples are required to
-    /// agree before the value is locked in — a single observation could
-    /// be coincidental on a content-light page.
-    private func detectStickyHeader(current: BitmapData, previous: BitmapData) {
-        let width = min(current.width, previous.width)
-        let height = min(current.height, previous.height)
-        guard width > 80, height > 40 else {
-            stickyHeaderDetectionDone = true
-            return
-        }
-
-        // Exclude the right margin (scrollbar) from sampling so its
-        // motion doesn't fool the per-row diff into thinking a header
-        // row is non-sticky.
-        let scanWidth = max(40, width - scrollbarWidthPx)
-        let columnStart = width / 10
-        let columnEnd = min(scanWidth - 1, (scanWidth * 9) / 10)
-        let columnStep = max(1, (columnEnd - columnStart) / 20)
-
-        var firstMovingRow = -1
-        for row in 0..<height {
-            var totalDiff = 0
-            var samples = 0
-
-            var column = columnStart
-            while column <= columnEnd {
-                let lhs = current.pixel(x: column, y: row)
-                let rhs = previous.pixel(x: column, y: row)
-                totalDiff +=
-                    abs(Int(lhs.r) - Int(rhs.r)) +
-                    abs(Int(lhs.g) - Int(rhs.g)) +
-                    abs(Int(lhs.b) - Int(rhs.b))
-                samples += 1
-                column += columnStep
-            }
-
-            guard samples > 0 else { continue }
-            if totalDiff / samples > 8 {
-                firstMovingRow = row
-                break
-            }
-        }
-
-        guard firstMovingRow >= 0 else {
-            // Whole frame is frozen — page didn't actually scroll. Don't
-            // make any decision yet; wait for a later frame pair.
-            return
-        }
-
-        let frozenRows = firstMovingRow
-        let maxPlausibleHeader = (height * 6) / 10  // 60% of height
-
-        stickyHeaderSamplesTaken += 1
-
-        if frozenRows < 10 {
-            // Too small to be a real sticky element. Lock in "no header".
-            stickyHeaderPx = 0
-            stickyHeaderDetectionDone = true
-            return
-        }
-
-        if frozenRows > maxPlausibleHeader {
-            // Implausibly large frozen region — give up rather than
-            // chop away real content.
-            stickyHeaderPx = 0
-            stickyHeaderDetectionDone = true
-            return
-        }
-
-        if stickyHeaderSamplesTaken == 1 {
-            stickyHeaderPx = frozenRows
-        } else if abs(frozenRows - stickyHeaderPx) <= 5 {
-            stickyHeaderPx = min(stickyHeaderPx, frozenRows)
-        } else {
-            // Sample disagrees with the previous one by too much.
-            // Detection isn't stable on this page; bail out without
-            // applying any header crop.
-            stickyHeaderPx = 0
-            stickyHeaderDetectionDone = true
-            return
-        }
-
-        // Two consistent samples is enough to commit.
-        if stickyHeaderSamplesTaken >= 2 {
-            stickyHeaderDetectionDone = true
-        }
-    }
-
-    // MARK: - Image Helpers
-
-    private func imagesAreNearlyIdentical(_ lhs: BitmapData, _ rhs: BitmapData) -> Bool {
-        guard lhs.width == rhs.width, lhs.height == rhs.height else {
-            return false
-        }
-
-        let numCols = min(32, max(16, lhs.width / 20))
-        let numRows = min(32, max(16, lhs.height / 20))
-        let sampleCols = sampledColumns(width: lhs.width, count: numCols)
-        let sampleRows = sampledRows(height: lhs.height, count: numRows)
-
-        var diff = 0
-        var comparisons = 0
-
-        for row in sampleRows {
-            for col in sampleCols {
-                diff += pixelDiff(lhs.pixel(x: col, y: row), rhs.pixel(x: col, y: row))
-                comparisons += 1
-            }
-        }
-
-        guard comparisons > 0 else { return false }
-        return diff / comparisons < 3
-    }
-
+    /// 采样列：避开左右边缘（右侧滚动条区域），列分布居中。
     private func sampledColumns(width: Int, count: Int) -> [Int] {
         guard width > 0, count > 0 else { return [] }
 
@@ -657,63 +746,26 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         return result
     }
 
-    private func sampledRows(height: Int, count: Int) -> [Int] {
-        guard height > 0, count > 0 else { return [] }
-
-        var rows: [Int] = []
-        rows.reserveCapacity(count)
-
-        for index in 0..<count {
-            let row = min(height - 1, height * (index * 2 + 1) / max(1, count * 2))
-            if rows.last != row {
-                rows.append(row)
-            }
-        }
-
-        return rows
-    }
-
-    private func pixelDiff(_ lhs: (r: UInt8, g: UInt8, b: UInt8), _ rhs: (r: UInt8, g: UInt8, b: UInt8)) -> Int {
-        abs(Int(lhs.r) - Int(rhs.r)) +
-        abs(Int(lhs.g) - Int(rhs.g)) +
-        abs(Int(lhs.b) - Int(rhs.b))
-    }
-
-    private func bitmapData(from image: NSImage) -> BitmapData? {
-        guard let rep = image.bitmapImageRepPreservingBacking() else { return nil }
-        return BitmapData(rep: rep)
-    }
-
-    private func makeOutputBitmap(from source: BitmapData, totalHeightPixels: Int) -> BitmapData? {
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: source.width,
-            pixelsHigh: totalHeightPixels,
-            bitsPerSample: source.rep.bitsPerSample,
-            samplesPerPixel: source.rep.samplesPerPixel,
-            hasAlpha: source.rep.hasAlpha,
-            isPlanar: false,
-            colorSpaceName: source.rep.colorSpaceName,
-            bitmapFormat: source.rep.bitmapFormat,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
-            return nil
-        }
-
-        return BitmapData(rep: rep, format: source.imageFormat)
-    }
-
-    private func copyRows(
-        from source: BitmapData,
-        sourceStartRow: Int,
-        rowCount: Int,
-        to destination: BitmapData,
-        destinationStartRow: Int
-    ) {
+    private func copyRows(from source: BitmapData, sourceStartRow: Int, rowCount: Int,
+                          to destination: BitmapData, destinationStartRow: Int) {
         guard rowCount > 0 else { return }
 
         let bytesPerRow = min(source.width * source.bytesPerPixelValue, min(source.bytesPerRow, destination.bytesPerRow))
+
+        // 边界硬断言：把任何越界转成可控的日志+早返回，而非 SIGSEGV。
+        // 本次崩溃根因（appendPreview 写旧位图越界）即此类 memcpy 越界的实例，
+        // 加断言后同类 bug 会留下明确日志而非神秘段错误。
+        // 行偏移以各自 bytesPerRow 为步长，故等价于行号上界检查。
+        let sourceEndRow = sourceStartRow + rowCount
+        let destinationEndRow = destinationStartRow + rowCount
+        if sourceEndRow > source.height {
+            Self.logger.error("copyRows source overflow: sourceStartRow=\(sourceStartRow) rowCount=\(rowCount) source.height=\(source.height); skipping copy")
+            return
+        }
+        if destinationEndRow > destination.height {
+            Self.logger.error("copyRows destination overflow: destinationStartRow=\(destinationStartRow) rowCount=\(rowCount) destination.height=\(destination.height); skipping copy")
+            return
+        }
 
         for rowOffset in 0..<rowCount {
             let sourceOffset = (sourceStartRow + rowOffset) * source.bytesPerRow
@@ -726,6 +778,13 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         }
     }
 
+    private struct ImageFormat {
+        let bitsPerComponent: Int
+        let bitsPerPixel: Int
+        let bitmapInfo: CGBitmapInfo
+        let colorSpace: CGColorSpace
+    }
+
     private final class BitmapData {
         let rep: NSBitmapImageRep
         let data: UnsafeMutablePointer<UInt8>
@@ -735,45 +794,15 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         let imageFormat: ImageFormat
         private let bytesPerPixel: Int
 
-        init?(rep: NSBitmapImageRep, format: ImageFormat? = nil) {
+        init?(rep: NSBitmapImageRep, format: ImageFormat) {
             guard let data = rep.bitmapData else { return nil }
-
-            let resolvedFormat: ImageFormat
-            if let format {
-                resolvedFormat = format
-            } else {
-                let cgImage = rep.cgImage
-                guard
-                    let cgImage,
-                    let colorSpace = cgImage.colorSpace
-                else {
-                    return nil
-                }
-
-                resolvedFormat = ImageFormat(
-                    bitsPerComponent: cgImage.bitsPerComponent,
-                    bitsPerPixel: cgImage.bitsPerPixel,
-                    bitmapInfo: cgImage.bitmapInfo,
-                    colorSpace: colorSpace
-                )
-            }
-
             self.rep = rep
             self.data = data
             self.bytesPerRow = rep.bytesPerRow
             self.width = rep.pixelsWide
             self.height = rep.pixelsHigh
-            self.imageFormat = resolvedFormat
+            self.imageFormat = format
             self.bytesPerPixel = max(1, rep.bitsPerPixel / 8)
-        }
-
-        func pixel(x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
-            guard x >= 0, x < width, y >= 0, y < height else {
-                return (0, 0, 0)
-            }
-
-            let offset = y * bytesPerRow + x * bytesPerPixel
-            return (data[offset], data[offset + 1], data[offset + 2])
         }
 
         func makeImage(pointSize: NSSize, pixelHeight: Int) -> NSImage? {
@@ -782,8 +811,6 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         }
 
         /// Builds a CGImage covering the top `pixelHeight` rows of this bitmap.
-        /// Shared by `makeImage(pointSize:pixelHeight:)` (the preview/output
-        /// pipeline) and by `findOverlap` (Apple Vision input).
         func makeCGImage(pixelHeight: Int) -> CGImage? {
             guard pixelHeight > 0, pixelHeight <= height else { return nil }
 
@@ -808,5 +835,7 @@ nonisolated final class ScrollCapturer: @unchecked Sendable {
         }
 
         var bytesPerPixelValue: Int { bytesPerPixel }
+        /// 位图后端存储总字节数（height * bytesPerRow），供 copyRows 边界断言使用。
+        var totalBytes: Int { height * bytesPerRow }
     }
 }
