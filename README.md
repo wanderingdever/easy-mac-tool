@@ -34,7 +34,7 @@
 
 ### 1.5 截图录屏（移植自 capcap）
 
-直接从 capcap（MIT）移植的截图、录屏与图片工具链：
+直接从 capcap（MIT）移植的截图、录屏与图片工具链。其中**长截图滚动拼接引擎**（`Capture/LongCapture/LongCaptureService.swift`）移植自 [MustangYM/LongScreenShot](https://github.com/MustangYM/LongScreenShot)（Apache-2.0），第三方许可明细见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 - **区域/窗口截图**：全局快捷键呼出，悬停识别窗口，Retina 原生像素输出
 - **完整标注编辑器**：矩形、椭圆、箭头、画笔、高亮、马赛克、序号、文字、撤销/重做、保存、确认

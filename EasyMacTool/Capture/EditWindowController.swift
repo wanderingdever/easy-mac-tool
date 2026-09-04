@@ -126,9 +126,6 @@ class EditWindowController {
     private let onComplete: (NSImage?) -> Void
     private let onRecordingSelection: ((NSRect, NSScreen) -> Void)?
     private let onRequestFocusReturn: (() -> Void)?
-    /// When true (long-screenshot hotkey), the editor auto-enters the same
-    /// scroll-capture mode menu as tapping the toolbar「长截图」button.
-    private let autoStartScrollCapture: Bool
     private var activeTool: EditTool = .none
     private var beautifySubToolbarView: BeautifySubToolbar?
     private var isBeautifyActive: Bool = false
@@ -247,7 +244,6 @@ class EditWindowController {
         onRecordingSelection: ((NSRect, NSScreen) -> Void)? = nil,
         onRequestFocusReturn: (() -> Void)? = nil,
         keepsHostWindowAcrossSpaces: Bool = false,
-        autoStartScrollCapture: Bool = false,
         onComplete: @escaping (NSImage?) -> Void
     ) {
         self.captureRect = captureRect
@@ -262,7 +258,6 @@ class EditWindowController {
         self.isWindowCapture = isWindowCapture
         self.onRecordingSelection = onRecordingSelection
         self.onRequestFocusReturn = onRequestFocusReturn
-        self.autoStartScrollCapture = autoStartScrollCapture
         self.onComplete = onComplete
         self.pickedColorSwatch = Self.color(fromHex: Defaults.lastPickedColorHex)
     }
@@ -336,15 +331,6 @@ class EditWindowController {
             activateBeautify()
         }
         bringEditorToFront()
-
-        // Long-screenshot hotkey: after the editor settles, open the same
-        // scroll-capture mode menu as tapping the toolbar「长截图」button so
-        // both entry points share the identical flow.
-        if autoStartScrollCapture {
-            DispatchQueue.main.async { [weak self] in
-                self?.toggleScrollCapture()
-            }
-        }
     }
 
     private func showToolbar() {
@@ -1441,28 +1427,36 @@ class EditWindowController {
         hintWindow.present(in: selectionRect)
         scrollCaptureHintWindow = hintWindow
 
+        // 排除采集自窗：提示窗 + 编辑 host overlay（含 dim 遮罩层，ScreenCaptureKit
+        // 会把它并进每一帧 → 滚动画面带遮罩）。overlay 之下的才是要截的页面。
+        var excludedWindowIDs = [CGWindowID(max(0, hintWindow.windowNumber))]
+        if let hostWindowID = hostSelectionView?.window?.windowNumber, hostWindowID > 0 {
+            excludedWindowIDs.append(CGWindowID(hostWindowID))
+        }
         let capturer = ScrollCapturer(
             rect: captureRect,
             screen: screen,
-            excludingWindowNumbers: [CGWindowID(max(0, hintWindow.windowNumber))]
+            excludingWindowNumbers: excludedWindowIDs,
+            preSnapshot: preSnapshot
         )
         capturer.onPreviewUpdated = { [weak self] image in
             self?.updateScrollPreview(image)
         }
-        capturer.onAccessibilityUnavailable = { [weak self] in
+        // 引擎状态提示（页面已到底/正在生成长图…）走 toast 通道。
+        capturer.onStatusMessage = { [weak self] message, isError in
             guard let self else { return }
-            ToastWindow.show(message: L10n.scrollCaptureAccessibilityNeeded, on: self.screen, duration: 4)
+            ToastWindow.show(message: message, on: self.screen, duration: isError ? 4 : 2)
         }
         scrollCapturer = capturer
         installScrollCaptureKeyMonitor()
         showScrollCaptureControl()
         toolbars.forEach { $0.isHidden = true }
         // The overlay stays click-through so the user's scroll input reaches
-        // the page underneath; ScrollCapturer 监听全局滚轮/滚动条拖动事件
-        // （CGEventTap）驱动抓帧拼接。
+        // the page underneath; 引擎用 NSEvent 滚轮监听（弱先验）+ SCStream 帧
+        // 匹配拼接，不需要辅助功能权限。
         hostSelectionView?.window?.ignoresMouseEvents = true
         NSApp.deactivate()
-        // 事件驱动方案：滚动事件触发抓帧，静止不抓帧。
+        // 引擎：SCStream 连续采集，主线程按需采样，滚动停止后低占用。
         Task { await capturer.start() }
     }
 
@@ -3252,7 +3246,7 @@ final class MoveSelectionDragHandle: NSView {
 /// the selection during auto-scroll. It is its own window so it can be
 /// excluded from the ScreenCaptureKit capture — otherwise it would be baked
 /// into every stitched frame of the long screenshot.
-private final class ScrollCaptureHintWindow: NSPanel {
+final class ScrollCaptureHintWindow: NSPanel {
     private let label = NSTextField(labelWithString: "")
     private let horizontalPadding: CGFloat = 14
     private let verticalPadding: CGFloat = 8
@@ -3267,6 +3261,8 @@ private final class ScrollCaptureHintWindow: NSPanel {
             defer: false
         )
 
+        // 本 App 截图 UI 不进入任何屏幕录制/长图采集。
+        sharingType = .none
         level = .screenSaver + 3
         isOpaque = false
         backgroundColor = .clear
@@ -3335,6 +3331,8 @@ private final class ScrollCaptureControlWindow: NSPanel {
             defer: false
         )
 
+        // 本 App 截图 UI 不进入任何屏幕录制/长图采集。
+        sharingType = .none
         level = .screenSaver + 4
         isOpaque = false
         backgroundColor = .clear
@@ -3479,7 +3477,7 @@ private final class ScrollCropControlView: NSView {
 
 // MARK: - Scroll Preview Window
 
-private final class ScrollPreviewWindow: NSPanel {
+final class ScrollPreviewWindow: NSPanel {
     private let imageView = NSImageView()
     private let maxPreviewWidth: CGFloat = 120
     private let maxPreviewHeight: CGFloat = 400
@@ -3498,6 +3496,8 @@ private final class ScrollPreviewWindow: NSPanel {
             backing: .buffered,
             defer: false
         )
+        // 本 App 截图 UI 不进入任何屏幕录制/长图采集。
+        sharingType = .none
         level = .screenSaver + 3
         isOpaque = false
         backgroundColor = .clear

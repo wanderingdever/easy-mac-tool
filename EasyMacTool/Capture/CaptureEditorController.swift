@@ -2,13 +2,8 @@ import AppKit
 
 /// Hosts EasyMacTool's full `EditWindowController` in a borderless panel.
 ///
-/// Two modes:
-/// - **Fixed image** (`init(image:completion:)`): the captured image is passed
-///   as `overrideBaseImage`, so the editor operates in image-edit mode.
-/// - **Live region** (`init(rect:screen:autoStartScrollCapture:completion:)`):
-///   a transparent live editor over the given screen region (used by the
-///   long-screenshot hotkey), so the in-editor scroll-capture flow works on
-///   the live screen.
+/// Fixed image mode (`init(image:completion:)`): the captured image is passed
+/// as `overrideBaseImage`, so the editor operates in image-edit mode.
 @MainActor
 final class CaptureEditorController {
     private var panel: NSPanel?
@@ -36,26 +31,7 @@ final class CaptureEditorController {
             screen: target,
             selectionRect: selectionRect,
             overrideBaseImage: image,
-            onRecordingSelection: nil,
-            autoStartScrollCapture: false
-        )
-    }
-
-    init(
-        rect: NSRect,
-        screen: NSScreen,
-        autoStartScrollCapture: Bool,
-        completion: @escaping (NSImage?) -> Void
-    ) {
-        self.completion = completion
-        present(
-            screen: screen,
-            selectionRect: rect,
-            overrideBaseImage: nil,
-            onRecordingSelection: { rect, screen in
-                RecordingController.shared.start(rect: rect, screen: screen)
-            },
-            autoStartScrollCapture: autoStartScrollCapture
+            onRecordingSelection: nil
         )
     }
 
@@ -63,8 +39,7 @@ final class CaptureEditorController {
         screen: NSScreen,
         selectionRect: NSRect,
         overrideBaseImage: NSImage?,
-        onRecordingSelection: ((NSRect, NSScreen) -> Void)?,
-        autoStartScrollCapture: Bool
+        onRecordingSelection: ((NSRect, NSScreen) -> Void)?
     ) {
         let panel = NSPanel(
             contentRect: screen.frame,
@@ -104,7 +79,6 @@ final class CaptureEditorController {
             onRecordingSelection: onRecordingSelection,
             onRequestFocusReturn: nil,
             keepsHostWindowAcrossSpaces: false,
-            autoStartScrollCapture: autoStartScrollCapture,
             onComplete: { [weak self] finalImage in
                 guard let self else { return }
                 self.panel?.orderOut(nil)

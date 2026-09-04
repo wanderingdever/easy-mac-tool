@@ -111,29 +111,40 @@ final class CaptureCoordinator {
     private func presentLongScreenshot() {
         guard !isAnyCaptureSurfaceActive else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
+        // EAS-long-flow：长截图在选区遮罩内直接开抓（复刻 LongScreenShot 单遮罩
+        // 流程），滚动+裁剪都在 CaptureOverlayController 内部完成；结束后把裁剪
+        // 结果送进固定图编辑器标注。
         regionOverlayController = CaptureOverlayController(mode: .scroll) { [weak self] result in
             guard let self else { return }
             self.regionOverlayController = nil
-            if case .region(let rect, let screen)? = result {
-                // 打开选区上的实时编辑器并自动进入与工具栏一致的
-                // 长截图流程（模式菜单 → 提示条/任意键停止 → 裁剪 → 结果可见）。
-                self.editorController = CaptureEditorController(
-                    rect: rect,
-                    screen: screen,
-                    autoStartScrollCapture: true
-                ) { [weak self] image in
-                    guard let self else { return }
-                    self.editorController = nil
-                    if let image {
-                        Self.copyImageToClipboard(image)
-                    }
-                    frontmost?.activate(options: [])
-                }
-            } else {
+            switch result {
+            case let .longResult(image, screen):
+                self.presentEditorForLongResult(image, on: screen, restoreFocus: frontmost)
+            default:
                 frontmost?.activate(options: [])
             }
         }
         regionOverlayController?.present()
+    }
+
+    /// 长截图滚动+裁剪后的结果 → 固定图编辑器标注 → 确认复制并归还前台。
+    private func presentEditorForLongResult(
+        _ image: NSImage,
+        on screen: NSScreen,
+        restoreFocus frontmost: NSRunningApplication?
+    ) {
+        guard image.size.width > 0, image.size.height > 0 else {
+            frontmost?.activate(options: [])
+            return
+        }
+        editorController = CaptureEditorController(image: image, on: screen) { [weak self] finalImage in
+            guard let self else { return }
+            self.editorController = nil
+            if let finalImage {
+                Self.copyImageToClipboard(finalImage)
+            }
+            frontmost?.activate(options: [])
+        }
     }
 
     private static func copyImageToClipboard(_ image: NSImage) {

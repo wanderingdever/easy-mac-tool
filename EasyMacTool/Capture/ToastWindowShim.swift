@@ -68,7 +68,10 @@ nonisolated enum ToastWindow {
 
         let p = makePanel(message: message)
         panel = p
-        p.sharingType = .readOnly
+        // EAS-seam-mask: toast 是应用自己的会话内状态浮层，绝不能进入任何
+        // ScreenCaptureKit 采集（此前 .readOnly 会被长截图 SCStream 拼进帧，
+        // 在每处接缝重复成"遮罩"）。captureExcludedWindowNumbers 缓存保留作双保险。
+        p.sharingType = .none
         positionPanel(p, on: targetScreen, centerAnchor: centerAnchor)
         p.orderFrontRegardless()
 
