@@ -1,6 +1,34 @@
 import AppKit
 import Combine
 import SwiftUI
+import os
+
+/// Both triggers use the same AppKit coordinates, dead zone and sector mapping.
+struct RadialSelection {
+    let center: CGPoint
+    let drag: MiddleButtonTap.Drag?
+    private(set) var didMove = false
+
+    init(center: CGPoint, drag: MiddleButtonTap.Drag? = nil) {
+        self.drag = drag
+        self.center = drag.map { Self.appKitPoint($0.origin) } ?? center
+    }
+
+    static func appKitPoint(_ location: CGPoint) -> CGPoint {
+        CGPoint(x: location.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - location.y)
+    }
+
+    mutating func update(at location: CGPoint? = nil) -> WindowLayoutAction {
+        // Some drivers send ordinary mouse moves instead of middle drags.
+        // Use the system pointer until an actual drag sample is available.
+        let point = location ?? drag?.location.map { Self.appKitPoint($0) } ?? NSEvent.mouseLocation
+        let dx = point.x - center.x
+        let dy = point.y - center.y
+        guard hypot(dx, dy) >= 20 else { return .fullScreen }
+        didMove = true
+        return RadialSector.sector(forAngleDegrees: atan2(dy, dx) * 180 / .pi).action
+    }
+}
 
 /// Drives the Loop-style radial window-layout interaction. The menu can be
 /// summoned by either:
@@ -9,33 +37,34 @@ import SwiftUI
 /// While held, moving the mouse picks a sector (or the center for full screen);
 /// releasing applies the layout.
 ///
-/// Uses **global** event monitors so it works while the app is in the
-/// background (this is a menu bar app). The monitors stay installed while the
-/// feature is enabled but only react once a trigger is held.
+/// The event tap owns mouse gestures. AppKit only observes the modifier shortcut.
 @MainActor
 final class RadialLayoutController: ObservableObject {
     static let shared = RadialLayoutController()
+    nonisolated private static let logger = Logger(subsystem: "com.easymactool", category: "RadialLayout")
 
     /// Whether the radial overlay is currently on screen.
     @Published private(set) var isActive = false
     /// The currently highlighted layout action (nil = nothing selected).
     @Published private(set) var activeAction: WindowLayoutAction? = nil
+    @Published private(set) var monitorsInstalled = false
+    @Published private(set) var lastMiddleButtonPress: Date?
 
-    /// 呼出径向菜单的固定鼠标按键（中键）。
-    private let triggerButton = 2
-    /// 径向菜单面板尺寸：外环 56 半径拨盘 + 阴影留白。
+    private enum Trigger {
+        case middleButton
+        case keyboard
+    }
+
+    @Published private(set) var middleStatus = "等待中键事件"
+    @Published private(set) var tapReady = false
+    private var movementTimer: Timer?
+    private var enabled = false
+    private var middlePending = false
     private let panelSize = CGSize(width: 150, height: 150)
     private var keyTrigger: RadialKeyTrigger = .none
     private var monitors: [Any] = []
-    private var armed = false
-    /// 仅供全局监视器线程裸读的门控标志：armed 时（主线程写）为 true。
-    /// 监视器闭包先读此标志，未 armed 时直接 return，避免系统每个鼠标
-    /// 事件都产生一次主线程 hop（Bool 单字节写天然原子，误读窗口可忽略）。
-    private nonisolated(unsafe) var armedFlag = false
-    /// Whether the mouse left the center region during this session; a plain
-    /// press without movement must not apply any layout.
-    private var didMove = false
-    private var globalCenter: CGPoint = .zero
+    private var activeTrigger: Trigger?
+    private var selection = RadialSelection(center: .zero)
     /// 呼出时鼠标所在屏幕；径向布局作用到此屏幕（与菜单同屏）。
     private var activeScreen: NSScreen?
     private var panelFrame: CGRect = .zero
@@ -44,128 +73,128 @@ final class RadialLayoutController: ObservableObject {
 
     private init() {}
 
-    /// Installs the global monitors. Called when the feature is enabled.
-    func start(keyTrigger: RadialKeyTrigger) {
+    /// Installs the monitors for the current trigger configuration.
+    func start(keyTrigger: RadialKeyTrigger, reinstall: Bool = false) {
+        guard reinstall || !monitorsInstalled || self.keyTrigger != keyTrigger else { return }
         stop()
         self.keyTrigger = keyTrigger
+        enabled = true
         installMonitors()
+        refreshTapStatus()
     }
 
     /// Removes the monitors and any active session.
     func stop() {
+        enabled = false
+        middlePending = false
+        tapReady = false
+        HotkeyManager.shared.middleButton.configure(enabled: false)
         tearDown()
         for monitor in monitors {
             NSEvent.removeMonitor(monitor)
         }
         monitors = []
+        monitorsInstalled = false
     }
 
     /// Called by AppCoordinator before a discrete layout shortcut fires, so a
     /// held radial session doesn't also apply a stale sector on release.
     func clearActiveAction() {
-        activeAction = nil
+        tearDown()
     }
 
-    // MARK: - Monitor installation
+    func refreshTapStatus() {
+        let ready = enabled && HotkeyManager.shared.isTapHealthy && AccessibilityChecker.isTrusted
+        guard ready != tapReady else { return }
+        tapReady = ready
+        HotkeyManager.shared.middleButton.configure(enabled: ready)
+        if !ready { middlePending = false; tearDown() }
+    }
+
+    func receive(_ update: MiddleButtonTap.Update) {
+        guard enabled else { return }
+        switch update {
+        case .button(let number, let pressed):
+            let edge = pressed ? "按下" : "松开"
+            middleStatus = "按钮 \(number) \(edge)"
+            if number == 2 {
+                middlePending = pressed
+                if pressed { lastMiddleButtonPress = Date() }
+            }
+        case .show(let drag):
+            arm(.middleButton, drag: drag)
+            middleStatus = activeTrigger == .middleButton ? "按钮 2 长按中，已显示菜单" : "未显示，请检查权限或键盘触发状态"
+        case .release(let location, let ms):
+            middlePending = false
+            guard activeTrigger == .middleButton else {
+                middleStatus += " · 已松开 \(ms) ms"
+                return
+            }
+            handleMouseMove(to: RadialSelection.appKitPoint(location))
+            middleStatus = "按钮 2 松开 · \(ms) ms · " + (selection.didMove ? "已选择布局" : "未移动")
+            commit()
+        case .cancel(let reason):
+            middlePending = false
+            if activeTrigger == .middleButton { tearDown() }
+            middleStatus = reason
+        case .click(let ms):
+            middlePending = false
+            if activeTrigger == .middleButton { tearDown() }
+            middleStatus = "按钮 2 松开 · \(ms) ms · 已补发短按"
+        }
+    }
 
     private func installMonitors() {
-        let trigger = triggerButton
-        let downMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-            let button = event.buttonNumber
-            // 未 armed 且非触发键时不跳主线程（避免全局每个鼠标点击都产生 main hop）。
-            guard let self, button == trigger || self.armedFlag else { return }
-            Task { @MainActor [weak self] in
-                self?.handleMouseButtonDown(button)
-            }
+        guard !keyTrigger.isNone else { monitorsInstalled = true; return }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.handle(event) }
         }
-        let upMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .rightMouseUp, .otherMouseUp]) { [weak self] event in
-            let button = event.buttonNumber
-            // 释放处理仅在 armed 且为触发键时才有意义。
-            guard let self, self.armedFlag, button == trigger else { return }
-            Task { @MainActor [weak self] in
-                self?.handleMouseButtonUp(button)
-            }
+        let local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.handle(event)
+            return event
         }
-        let moveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { [weak self] _ in
-            // 移动事件最高频：未 armed 时直接 return，不做主线程 hop。
-            guard let self, self.armedFlag else { return }
-            let location = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                self?.handleMouseMove(to: location)
-            }
-        }
-        let flagsMonitor: Any?
-        if keyTrigger != .none {
-            flagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-                let held = UInt64(event.modifierFlags.rawValue) & ModifierBits.deviceMask
-                Task { @MainActor [weak self] in
-                    self?.handleModifiersHeld(held)
-                }
-            }
-        } else {
-            flagsMonitor = nil
-        }
-        if let downMonitor { monitors.append(downMonitor) }
-        if let upMonitor { monitors.append(upMonitor) }
-        if let moveMonitor { monitors.append(moveMonitor) }
-        if let flagsMonitor { monitors.append(flagsMonitor) }
+        monitors = [global, local].compactMap { $0 }
+        monitorsInstalled = monitors.count == 2
     }
 
-    // MARK: - Event handling
-
-    private func handleMouseButtonDown(_ button: Int) {
-        guard !armed, button == triggerButton else { return }
-        arm()
-    }
-
-    private func handleMouseButtonUp(_ button: Int) {
-        guard armed, button == triggerButton else { return }
-        commit()
-    }
-
-    /// Modifier-hold trigger: arm when the exact configured modifier set is
-    /// held, commit when it is no longer held.
-    private func handleModifiersHeld(_ held: UInt64) {
+    private func handle(_ event: NSEvent) {
+        let held = UInt64(event.modifierFlags.rawValue) & ModifierBits.deviceMask
         let target = keyTrigger.modifiersRaw
-        guard target != 0 else { return }
-        if held == target {
-            if !armed { arm() }
-        } else if armed {
-            commit()
+        if activeTrigger == .keyboard {
+            if held & target != target {
+                handleMouseMove()
+                commit()
+            }
+        } else if !middlePending, target != 0, held == target {
+            arm(.keyboard)
         }
     }
 
-    private func handleMouseMove(to location: CGPoint) {
-        guard armed, isActive else { return }
-        let dx = location.x - globalCenter.x
-        let dy = location.y - globalCenter.y
-        let distance = hypot(dx, dy)
-        let innerRadius: CGFloat = 20
-        if distance < innerRadius {
-            activeAction = .fullScreen
-        } else {
-            didMove = true
-            let degrees = atan2(dy, dx) * 180 / .pi
-            activeAction = RadialSector.sector(forAngleDegrees: degrees).action
-        }
+    private func handleMouseMove(to location: CGPoint? = nil) {
+        guard isActive else { return }
+        let action = selection.update(at: location)
+        if activeAction != action { activeAction = action }
     }
 
     /// Opens the radial menu in a small panel centered on the current mouse
     /// position, clamped to screen bounds.
-    private func arm() {
-        armed = true
-        armedFlag = true
-        didMove = false
-        activeAction = .fullScreen
-        let location = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(location) })
-            ?? nearestScreen(to: location)
-            ?? NSScreen.main else {
-            armed = false
-            armedFlag = false
+    private func arm(_ trigger: Trigger, drag: MiddleButtonTap.Drag? = nil) {
+        guard activeTrigger == nil, !HotkeyManager.shared.isRecording else { return }
+        guard AccessibilityChecker.isTrusted else {
+            if trigger == .middleButton {
+                AccessibilityChecker.request([.accessibility])
+                ToastWindow.show(message: "径向窗口布局需要辅助功能权限", duration: 3)
+            }
             return
         }
-        globalCenter = location
+        selection = RadialSelection(center: NSEvent.mouseLocation, drag: drag)
+        let location = selection.center
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(location) })
+            ?? nearestScreen(to: location)
+            ?? NSScreen.main else { return }
+        if trigger == .keyboard { HotkeyManager.shared.middleButton.setKeyboardActive(true) }
+        activeTrigger = trigger
+        activeAction = .fullScreen
         activeScreen = screen
         // 以鼠标为几何中心，夹紧在屏幕内
         let half = CGPoint(x: panelSize.width / 2, y: panelSize.height / 2)
@@ -175,18 +204,20 @@ final class RadialLayoutController: ObservableObject {
         panelFrame = CGRect(origin: origin, size: panelSize)
         setupPanel()
         present()
+        handleMouseMove()
+        let timer = Timer(timeInterval: 1 / Double(max(60, screen.maximumFramesPerSecond)), repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleMouseMove() }
+        }
+        movementTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func commit() {
-        guard isActive else {
-            armed = false
-            armedFlag = false
-            return
-        }
-        let action = didMove ? activeAction : nil
+        let action = selection.didMove ? activeAction : nil
+        let screen = activeScreen
         tearDown()
-        if let action, let screen = activeScreen {
-            _ = WindowLayoutManager.shared.apply(action, screen: screen)
+        if let action, let screen {
+            Task { _ = await WindowLayoutManager.shared.apply(action, screen: screen) }
         }
     }
 
@@ -250,8 +281,12 @@ final class RadialLayoutController: ObservableObject {
     }
 
     private func tearDown() {
-        armed = false
-        armedFlag = false
+        movementTimer?.invalidate()
+        movementTimer = nil
+        selection = RadialSelection(center: .zero)
+        if activeTrigger == .keyboard { HotkeyManager.shared.middleButton.setKeyboardActive(false) }
+        activeTrigger = nil
+        activeScreen = nil
         isActive = false
         activeAction = nil
         panel?.orderOut(nil)

@@ -1,21 +1,27 @@
+import AppKit
 import CoreGraphics
 import SwiftUI
 
 /// Window-layout settings (Aurora v2)：总开关 + 径向菜单 + 布局快捷键三张卡片。
 struct WindowLayoutSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var radial = RadialLayoutController.shared
     /// 全局录制互斥：同一时刻仅一个录制器可处于录制态。
     @State private var globalRecording = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
-            masterToggleSection
-            radialSection
-            shortcutsSection
-            Spacer(minLength: 0)
+        // 动作列表扩展为全部可绑定动作后内容变长，需与截图/录屏设置页一致地滚动。
+        ScrollView {
+            VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
+                masterToggleSection
+                radialSection
+                draggingSection
+                shortcutsSection
+                Spacer(minLength: 0)
+            }
+            .padding(DesignTokens.Settings.contentPadding)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
-        .padding(DesignTokens.Settings.contentPadding)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(DesignTokens.Aurora.pageBackground)
     }
 
@@ -49,7 +55,7 @@ struct WindowLayoutSettingsView: View {
             SettingsCard(spacing: 10) {
                 SettingsToggleRow(
                     title: "启用径向菜单",
-                    description: "按住鼠标中键并移动鼠标，选择方向后松开即可排布窗口；也可设置下方键盘快捷键呼出。",
+                    description: "短按保留中键点击。按住 180 毫秒呼出菜单，移动选择方向后松开排布窗口。",
                     isOn: $settings.windowLayoutRadialEnabled
                 )
                 SettingsRowDivider()
@@ -63,6 +69,28 @@ struct WindowLayoutSettingsView: View {
                     Spacer(minLength: 0)
                 }
                 caption("中心为全屏，四周为上下左右半屏与四角。纯点击（不移动鼠标）不会触发布局。")
+                if settings.windowLayoutEnabled && settings.windowLayoutRadialEnabled {
+                    caption(radial.tapReady ? "中键监听正常 · \(radial.middleStatus)" : "中键监听未就绪，请检查辅助功能授权。")
+                    if let press = radial.lastMiddleButtonPress {
+                        caption("最近中键按下 \(press.formatted(date: .omitted, time: .standard))")
+                    }
+                    caption("若按滚轮后未收到按钮 2，请检查 BetterMouse 或 Logi Options+ 的应用专属映射，设为标准中键。也可使用键盘触发。")
+                }
+            }
+        }
+    }
+
+    // MARK: - Drag snapping
+
+    private var draggingSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsSectionHeader(title: "拖拽吸附", systemImage: "arrow.up.left.and.arrow.down.right")
+            SettingsCard(spacing: 10) {
+                SettingsToggleRow(
+                    title: "拖动窗口到屏幕边缘时吸附",
+                    description: "把窗口拖到屏幕边缘可吸附为半屏 / 三分 / 四角，并在落位前显示目标区域预览。需要同时开启上方「启用窗口布局」；关闭后不安装全局鼠标监听（零开销）。",
+                    isOn: $settings.windowSnapEnabled
+                )
             }
         }
     }
@@ -72,33 +100,48 @@ struct WindowLayoutSettingsView: View {
     private var shortcutsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(title: "布局快捷键", systemImage: "keyboard")
-            SettingsCard(
-                spacing: 0,
-                contentInsets: EdgeInsets(
-                    top: DesignTokens.Settings.groupRowVPadding,
-                    leading: DesignTokens.Settings.groupRowHPadding,
-                    bottom: DesignTokens.Settings.groupRowVPadding,
-                    trailing: DesignTokens.Settings.groupRowHPadding
-                )
-            ) {
-                ForEach(Array(shortcutActions.enumerated()), id: \.element.rawValue) { index, action in
-                    layoutActionRow(action: action)
-                    if index < shortcutActions.count - 1 {
-                        SettingsRowDivider()
+            // 按动作类别分组渲染（半屏 / 三分屏 / 四分屏与四角 / 通用）。
+            ForEach(WindowLayoutAction.Category.allCases) { category in
+                let actions = Self.shortcutActions(in: category)
+                if !actions.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(category.title)
+                            .scaledSystemFont(DesignTokens.SettingsTypography.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 2)
+                        SettingsCard(spacing: 0, contentInsets: Self.shortcutCardInsets) {
+                            ForEach(Array(actions.enumerated()), id: \.element.rawValue) { index, action in
+                                layoutActionRow(action: action)
+                                if index < actions.count - 1 {
+                                    SettingsRowDivider()
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    /// 设置页展示的布局快捷键项（不含四角；四角仅由径向拨盘使用）。
-    private var shortcutActions: [WindowLayoutAction] {
-        [.leftHalf, .rightHalf, .topHalf, .bottomHalf, .fullScreen]
+    /// 布局快捷键卡片的内边距（所有分组共用）。
+    private static let shortcutCardInsets = EdgeInsets(
+        top: DesignTokens.Settings.groupRowVPadding,
+        leading: DesignTokens.Settings.groupRowHPadding,
+        bottom: DesignTokens.Settings.groupRowVPadding,
+        trailing: DesignTokens.Settings.groupRowHPadding
+    )
+
+    /// 设置页展示的全部布局动作（三分 / 四分 / 中间半屏 / 几乎最大化 / 居中 /
+    /// 撤销 / 恢复初始 均可单独绑定；四角同时仍可经径向拨盘使用）。
+    private static let allShortcutActions: [WindowLayoutAction] = WindowLayoutAction.allCases
+
+    private static func shortcutActions(in category: WindowLayoutAction.Category) -> [WindowLayoutAction] {
+        allShortcutActions.filter { $0.category == category }
     }
 
     private func layoutActionRow(action: WindowLayoutAction) -> some View {
         HStack(spacing: DesignTokens.Settings.formRowGap) {
-            Image(systemName: action.systemImage)
+            Image(systemName: validatedIcon(action))
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(DesignTokens.Aurora.brandGradient)
                 .frame(width: 22)
@@ -107,40 +150,31 @@ struct WindowLayoutSettingsView: View {
                 .foregroundStyle(.primary)
             Spacer(minLength: 0)
             KeyRecorderView(
-                keyCode: Binding(
-                    get: { layoutShortcut(for: action).keyCode },
-                    set: { newValue in
-                        if let i = settings.windowLayoutShortcuts.firstIndex(where: { $0.action == action }) {
-                            settings.windowLayoutShortcuts[i].keyCode = newValue
-                        } else {
-                            settings.windowLayoutShortcuts.append(LayoutShortcut(action: action, keyCode: newValue, modifiers: []))
+                shortcut: Binding(
+                    get: { settings.windowLayoutShortcuts.first { $0.action == action }?.keyCombo ?? CaptureShortcut() },
+                    set: { combo in
+                        var updated = settings.windowLayoutShortcuts.filter { $0.action != action }
+                        if !combo.isUnset {
+                            updated.append(LayoutShortcut(action: action, keyCode: combo.keyCode, modifiers: combo.modifiers))
                         }
-                    }
-                ),
-                modifiers: Binding(
-                    get: { layoutShortcut(for: action).modifiers },
-                    set: { newValue in
-                        if let i = settings.windowLayoutShortcuts.firstIndex(where: { $0.action == action }) {
-                            settings.windowLayoutShortcuts[i].modifiersRaw = newValue.rawValue
-                        } else {
-                            settings.windowLayoutShortcuts.append(LayoutShortcut(action: action, keyCode: 0, modifiers: newValue))
-                        }
+                        settings.windowLayoutShortcuts = updated
                     }
                 ),
                 validationMessage: { keyCode, modifiers in
-                    settings.layoutShortcutConflictMessage(keyCode: keyCode,
+                    settings.shortcutConflictMessage(keyCode: keyCode,
                                                            modifiers: modifiers,
-                                                           excludingAction: action)
+                                                           excludingLayoutAction: action)
                 },
                 isGlobalRecording: $globalRecording
             )
         }
     }
 
-    /// 视图求值期间只读；缺失项由 Binding setter 在用户编辑时补入。
-    private func layoutShortcut(for action: WindowLayoutAction) -> LayoutShortcut {
-        settings.windowLayoutShortcuts.first(where: { $0.action == action })
-            ?? LayoutShortcut(action: action, keyCode: 0, modifiers: [])
+    /// 校验 SF Symbol 可用性，不可用时回退占位符号（避免高版本才有的图标缺失）。
+    private func validatedIcon(_ action: WindowLayoutAction) -> String {
+        NSImage(systemSymbolName: action.systemImage, accessibilityDescription: nil) != nil
+            ? action.systemImage
+            : "rectangle.dashed"
     }
 
 }
@@ -158,6 +192,21 @@ private struct KeyTriggerRecorderView: View {
     @State private var recordingTimeout: Timer?
 
     var body: some View {
+        HStack(spacing: 6) {
+            recorderButton
+            Button {
+                trigger = .none
+            } label: {
+                Image(systemName: "arrow.counterclockwise")
+            }
+            .buttonStyle(.plain)
+            .help("恢复默认键盘触发")
+            .accessibilityLabel("恢复默认键盘触发")
+            .disabled(isGlobalRecording || trigger.isNone)
+        }
+    }
+
+    private var recorderButton: some View {
         Button {
             if isRecording {
                 stopRecording()
