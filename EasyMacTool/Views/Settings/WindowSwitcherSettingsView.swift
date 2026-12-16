@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Window-switcher settings (Aurora v2)：分组卡片布局。
 /// 顶部「多屏幕」全局卡片 + 下方「快捷键」master-detail 卡片。
@@ -13,11 +14,13 @@ struct WindowSwitcherSettingsView: View {
     /// "Publishing changes from within view updates" 警告，改由 onChange 写回。
     @State private var displayTarget: AppSettings.DisplayTarget = .active
     @State private var globalRecording = false
+    @State private var presetConflict: String?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
                 globalToggleSection
+                switcherDisplaySection
                 displayTargetSection
                 shortcutSection
             }
@@ -66,6 +69,35 @@ struct WindowSwitcherSettingsView: View {
                 Picker("展示模式", selection: $settings.switcherStyle) {
                     ForEach(AppSettings.SwitcherStyle.allCases) { style in
                         Text(style.displayName).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 360, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: - Display (global)
+
+    /// 「显示」分区：状态角标 / 大预览 / 标题省略位置（全局，方案 2.6）。
+    private var switcherDisplaySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsSectionHeader(title: "显示", systemImage: "eye")
+            SettingsCard(spacing: 10) {
+                SettingsToggleRow(
+                    title: "显示窗口状态角标",
+                    description: "在缩略图上显示 Space 编号、隐藏、全屏、最小化角标。",
+                    isOn: $settings.switcherStatusBadgesEnabled
+                )
+                SettingsToggleRow(
+                    title: "悬停显示大预览",
+                    description: "在切换器另一侧显示当前选中窗口的大预览面板。",
+                    isOn: $settings.switcherLargePreviewEnabled
+                )
+                Picker("标题省略位置", selection: $settings.switcherTitleTruncation) {
+                    ForEach(AppSettings.SwitcherTitleTruncation.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -132,9 +164,14 @@ struct WindowSwitcherSettingsView: View {
             // Toolbar with + / − buttons at the bottom, like macOS settings.
             HStack(spacing: 4) {
                 ShortcutToolbarButton(icon: "plus", accessibilityLabel: "添加快捷键") {
-                    let new = ShortcutConfig(name: nextShortcutName(),
-                                             keyCode: 0x30,
-                                             modifiers: [.maskCommand, .maskAlternate])
+                    let modifiers: CGEventFlags = [.maskCommand, .maskAlternate]
+                    let conflict = settings.shortcutConflictMessage(keyCode: 0x30, modifiers: modifiers)
+                    var new = ShortcutConfig(name: nextShortcutName(),
+                                             keyCode: KeyComboFormatter.unboundKeyCode,
+                                             modifiers: [])
+                    if conflict == nil {
+                        new.keyCombo = CaptureShortcut(keyCode: 0x30, modifiers: modifiers)
+                    }
                     settings.shortcuts.append(new)
                     selectedShortcutID = new.id
                 }
@@ -143,11 +180,45 @@ struct WindowSwitcherSettingsView: View {
                                       disabled: !canDeleteSelected) {
                     deleteSelectedShortcut()
                 }
+                if !missingPresets.isEmpty {
+                    ShortcutToolbarButton(icon: "arrow.counterclockwise",
+                                          accessibilityLabel: "补回内置快捷键",
+                                          disabled: globalRecording) {
+                        restoreMissingPresets()
+                    }
+                }
                 Spacer()
             }
             .padding(6)
         }
         .background(Color.primary.opacity(0.025))
+        .alert("无法恢复默认快捷键", isPresented: Binding(
+            get: { presetConflict != nil },
+            set: { if !$0 { presetConflict = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(presetConflict ?? "")
+        }
+    }
+
+    private var missingPresets: [ShortcutConfig] {
+        ShortcutConfig.defaults.filter { preset in
+            if preset.isDefault { return !settings.shortcuts.contains(where: \.isDefault) }
+            return !settings.shortcuts.contains(where: \.isSecondaryPreset)
+        }
+    }
+
+    private func restoreMissingPresets() {
+        let presets = missingPresets
+        for preset in presets {
+            if let message = settings.shortcutConflictMessage(keyCode: preset.keyCode, modifiers: preset.modifiers) {
+                presetConflict = "\(preset.displayString)：\(message)"
+                return
+            }
+        }
+        settings.shortcuts.append(contentsOf: presets)
+        selectedShortcutID = presets.first?.id
     }
 
     private var shortcutList: some View {
@@ -200,7 +271,7 @@ struct WindowSwitcherSettingsView: View {
                     // id 查不到（数组刚被并发修改的瞬态帧）时返回占位配置，
                     // 下一帧外层 if 会移除整个详情视图。
                     settings.shortcuts.first(where: { $0.id == selectedShortcutID })
-                        ?? ShortcutConfig(name: "", keyCode: 0, modifiers: [])
+                        ?? ShortcutConfig(name: "", keyCode: KeyComboFormatter.unboundKeyCode, modifiers: [])
                 },
                 set: { newValue in
                     if let index = settings.shortcuts.firstIndex(where: { $0.id == selectedShortcutID }),
@@ -209,6 +280,7 @@ struct WindowSwitcherSettingsView: View {
                     }
                 }
             ), isGlobalRecording: $globalRecording)
+            .id(selectedShortcutID)
         } else {
             ContentUnavailableView("未选择快捷键",
                                    systemImage: "keyboard",
@@ -311,6 +383,7 @@ private struct ShortcutToolbarButton: View {
                 .opacity(disabled ? 0.4 : 1.0)
         }
         .buttonStyle(.plain)
+        .help(accessibilityLabel)
         .accessibilityLabel(accessibilityLabel)
         .focusEffectDisabled()
         .disabled(disabled)
@@ -350,11 +423,8 @@ struct ShortcutDetailView: View {
                     }
                     SettingsRowDivider()
                     row("快捷键") {
-                        KeyRecorderView(keyCode: $shortcut.keyCode,
-                                        modifiers: Binding(
-                                            get: { shortcut.modifiers },
-                                            set: { shortcut.modifiersRaw = $0.rawValue }
-                                        ),
+                        KeyRecorderView(shortcut: $shortcut.keyCombo,
+                                        defaultShortcut: shortcut.defaultKeyCombo,
                                         validationMessage: { keyCode, modifiers in
                                             settings.shortcutConflictMessage(
                                                 keyCode: keyCode,
@@ -365,8 +435,8 @@ struct ShortcutDetailView: View {
                                         isGlobalRecording: $isGlobalRecording)
                     }
                 }
-                groupCard("预览图大小", systemImage: "photo") {
-                    Picker("大小", selection: $shortcut.previewSize) {
+                groupCard("外观", systemImage: "photo") {
+                    Picker("预览图大小", selection: $shortcut.previewSize) {
                         ForEach(AppSettings.PreviewSize.allCases) { size in
                             Text(size.displayName).tag(size)
                         }
@@ -377,22 +447,55 @@ struct ShortcutDetailView: View {
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
                         .foregroundStyle(.secondary)
                         .padding(.top, 2)
+                    SettingsRowDivider()
+                    Picker("展示模式", selection: Binding(
+                        get: { shortcut.styleOverride },
+                        set: { shortcut.styleOverride = $0 }
+                    )) {
+                        Text("跟随全局").tag(AppSettings.SwitcherStyle?.none)
+                        ForEach(AppSettings.SwitcherStyle.allCases) { style in
+                            Text(style.displayName).tag(AppSettings.SwitcherStyle?.some(style))
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 420, alignment: .leading)
+                    Text("覆盖全局展示模式。当前：\(shortcut.styleOverride?.displayName ?? "跟随全局")")
+                        .scaledSystemFont(DesignTokens.SettingsTypography.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
                 }
                 groupCard("显示窗口", systemImage: "macwindow") {
-                    Toggle("仅当前桌面窗口", isOn: $shortcut.currentSpaceOnly)
-                        .toggleStyle(.switch)
-                        .tint(DesignTokens.Aurora.controlOn)
-                        .controlSize(.small)
-                        .help("仅显示当前桌面上的窗口")
-                    Text("关闭后切换器会显示其他桌面上的窗口（跨桌面切换）。默认开启，仅显示当前桌面可见窗口。")
+                    Picker("空间范围", selection: $shortcut.spacesToShow) {
+                        ForEach(SwitcherSpacesToShow.allCases) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 360, alignment: .leading)
+                    Text("控制切换器列出哪些桌面（Space）的窗口。默认仅当前桌面可见窗口。")
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
                         .foregroundStyle(.secondary)
                         .padding(.top, 2)
                     SettingsRowDivider()
-                    Toggle("每个应用仅显示主窗口", isOn: $shortcut.showMainWindowOnly)
-                        .toggleStyle(.switch)
-                        .tint(DesignTokens.Aurora.controlOn)
-                        .controlSize(.small)
+                    Picker("应用范围", selection: $shortcut.appsToShow) {
+                        ForEach(SwitcherAppsToShow.allCases) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: 220, alignment: .leading)
+                    SettingsRowDivider()
+                    Picker("排序方式", selection: $shortcut.windowOrder) {
+                        ForEach(SwitcherWindowOrder.allCases) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: 220, alignment: .leading)
                     SettingsRowDivider()
                     Picker("屏幕范围", selection: $shortcut.screensToShow) {
                         ForEach(SwitcherScreensToShow.allCases) { option in
@@ -412,37 +515,7 @@ struct ShortcutDetailView: View {
                     .labelsHidden()
                     .frame(maxWidth: 360, alignment: .leading)
                     SettingsRowDivider()
-                    Picker("应用范围", selection: $shortcut.appsToShow) {
-                        ForEach(SwitcherAppsToShow.allCases) { option in
-                            Text(option.displayName).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 360, alignment: .leading)
-                    SettingsRowDivider()
-                    Picker("排序方式", selection: $shortcut.windowOrder) {
-                        ForEach(SwitcherWindowOrder.allCases) { option in
-                            Text(option.displayName).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 360, alignment: .leading)
-                    SettingsRowDivider()
-                    Toggle("显示最小化窗口", isOn: $shortcut.showMinimized)
-                        .toggleStyle(.switch)
-                        .tint(DesignTokens.Aurora.controlOn)
-                        .controlSize(.small)
-                        .help("在切换器中显示最小化到 Dock 的窗口（显示最后已知预览或应用图标）")
-                    SettingsRowDivider()
-                    Toggle("显示隐藏窗口", isOn: $shortcut.showHidden)
-                        .toggleStyle(.switch)
-                        .tint(DesignTokens.Aurora.controlOn)
-                        .controlSize(.small)
-                        .help("在切换器中显示被 Cmd+H 隐藏的应用的窗口（显示最后已知预览或应用图标）")
-                    SettingsRowDivider()
-                    Toggle("显示全屏窗口", isOn: $shortcut.showFullscreen)
+                    Toggle("每个应用仅显示主窗口", isOn: $shortcut.showMainWindowOnly)
                         .toggleStyle(.switch)
                         .tint(DesignTokens.Aurora.controlOn)
                         .controlSize(.small)
@@ -451,6 +524,15 @@ struct ShortcutDetailView: View {
                         .toggleStyle(.switch)
                         .tint(DesignTokens.Aurora.controlOn)
                         .controlSize(.small)
+                    SettingsRowDivider()
+                    showHowRow("最小化窗口", selection: $shortcut.minimizedWindows,
+                               help: "最小化到 Dock 的窗口如何呈现")
+                    SettingsRowDivider()
+                    showHowRow("隐藏窗口", selection: $shortcut.hiddenWindows,
+                               help: "被 Cmd+H 隐藏的应用的窗口如何呈现")
+                    SettingsRowDivider()
+                    showHowRow("全屏窗口", selection: $shortcut.fullscreenWindows,
+                               help: "全屏窗口如何呈现")
                     if !axGranted {
                         Label("显示最小化/隐藏窗口需要『辅助功能』权限，当前未授予，开关暂不生效。",
                               systemImage: "exclamationmark.triangle.fill")
@@ -458,10 +540,32 @@ struct ShortcutDetailView: View {
                             .foregroundStyle(.orange)
                             .padding(.top, 2)
                     }
-                    Text("最小化和隐藏的窗口无法实时捕获，将显示最后已知预览或应用图标和窗口标题")
+                    Text("「隐藏」= 不出现在列表；「排到末尾」= 保留但排在普通窗口之后。最小化和隐藏的窗口无法实时捕获，将显示最后已知预览或应用图标和窗口标题。")
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
                         .foregroundStyle(.secondary)
                         .padding(.top, 2)
+                }
+                groupCard("排除应用", systemImage: "nosign") {
+                    if shortcut.excludedBundleIDs.isEmpty {
+                        Text("未排除任何应用。切换器将显示所有应用（受上方范围与排序约束）。")
+                            .scaledSystemFont(DesignTokens.SettingsTypography.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(shortcut.excludedBundleIDs, id: \.self) { bundleID in
+                            excludedAppRow(bundleID)
+                            if bundleID != shortcut.excludedBundleIDs.last {
+                                SettingsRowDivider()
+                            }
+                        }
+                    }
+                    Button {
+                        addExcludedApp()
+                    } label: {
+                        Label("添加应用…", systemImage: "plus")
+                    }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                    .padding(.top, 2)
                 }
                 groupCard("释放行为", systemImage: "hand.raised") {
                     Picker("快捷键释放后", selection: $shortcut.releaseBehavior) {
@@ -510,6 +614,86 @@ struct ShortcutDetailView: View {
             content()
             Spacer(minLength: 0)
         }
+    }
+
+    /// 三态呈现方式行：标签 + 「显示 / 隐藏 / 排到末尾」分段选择。
+    private func showHowRow(_ label: String,
+                            selection: Binding<SwitcherShowHow>,
+                            help: String) -> some View {
+        HStack(alignment: .center, spacing: DesignTokens.Settings.formRowGap) {
+            Text(label)
+                .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                .foregroundStyle(.primary)
+                .frame(width: DesignTokens.Settings.formLabelWidth, alignment: .leading)
+            Picker(label, selection: selection) {
+                ForEach(SwitcherShowHow.allCases) { option in
+                    Text(option.displayName).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 260, alignment: .leading)
+            .help(help)
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// 排除名单中的单行：应用图标 + 名称 + bundleID + 移除按钮。
+    private func excludedAppRow(_ bundleID: String) -> some View {
+        let info = appInfo(for: bundleID)
+        return HStack(spacing: 8) {
+            if let icon = info.icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 20, height: 20)
+            } else {
+                Image(systemName: "app.dashed")
+                    .frame(width: 20, height: 20)
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(info.name)
+                    .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                Text(bundleID)
+                    .scaledSystemFont(11, relativeTo: .caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button {
+                shortcut.excludedBundleIDs.removeAll { $0 == bundleID }
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(.red)
+            }
+            .buttonStyle(.plain)
+            .help("从排除名单移除")
+        }
+    }
+
+    /// 解析 bundleID 对应的显示名与应用图标；应用未安装时退回 bundleID 文本。
+    private func appInfo(for bundleID: String) -> (name: String, icon: NSImage?) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return (bundleID, nil)
+        }
+        let name = FileManager.default.displayName(atPath: url.path)
+        return (name, NSWorkspace.shared.icon(forFile: url.path))
+    }
+
+    /// 打开系统原生文件选择器，把选定 .app 的 bundleID 加入排除名单。
+    private func addExcludedApp() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.prompt = "排除"
+        panel.message = "选择要从此快捷键的切换器中排除的应用"
+        guard panel.runModal() == .OK,
+              let url = panel.url,
+              let bundleID = Bundle(url: url)?.bundleIdentifier,
+              !shortcut.excludedBundleIDs.contains(bundleID) else { return }
+        shortcut.excludedBundleIDs.append(bundleID)
     }
 
     private func refreshAccessibilityStatus() {

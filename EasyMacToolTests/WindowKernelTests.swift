@@ -4,32 +4,37 @@ import Testing
 
 @Suite("Window kernels")
 struct WindowKernelTests {
-    @Test func filterShowsVisibleCurrentSpaceAndRespectsToggle() {
+    @Test func filterShowsVisibleCurrentSpaceAndRespectsSpaceScope() {
         let current = WindowFilterInput(
             isVisible: true, isMinimized: false, isHidden: false, isCurrentSpace: true
         )
         let otherSpace = WindowFilterInput(
             isVisible: true, isMinimized: false, isHidden: false, isCurrentSpace: false
         )
+        let unknownSpace = WindowFilterInput(
+            isVisible: true, isMinimized: false, isHidden: false, isCurrentSpace: nil
+        )
 
-        #expect(WindowFilterResolver.shouldShow(
-            current,
-            showMinimized: false,
-            showHidden: false,
-            currentSpaceOnly: true
-        ))
-        #expect(!WindowFilterResolver.shouldShow(
-            otherSpace,
-            showMinimized: false,
-            showHidden: false,
-            currentSpaceOnly: true
-        ))
-        #expect(WindowFilterResolver.shouldShow(
-            otherSpace,
-            showMinimized: false,
-            showHidden: false,
-            currentSpaceOnly: false
-        ))
+        #expect(WindowFilterResolver.decide(current, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .visible) == .show)
+        #expect(WindowFilterResolver.decide(otherSpace, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .visible) == .hide)
+        #expect(WindowFilterResolver.decide(otherSpace, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .all) == .show)
+        // 空间未知（nil）不参与空间过滤（方案 D5）。
+        #expect(WindowFilterResolver.decide(unknownSpace, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .visible) == .show)
+        // 仅非可见空间：当前空间窗口被隐藏。
+        #expect(WindowFilterResolver.decide(current, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .nonVisible) == .hide)
+        #expect(WindowFilterResolver.decide(otherSpace, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .nonVisible) == .show)
     }
 
     @Test func filterGivesMinimizedAndHiddenPriorityOverVisible() {
@@ -40,24 +45,41 @@ struct WindowKernelTests {
             isVisible: false, isMinimized: false, isHidden: true, isCurrentSpace: false
         )
 
-        #expect(WindowFilterResolver.shouldShow(
-            minimized,
-            showMinimized: true,
-            showHidden: false,
-            currentSpaceOnly: true
-        ))
-        #expect(!WindowFilterResolver.shouldShow(
-            minimized,
-            showMinimized: false,
-            showHidden: false,
-            currentSpaceOnly: true
-        ))
-        #expect(WindowFilterResolver.shouldShow(
-            hidden,
-            showMinimized: false,
-            showHidden: true,
-            currentSpaceOnly: true
-        ))
+        #expect(WindowFilterResolver.decide(minimized, minimizedWindows: .show,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .visible) == .show)
+        #expect(WindowFilterResolver.decide(minimized, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .visible) == .hide)
+        #expect(WindowFilterResolver.decide(hidden, minimizedWindows: .hide,
+                                            hiddenWindows: .show,
+                                            spacesToShow: .visible) == .show)
+        // 「排到末尾」三态：保留但标记降级。
+        #expect(WindowFilterResolver.decide(hidden, minimizedWindows: .hide,
+                                            hiddenWindows: .atEnd,
+                                            spacesToShow: .visible) == .showAtEnd)
+        #expect(WindowFilterResolver.decide(minimized, minimizedWindows: .atEnd,
+                                            hiddenWindows: .hide,
+                                            spacesToShow: .visible) == .showAtEnd)
+    }
+
+    @Test func filterHidesFullscreenAccordingToPolicy() {
+        let fullscreen = WindowFilterInput(
+            isVisible: true, isMinimized: false, isHidden: false,
+            isCurrentSpace: true, isFullscreen: true
+        )
+        #expect(WindowFilterResolver.decide(fullscreen, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            fullscreenWindows: .show,
+                                            spacesToShow: .visible) == .show)
+        #expect(WindowFilterResolver.decide(fullscreen, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            fullscreenWindows: .atEnd,
+                                            spacesToShow: .visible) == .showAtEnd)
+        #expect(WindowFilterResolver.decide(fullscreen, minimizedWindows: .hide,
+                                            hiddenWindows: .hide,
+                                            fullscreenWindows: .hide,
+                                            spacesToShow: .visible) == .hide)
     }
 
     @Test func orderPutsOnScreenBeforeOffScreen() {
@@ -104,6 +126,64 @@ struct WindowKernelTests {
         #expect(WindowOrderResolver.sortedIndices(
             [beta, alpha], order: .alphabetical
         ) == [1, 0])
+    }
+
+    @Test func orderDemotesAtEndWindowsToTheTail() {
+        let normal = WindowSortKey(id: 5, pid: 1, isOffScreen: false, windowRank: 9,
+                                   appRank: 9, title: "A", appName: "A")
+        let demoted = WindowSortKey(id: 1, pid: 2, isOffScreen: false, windowRank: 1,
+                                    appRank: 1, title: "B", appName: "B", isDemoted: true)
+        // 非 demoted 在前，即使其 MRU 更差（方案 D2）。
+        #expect(WindowOrderResolver.sortedIndices([demoted, normal]) == [1, 0])
+    }
+
+    @Test func orderSupportsRecentlyCreatedByWindowID() {
+        let older = WindowSortKey(id: 10, pid: 1, isOffScreen: false, windowRank: 1,
+                                  appRank: 1, title: "A", appName: "A")
+        let newer = WindowSortKey(id: 20, pid: 2, isOffScreen: false, windowRank: 1,
+                                  appRank: 1, title: "B", appName: "B")
+        #expect(WindowOrderResolver.sortedIndices([newer, older], order: .recentlyCreated) == [1, 0])
+        // 离屏排在最后。
+        let offScreen = WindowSortKey(id: 30, pid: 3, isOffScreen: true, windowRank: 0,
+                                      appRank: 0, title: "C", appName: "C")
+        #expect(WindowOrderResolver.sortedIndices([offScreen, older],
+                                                  order: .recentlyCreated) == [1, 0])
+    }
+
+    @Test func orderGroupsBySpaceNumberWithUnknownLast() {
+        let space1 = WindowSortKey(id: 1, pid: 1, isOffScreen: false, windowRank: 3,
+                                   appRank: 3, title: "A", appName: "A", spaceNumber: 1)
+        let space2 = WindowSortKey(id: 2, pid: 2, isOffScreen: false, windowRank: 1,
+                                   appRank: 1, title: "B", appName: "B", spaceNumber: 2)
+        let unknown = WindowSortKey(id: 3, pid: 3, isOffScreen: false, windowRank: 0,
+                                    appRank: 0, title: "C", appName: "C", spaceNumber: nil)
+        #expect(WindowOrderResolver.sortedIndices([unknown, space2, space1], order: .space)
+            == [2, 1, 0])
+    }
+
+    @Test func pidUnderCursorPicksFrontmostNormalWindow() {
+        let point = CGPoint(x: 100, y: 100)
+        let refs = [
+            OnScreenWindowRef(pid: 1, layer: 25, alpha: 1,
+                              bounds: CGRect(x: 0, y: 0, width: 200, height: 200)),
+            OnScreenWindowRef(pid: 2, layer: 0, alpha: 1,
+                              bounds: CGRect(x: 0, y: 0, width: 200, height: 200)),
+            OnScreenWindowRef(pid: 3, layer: 0, alpha: 1,
+                              bounds: CGRect(x: 0, y: 0, width: 200, height: 200))
+        ]
+        // 跳过 layer 25 的系统 UI，命中前→后中第一个普通窗口。
+        #expect(WindowOrderResolver.pidUnderCursor(point, frontToBack: refs) == 2)
+        // 完全透明窗口不占位。
+        let transparent = [
+            OnScreenWindowRef(pid: 5, layer: 0, alpha: 0,
+                              bounds: CGRect(x: 0, y: 0, width: 200, height: 200)),
+            OnScreenWindowRef(pid: 6, layer: 0, alpha: 1,
+                              bounds: CGRect(x: 0, y: 0, width: 200, height: 200))
+        ]
+        #expect(WindowOrderResolver.pidUnderCursor(point, frontToBack: transparent) == 6)
+        // 光标不在任何窗口内 → nil。
+        #expect(WindowOrderResolver.pidUnderCursor(CGPoint(x: 999, y: 999),
+                                                   frontToBack: refs) == nil)
     }
 
     @Test func selectionAdvancesAndWraps() {

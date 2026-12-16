@@ -43,6 +43,8 @@ struct SwitcherOverlayView: View {
                         selectionIndex: controller.selectedIndex,
                         size: controller.previewSize,
                         style: controller.switcherStyle,
+                        showStatusBadges: controller.showStatusBadges,
+                        titleTruncation: controller.titleTruncation,
                         hoverSelects: controller.mouseHoverSelects,
                         onActivate: { onActivate(index) },
                         onHoverSelect: { onSelect(index) },
@@ -123,6 +125,8 @@ private struct SwitcherThumbnailEntry: View {
     let selectionIndex: Int
     let size: AppSettings.PreviewSize
     let style: AppSettings.SwitcherStyle
+    let showStatusBadges: Bool
+    let titleTruncation: AppSettings.SwitcherTitleTruncation
     let hoverSelects: Bool
     let onActivate: () -> Void
     let onHoverSelect: () -> Void
@@ -132,6 +136,8 @@ private struct SwitcherThumbnailEntry: View {
     var body: some View {
         WindowThumbnailCell(item: item, isSelected: isSelected,
                             isHover: isHovered, size: size, style: style,
+                            showStatusBadges: showStatusBadges,
+                            titleTruncation: titleTruncation,
                             controlsOverlay: (isHovered || isSelected)
                                 ? AnyView(windowControlButtons)
                                 : nil)

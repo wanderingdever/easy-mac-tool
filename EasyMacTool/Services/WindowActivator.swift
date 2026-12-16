@@ -189,12 +189,37 @@ final class WindowActivator {
         pendingFocusActivation?.cancel()
         pendingFocusActivation = nil
 
+        if item.pid == ProcessInfo.processInfo.processIdentifier {
+            // Let the switcher panel resign key status before activating our own
+            // settings window. Do not round-trip into our own AX server.
+            pendingActivation = Task { @MainActor in
+                guard !Task.isCancelled else { return }
+                let windows = NSApp.windows.filter {
+                    !($0 is NSPanel) && (item.hasRealWindowID || $0.canBecomeMain || $0.isMiniaturized)
+                }
+                let ids = windows.map { CGWindowID(truncatingIfNeeded: $0.windowNumber) }
+                guard let index = Self.localWindowIndex(ids: ids, target: item.id, real: item.hasRealWindowID) else { return }
+                let window = windows[index]
+                if NSApp.isHidden { NSApp.unhide(nil) }
+                NSApp.activate(ignoringOtherApps: true)
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+                window.attachedSheet?.makeKey()
+            }
+            return
+        }
+
         let app = NSRunningApplication(processIdentifier: item.pid)
         let target = AXTarget(item)
 
         pendingActivation = Task { [weak self] in
             await self?.runActivation(target: target, app: app)
         }
+    }
+
+    nonisolated static func localWindowIndex(ids: [CGWindowID], target: CGWindowID, real: Bool) -> Int? {
+        if real { return ids.firstIndex(of: target) }
+        return ids.count == 1 ? 0 : nil
     }
 
     private func runActivation(target: AXTarget, app: NSRunningApplication?) async {

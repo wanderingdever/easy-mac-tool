@@ -32,6 +32,16 @@ final class WindowItem: ObservableObject, Identifiable {
     ///（0xF0000000 高位标记），WindowActivator 对此类 item 必须跳过
     /// AXWindowID 精确匹配，直接走 frame 兜底匹配，防止误操作其他窗口。
     let hasRealWindowID: Bool
+    /// 该窗口所在的 Space 集合（SkyLight）。空集 = 空间未知（见方案 D5）。
+    let spaceIDs: Set<UInt64>
+    /// 该窗口所在 Space 的显示序号（1 起）。`nil` = 不可知。
+    let spaceNumber: Int?
+    /// 该窗口是否为全屏（AX `AXFullScreen` 或 frame 与某块屏幕一致）。
+    /// 未知时为 `false`（不显示全角标，见方案 D6）。
+    let isFullscreen: Bool
+    /// 该窗口是否位于当前可见 Space。默认 `true`（不显示 Space 编号角标）。
+    /// 仅当已知位于其它 Space 时才置 `false`，据此显示「第 N 个桌面」角标。
+    let isOnCurrentSpace: Bool
     @Published var latestImage: CGImage?
 
     /// True when the underlying window is minimized or hidden (no live stream).
@@ -49,7 +59,11 @@ final class WindowItem: ObservableObject, Identifiable {
          windowState: WindowState = .visible,
          isActiveWindow: Bool = false,
          initialImage: CGImage? = nil,
-         hasRealWindowID: Bool = true) {
+         hasRealWindowID: Bool = true,
+         spaceIDs: Set<UInt64> = [],
+         spaceNumber: Int? = nil,
+         isFullscreen: Bool = false,
+         isOnCurrentSpace: Bool = true) {
         self.id = id
         self.pid = pid
         self.appName = appName
@@ -61,6 +75,10 @@ final class WindowItem: ObservableObject, Identifiable {
         self.windowState = windowState
         self.isActiveWindow = isActiveWindow
         self.hasRealWindowID = hasRealWindowID
+        self.spaceIDs = spaceIDs
+        self.spaceNumber = spaceNumber
+        self.isFullscreen = isFullscreen
+        self.isOnCurrentSpace = isOnCurrentSpace
         // 从 WindowPreviewCache 预填充：面板 present 时立即有图，避免
         // 显示 ProgressView 转圈。nil 表示缓存未命中（首次启动）。
         self.latestImage = initialImage

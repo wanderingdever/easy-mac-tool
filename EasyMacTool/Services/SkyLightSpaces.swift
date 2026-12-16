@@ -26,22 +26,47 @@ nonisolated enum SkyLightSpaces {
     /// Space IDs currently visible on any display. Empty when the private API
     /// is unavailable or the current Space cannot be read.
     static func visibleSpaceIDs() -> Set<UInt64> {
+        Set(orderedSpaceIDs(includeNonCurrent: false))
+    }
+
+    /// 各显示器上 Spaces 的顺序列表（含非当前 Space），按 display 顺序展开。
+    /// 用于把 Space ID 映射为用户可见的序号（1 起）；失败返回 `[]`。
+    static func orderedSpaceIDs() -> [UInt64] {
+        orderedSpaceIDs(includeNonCurrent: true)
+    }
+
+    private static func orderedSpaceIDs(includeNonCurrent: Bool) -> [UInt64] {
+        guard isAvailable,
+              let displaySpaces = copyManagedDisplaySpaces() else {
+            return []
+        }
+        var result: [UInt64] = []
+        for display in displaySpaces {
+            guard let spaces = display["Spaces"] as? [NSDictionary] else { continue }
+            for space in spaces {
+                guard let id = space["id64"] as? UInt64 else { continue }
+                if includeNonCurrent {
+                    result.append(id)
+                } else if let current = display["Current Space"] as? NSDictionary,
+                          let currentID = current["id64"] as? UInt64,
+                          currentID == id {
+                    result.append(id)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func copyManagedDisplaySpaces() -> [NSDictionary]? {
         guard isAvailable,
               let symbol = handle.flatMap({ dlsym($0, "CGSCopyManagedDisplaySpaces") }) else {
-            return []
+            return nil
         }
         let fn = unsafeBitCast(symbol, to: CopyManagedDisplaySpacesFn.self)
         guard let displays = fn(mainConnectionID)?.takeRetainedValue() as? [NSDictionary] else {
-            return []
+            return nil
         }
-
-        var result = Set<UInt64>()
-        for display in displays {
-            guard let current = display["Current Space"] as? NSDictionary,
-                  let id = current["id64"] as? UInt64 else { continue }
-            result.insert(id)
-        }
-        return result
+        return displays
     }
 
     /// Space IDs for each requested window, in the same order as `wids`.

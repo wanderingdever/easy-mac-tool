@@ -4,7 +4,7 @@ import os
 import ScreenCaptureKit
 
 /// Snapshots the current set of windows via ScreenCaptureKit + AX, applying a
-/// shortcut's filter settings (showMinimized / showHidden).
+/// shortcut's filter settings (minimizedWindows / hiddenWindows / spacesToShow).
 ///
 /// 窗口获取策略（按 说明.md 架构）：
 /// - visible 窗口：从 SCShareableContent 获取（有 SCWindow，可捕获预览）
@@ -54,10 +54,12 @@ final class WindowEnumerator {
         let windowIndex: Int
     }
 
-    /// AX 窗口状态：信息 + 是否最小化。
+    /// AX 窗口状态：信息 + 是否最小化 + 是否全屏。
     struct AXWindowState: Sendable {
         let info: AXWindowInfo
         let isMinimized: Bool
+        /// `kAXFullScreenAttribute`（`"AXFullScreen"`）读取结果。
+        let isFullscreen: Bool
     }
 
     /// 单个 app 的 AX 预取结果（后台线程批量获取，主线程消费）。
@@ -72,10 +74,12 @@ final class WindowEnumerator {
         preferredScreenFrame: CGRect? = nil,
         refreshFrontmost: Bool = true
     ) async -> [WindowItem] {
+        let interval = InteractionTrace.begin("WindowSnapshot")
+        defer { InteractionTrace.end("WindowSnapshot", interval) }
         // 1. 检查 AX 权限——如果没有授权，AX 调用全部静默失败，
         //    minimized/hidden 窗口将完全无法检测。
         let axTrusted = AXIsProcessTrusted()
-        Self.logger.debug("snapshot: axTrusted=\(axTrusted), showMinimized=\(filter.showMinimized) showHidden=\(filter.showHidden)")
+        Self.logger.debug("snapshot: axTrusted=\(axTrusted), minimized=\(filter.minimizedWindows.rawValue, privacy: .public) hidden=\(filter.hiddenWindows.rawValue, privacy: .public)")
         if !axTrusted {
             Self.logger.error("AX not trusted! minimized/hidden windows will not be detected. Grant Accessibility permission.")
         }
@@ -90,18 +94,21 @@ final class WindowEnumerator {
         }
 
         // 2. SCShareableContent 用于获取窗口（需要 SCWindow 来捕获预览）。
-        //    currentSpaceOnly=true（默认）：仅当前桌面（Space）可见窗口，
+        //    spacesToShow == .visible（默认）：仅当前桌面（Space）可见窗口，
         //    剔除其他桌面上的窗口——收紧默认过滤，避免切快捷键时出现
         //    「不在当前桌面」的窗口。
-        //    currentSpaceOnly=false（用户关闭）：包含其他 Space 上可见的窗口，
-        //    让切换器能列出并切到其他桌面（类 Windows Alt+Tab「跨桌面」语义）。
-        //    激活他桌窗口时 macOS 会自动切换 Space。离屏（minimized/hidden）
-        //    窗口仍由 AX 获取，SCShareableContent 不返回它们。
+        //    spacesToShow == .all / .nonVisible：需先取回全部 Space 的窗口，
+        //    再由空间过滤区分（方案 1.5(c)）——.all 让切换器能列出并切到
+        //    其他桌面（类 Windows Alt+Tab「跨桌面」语义），.nonVisible 则
+        //    只保留非当前桌面窗口。激活他桌窗口时 macOS 会自动切换 Space。
+        //    离屏（minimized/hidden）窗口仍由 AX 获取，SCShareableContent 不返回它们。
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(
                 true,
-                onScreenWindowsOnly: filter.currentSpaceOnly
+                // `.visible` 只要当前 Space 的在屏窗口；`.all` / `.nonVisible`
+                // 需先取回全部 Space 的窗口，再由空间过滤区分（方案 1.5(c)）。
+                onScreenWindowsOnly: filter.spacesToShow == .visible
             )
         } catch {
             Self.logger.error("SCShareableContent failed: \(error.localizedDescription, privacy: .public)")
@@ -124,11 +131,12 @@ final class WindowEnumerator {
         // P1-31: CGWindowList 与 SkyLight 私有 XPC 均为同步 IPC，窗口多时
         // 主线程 2-3 次 WindowServer 往返。移后台与 AX 预取同批（值类型返回）。
         let windowIDs = content.windows.map(\.windowID)
-        let (layerMap, onscreenWindowIDs, visibleSpaceIDs, windowSpaceIDs) = await Task.detached(priority: .userInitiated) {
-            let (layerMap, onscreenIDs) = Self.windowLayerAndOnscreenMaps()
+        let (layerMap, onscreenWindowIDs, frontToBack, visibleSpaceIDs, orderedSpaces, windowSpaceIDs) = await Task.detached(priority: .userInitiated) {
+            let (layerMap, onscreenIDs, frontToBack) = Self.windowLayerAndOnscreenMaps()
             let visibleSpaceIDs = SkyLightSpaces.visibleSpaceIDs()
+            let orderedSpaces = SkyLightSpaces.orderedSpaceIDs()
             let windowSpaceIDs = SkyLightSpaces.spaceIDs(forWindowIDs: windowIDs)
-            return (layerMap, onscreenIDs, visibleSpaceIDs, windowSpaceIDs)
+            return (layerMap, onscreenIDs, frontToBack, visibleSpaceIDs, orderedSpaces, windowSpaceIDs)
         }.value
         Self.logger.debug("windowLayerMap: \(layerMap.count) entries, onscreen: \(onscreenWindowIDs.count)")
 
@@ -140,12 +148,59 @@ final class WindowEnumerator {
                 : []
         }
 
+        // Space ID → 用户可见序号（1 起），供 `按空间` 排序与 Space 角标使用。
+        func spaceNumber(for ids: Set<UInt64>) -> Int? {
+            guard !orderedSpaces.isEmpty, !ids.isEmpty else { return nil }
+            for (index, spaceID) in orderedSpaces.enumerated() where ids.contains(spaceID) {
+                return index + 1
+            }
+            return nil
+        }
+
+        /// 全屏判定：frame 与某块屏幕完全一致（沿用改动前的启发式）。
+        func isFullscreenFrame(_ frame: CGRect) -> Bool {
+            NSScreen.screens.contains { $0.frame == frame }
+        }
+
+        /// 可见窗口是否位于当前可见 Space。`nil` = 空间未知（见方案 D5）。
+        func currentSpaceState(for window: SCWindow) -> Bool? {
+            if !visibleSpaceIDs.isEmpty,
+               let windowSpaces = spaceMap[window.windowID],
+               !windowSpaces.isEmpty {
+                return !windowSpaces.isDisjoint(with: visibleSpaceIDs)
+            } else if onscreenWindowIDs.contains(window.windowID) {
+                return true
+            }
+            return nil
+        }
+
+        // 光标下判定（对齐 AltTab `appsToShow == .underCursor/.appUnderCursor`）：
+        // - `mouseAppKitPoint`：NSEvent.mouseLocation 为 AppKit 屏幕坐标（左下原点），
+        //   与 SCWindow.frame 同系，用于「光标下窗口」的 frame 包含判定。
+        // - `mouseQuartzPoint`：CGWindowList 的 bounds 为 Quartz 坐标（主屏左上原点、
+        //   y 向下），翻转后用于 `pidUnderCursor`。
+        let mouseAppKitPoint: CGPoint? = {
+            guard filter.appsToShow == .underCursor else { return nil }
+            return NSEvent.mouseLocation
+        }()
+        let mouseQuartzPoint: CGPoint? = {
+            guard filter.appsToShow == .appUnderCursor else { return nil }
+            let location = NSEvent.mouseLocation
+            let mainMaxY = NSScreen.screens.first?.frame.maxY ?? 0
+            return CGPoint(x: location.x, y: mainMaxY - location.y)
+        }()
+        let pidUnderCursor = mouseQuartzPoint.flatMap {
+            WindowOrderResolver.pidUnderCursor($0, frontToBack: frontToBack)
+        }
+
         // 当前焦点 windowID（window 级）：用于精确标记 active 窗口。
         let focusedWindowID = AppUsageTracker.shared.focusedWindowID
 
         var items: [WindowItem] = []
         // 已添加的 windowID 集合，用于 AX 补充获取时去重
         var addedWindowIDs: Set<CGWindowID> = []
+        /// 被 `.atEnd` 呈现方式降级（排到末尾）的条目 id。
+        var demotedIDs: Set<CGWindowID> = []
         let runningApps = NSWorkspace.shared.runningApplications
         // 候选 app 过滤规则与主循环一致，供 AX 预取与主循环共用。
         func isCandidate(_ app: NSRunningApplication) -> Bool {
@@ -163,6 +218,8 @@ final class WindowEnumerator {
             // 会在后面的 layer 过滤中被排除，不会混入列表。
             guard app.activationPolicy != .prohibited, !bundleID.isEmpty else { return false }
             if Self.excludedBundleIDs.contains(bundleID) { return false }
+            // 用户自定义排除名单（每个快捷键独立配置，方案 1.5(a)）。
+            if filter.excludedBundleIDs.contains(bundleID) { return false }
             // 系统服务进程过滤:位于 /System/ 路径下且 activationPolicy == .accessory
             // 的进程是系统 agent(UserNotificationCenter/Spotlight/universalAccessAuthW 等)。
             // 它们的窗口是系统 UI,不应出现在切换器中——showHidden=true 时尤其会通过
@@ -184,8 +241,8 @@ final class WindowEnumerator {
         // 之前在主线程循环内逐 app 调用，运行 app 较多（或某 app AX 响应慢）
         // 时阻塞主线程，Cmd+Tab 呼出可感知卡顿。现在用 Task.detached 一次性
         // 批量获取（AX API 允许非主线程调用），主线程只做 WindowItem 构建。
-        let showMin = filter.showMinimized
-        let showHid = filter.showHidden
+        let showMin = filter.minimizedWindows != .hide
+        let showHid = filter.hiddenWindows != .hide
         // AX 预取仅在需要离屏窗口时执行：默认 showMin=false && showHid=false 时
         // 完全跳过，避免对全部候选 app 发起 isAppHidden/axWindowStates 的跨进程
         // IPC（80+ app 时数百次调用，是 Cmd+Tab 呼出延迟的主要来源）。
@@ -193,6 +250,11 @@ final class WindowEnumerator {
         // 用户极少通过切换器切到 30 名开外的 app，其离屏窗口不预取可显著
         // 减少跨进程 IPC（80+ app 时从数百次降至 ~60 次）。这些 app 的
         // visible 窗口仍由 SCShareableContent 正常枚举，仅离屏窗口缺失。
+        //
+        // 注：全屏标记与状态角标**不**额外触发预取——可见窗口的全屏状态由
+        // frame 启发式（frame == 屏幕 frame）覆盖，无需 AX；仅在已因其它原因
+        // 预取时顺带读取 AXFullScreen（+1 属性/窗口），避免为角标引入每次
+        // Cmd+Tab 的额外 IPC（方案 R1）。
         let axSnapshots: [pid_t: AXAppSnapshot]
         if axTrusted && (showMin || showHid) {
             // 用 AppUsageTracker 的 app 级 rank 排序候选 pid，取前 maxAXPrefetchCount。
@@ -206,11 +268,11 @@ final class WindowEnumerator {
                 var map: [pid_t: AXAppSnapshot] = [:]
                 for pid in prefetchPids {
                     // showHid=false 时无需 isAppHidden：主循环中 hidden 相关分支
-                    //（C2 兜底、C1 占位、.hidden 状态）均被 filter.showHidden 守卫，
+                    //（C2 兜底、C1 占位、.hidden 状态）均被 filter.hiddenWindows != .hide 守卫，
                     // axHidden=false 不影响结果。
                     let hidden = showHid ? Self.isAppHidden(pid) : false
                     var states: [AXWindowState] = []
-                    // 与原主循环的 needAX 判断一致：显示最小化 或（显示隐藏且 app 已隐藏）
+                    // 与原主循环的 needAX 判断一致：显示最小化 或（显示隐藏且 app 已隐藏）。
                     if showMin || (showHid && hidden) {
                         states = Self.axWindowStates(for: pid)
                     }
@@ -237,6 +299,16 @@ final class WindowEnumerator {
             }
             return ids
         }()
+        // windowID → AXWindowState 索引：可见窗口据此读取全屏标记（方案 2.1 / D6）。
+        // 未预取（app 不在 MRU 前 30）或 AX 不支持时查不到 → 退回 frame 启发式。
+        var axStateByWindowID: [CGWindowID: AXWindowState] = [:]
+        for snapshot in axSnapshots.values {
+            for state in snapshot.states {
+                if let wid = state.info.windowID, axStateByWindowID[wid] == nil {
+                    axStateByWindowID[wid] = state
+                }
+            }
+        }
         // MRU 清理也只在初始快照执行：live refresh 已 debounce 到 250ms，
         // 不必每次再触发一次全量 CGWindowList 查询。
         if refreshFrontmost {
@@ -286,6 +358,7 @@ final class WindowEnumerator {
             let largeWindows = visibleWindows.filter {
                 $0.frame.width >= 400 && $0.frame.height >= 300
             }
+            var demotedVisibleIDs: Set<CGWindowID> = []
             let validVisibleWindows = visibleWindows.filter { window in
                 guard window.frame.width >= 80 && window.frame.height >= 80 else { return false }
                 // 信号 1：层级超出 [0, 8]（normal/floating/modalPanel）是弹出层
@@ -294,38 +367,30 @@ final class WindowEnumerator {
                     Self.logger.debug("  filtered out by layer=\(layer, privacy: .public): title=\(window.title ?? "nil", privacy: .public)")
                     return false
                 }
-                // CGWindowList's on-screen set is the closest public-API proxy
-                // for "currently visible on this Space". ScreenCaptureKit's
-                // onScreenWindowsOnly is not guaranteed to mean the same thing.
-                let isCurrentSpace: Bool
-                if !visibleSpaceIDs.isEmpty,
-                   let windowSpaces = spaceMap[window.windowID],
-                   !windowSpaces.isEmpty {
-                    isCurrentSpace = windowSpaces
-                        .intersection(visibleSpaceIDs)
-                        .isEmpty == false
-                } else {
-                    isCurrentSpace = onscreenWindowIDs.contains(window.windowID)
-                }
-                let filterInput = WindowFilterInput(
-                    isVisible: true,
-                    isMinimized: false,
-                    isHidden: false,
-                    isCurrentSpace: isCurrentSpace
+                // 空间判定（方案 D5）：优先用 SkyLight 的 Space 成员关系；无 Space
+                // 记录时退回 CGWindowList 在屏集合；两者都无信号时视为「空间未知」
+                //（nil）→ 不参与空间过滤，避免 SkyLight 失效时列表被清空。
+                let isCurrentSpace = currentSpaceState(for: window)
+                // 全屏判定：优先 AX `AXFullScreen`（已预取），缺失时退回 frame 启发式。
+                let isFullscreenWindow = axStateByWindowID[window.windowID]?.isFullscreen
+                    ?? isFullscreenFrame(window.frame)
+                let decision = WindowFilterResolver.decide(
+                    WindowFilterInput(isVisible: true,
+                                      isMinimized: false,
+                                      isHidden: false,
+                                      isCurrentSpace: isCurrentSpace,
+                                      isFullscreen: isFullscreenWindow),
+                    minimizedWindows: filter.minimizedWindows,
+                    hiddenWindows: filter.hiddenWindows,
+                    fullscreenWindows: filter.fullscreenWindows,
+                    spacesToShow: filter.spacesToShow
                 )
-                if !WindowFilterResolver.shouldShow(
-                    filterInput,
-                    showMinimized: filter.showMinimized,
-                    showHidden: filter.showHidden,
-                    currentSpaceOnly: filter.currentSpaceOnly
-                ) {
-                    Self.logger.debug("  filtered out by visible-space policy: title=\(window.title ?? "nil", privacy: .public)")
+                if decision == .hide {
+                    Self.logger.debug("  filtered out by visibility policy: title=\(window.title ?? "nil", privacy: .public)")
                     return false
                 }
-                if !filter.showFullscreen,
-                   NSScreen.screens.contains(where: { $0.frame == window.frame }) {
-                    Self.logger.debug("  filtered out as fullscreen: title=\(window.title ?? "nil", privacy: .public)")
-                    return false
+                if decision == .showAtEnd {
+                    demotedVisibleIDs.insert(window.windowID)
                 }
                 let windowArea = window.frame.width * window.frame.height
                 // 比 window 更大的同 app 窗口（等大的不算，避免两个主窗口互判）
@@ -361,6 +426,7 @@ final class WindowEnumerator {
                 let windowAppName = window.owningApplication?.applicationName ?? appName
                 let cachedImage = WindowPreviewCache.shared.image(for: window.windowID, pid: pid)
                 let isFocusedWindow = (focusedWindowID == window.windowID)
+                let windowSpaceIDs = spaceMap[window.windowID] ?? []
                 items.append(WindowItem(
                     id: window.windowID,
                     pid: pid,
@@ -372,10 +438,17 @@ final class WindowEnumerator {
                     scWindow: window,
                     windowState: .visible,
                     isActiveWindow: isFocusedWindow,
-                    initialImage: cachedImage
+                    initialImage: cachedImage,
+                    spaceIDs: windowSpaceIDs,
+                    spaceNumber: spaceNumber(for: windowSpaceIDs),
+                    isFullscreen: axStateByWindowID[window.windowID]?.isFullscreen
+                        ?? isFullscreenFrame(window.frame),
+                    isOnCurrentSpace: currentSpaceState(for: window) ?? true
                 ))
                 addedWindowIDs.insert(window.windowID)
             }
+            // `.atEnd` 降级的可见窗口登记到全局降级集合（供排序键使用）。
+            demotedIDs.formUnion(demotedVisibleIDs)
 
             // Step 2: 通过 AX 获取离屏窗口（minimized / hidden）
             // SCShareableContent 不返回 minimized 窗口，hidden app 的窗口也可能不返回。
@@ -393,15 +466,15 @@ final class WindowEnumerator {
 
                 // 判断窗口状态：优先按窗口自身的 isMinimized 分类，
                 // 再判断 app 级 hidden。这样隐藏 app 内的最小化窗口仍归为
-                // .minimized（受 showMinimized 控制），而非被强制归为
-                // .hidden（受 showHidden 控制）——用户开了"显示最小化窗口"
+                // .minimized（受 minimizedWindows 控制），而非被强制归为
+                // .hidden（受 hiddenWindows 控制）——用户开了"显示最小化窗口"
                 // 但未开"显示隐藏窗口"时能看到隐藏 app 内的最小化窗口。
                 let windowState: WindowState
                 if state.isMinimized {
                     windowState = .minimized
                 } else if axHidden {
                     windowState = .hidden
-                } else if filter.showHidden,
+                } else if filter.hiddenWindows != .hide,
                           let wid = info.windowID,
                           !addedWindowIDs.contains(wid),
                           !onscreenWindowIDs.contains(wid) {
@@ -428,22 +501,8 @@ final class WindowEnumerator {
                     continue
                 }
 
-                // 根据开关过滤
-                let filterInput = WindowFilterInput(
-                    isVisible: false,
-                    isMinimized: state.isMinimized,
-                    isHidden: axHidden,
-                    isCurrentSpace: false
-                )
-                guard WindowFilterResolver.shouldShow(
-                    filterInput,
-                    showMinimized: filter.showMinimized,
-                    showHidden: filter.showHidden,
-                    currentSpaceOnly: filter.currentSpaceOnly
-                ) else { continue }
-
                 let title = info.title.isEmpty ? appName : info.title
-                // 如果有 windowID 用 windowID，否则用 pid + title + frame 哈希生成降级 ID
+                // 如果有 windowID 用 windowID，否则用 pid + title + windowIndex 哈希生成降级 ID
                 let itemID: CGWindowID
                 if let wid = info.windowID {
                     itemID = wid
@@ -459,6 +518,23 @@ final class WindowEnumerator {
                         windowIndex: info.windowIndex
                     )
                 }
+
+                // 根据呈现方式过滤。离屏窗口空间未知（isCurrentSpace: nil，不参与
+                // 空间过滤，见方案 D5）；用已解析的 windowState 反推 isMinimized /
+                // isHidden，保证 C2 兜底归为 .hidden 的窗口也受 hiddenWindows 控制。
+                let decision = WindowFilterResolver.decide(
+                    WindowFilterInput(isVisible: false,
+                                      isMinimized: windowState == .minimized,
+                                      isHidden: windowState == .hidden,
+                                      isCurrentSpace: nil),
+                    minimizedWindows: filter.minimizedWindows,
+                    hiddenWindows: filter.hiddenWindows,
+                    fullscreenWindows: filter.fullscreenWindows,
+                    spacesToShow: filter.spacesToShow
+                )
+                guard decision != .hide else { continue }
+                if decision == .showAtEnd { demotedIDs.insert(itemID) }
+
                 items.append(WindowItem(
                     id: itemID,
                     pid: pid,
@@ -471,7 +547,11 @@ final class WindowEnumerator {
                     windowState: windowState,
                     isActiveWindow: false,
                     initialImage: nil,
-                    hasRealWindowID: info.windowID != nil
+                    hasRealWindowID: info.windowID != nil,
+                    spaceIDs: [],
+                    spaceNumber: nil,
+                    isFullscreen: state.isFullscreen,
+                    isOnCurrentSpace: true
                 ))
                 if let wid = info.windowID {
                     addedWindowIDs.insert(wid)
@@ -482,9 +562,9 @@ final class WindowEnumerator {
             // C1: 隐藏 app 但 AX 枚举不到任何窗口（kAXWindowsAttribute 失败/空，
             // 部分 app 隐藏时从 AX 树移除窗口）时，生成 app 级占位条目（显示
             // 应用图标），保证用户仍能看到该 app 并切换过去（unhide + activate）。
-            // 仅当 showHidden 开启、app 确为 hidden、且该 app 无任何条目时兜底，
+            // 仅当 hiddenWindows != .hide、app 确为 hidden、且该 app 无任何条目时兜底，
             // 避免与正常条目重复。
-            if filter.showHidden, filter.showWindowless, axHidden, !hasVisibleItem {
+            if filter.hiddenWindows != .hide, filter.showWindowless, axHidden, !hasVisibleItem {
                 var hasher = Hasher()
                 hasher.combine(pid)
                 let placeholderID = 0xF0000000
@@ -509,7 +589,7 @@ final class WindowEnumerator {
 
         Self.logger.debug("snapshot total items: \(items.count)")
 
-        // 应用范围过滤：仅活跃/非活跃应用。
+        // 应用范围过滤：仅活跃/非活跃，或光标下的窗口/应用（方案 1.5(b)）。
         if filter.appsToShow != .all {
             let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
             items = items.filter { item in
@@ -517,6 +597,15 @@ final class WindowEnumerator {
                 case .all: return true
                 case .active: return item.pid == frontmostPID
                 case .nonActive: return item.pid != frontmostPID
+                case .underCursor:
+                    // 仅保留光标所在的可见窗口（frame 包含光标）。
+                    guard !item.isOffScreen, item.frame != .zero,
+                          let point = mouseAppKitPoint else { return false }
+                    return item.frame.contains(point)
+                case .appUnderCursor:
+                    // 仅保留光标所在窗口所属应用的窗口。
+                    guard let pid = pidUnderCursor else { return false }
+                    return item.pid == pid
                 }
             }
         }
@@ -539,7 +628,9 @@ final class WindowEnumerator {
                 windowRank: AppUsageTracker.shared.rank(ofWindow: item.id),
                 appRank: AppUsageTracker.shared.rank(of: item.pid),
                 title: item.title,
-                appName: item.appName
+                appName: item.appName,
+                isDemoted: demotedIDs.contains(item.id),
+                spaceNumber: item.spaceNumber
             )
         }
         let sortedIndices = WindowOrderResolver.sortedIndices(
@@ -574,34 +665,58 @@ final class WindowEnumerator {
 
     // MARK: - CGWindowList helpers
 
-    /// 一次 CGWindowList 查询同时构建 layerMap（windowID→层级）与 onscreenIDs
-    /// （屏幕上可见的 windowID 集合）。合并原来两次 .optionOnScreenOnly +
-    /// .optionAll 调用，减少跨进程 IPC。
+    /// 一次 CGWindowList 查询同时构建 layerMap（windowID→层级）、onscreenIDs
+    /// （屏幕上可见的 windowID 集合）与 frontToBack（前→后有序窗口条目，供
+    /// 「光标下」判定）。合并原来两次 .optionOnScreenOnly + .optionAll 调用，
+    /// 减少跨进程 IPC。
     /// 调用方保留 layer [0, 8]：0 = 普通文档窗口，3 = 浮动面板（设置/工具面板），
     /// 8 = 模态面板（设置/对话框）——与 Mission Control 可见范围一致；
     /// ≥19 为 utility/dock/menubar/status/popup 层，被过滤。
     /// P1-31: 纯 CGWindowList 解析（无实例状态），标 nonisolated static 供
     /// Task.detached 后台执行，避免同步 IPC 阻塞主线程。
-    nonisolated private static func windowLayerAndOnscreenMaps() -> (layerMap: [CGWindowID: Int], onscreenIDs: Set<CGWindowID>) {
+    nonisolated private static func windowLayerAndOnscreenMaps() -> (
+        layerMap: [CGWindowID: Int],
+        onscreenIDs: Set<CGWindowID>,
+        frontToBack: [OnScreenWindowRef]
+    ) {
         guard let array = CGWindowListCopyWindowInfo(
             [.optionAll, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
-            return ([:], [])
+            return ([:], [], [])
         }
         var layerMap: [CGWindowID: Int] = [:]
         var onscreenIDs: Set<CGWindowID> = []
+        var frontToBack: [OnScreenWindowRef] = []
         for info in array {
             guard let windowNumber = info[kCGWindowNumber as String] as? Int else { continue }
             let id = CGWindowID(windowNumber)
-            if let layer = info[kCGWindowLayer as String] as? Int {
+            let layer = info[kCGWindowLayer as String] as? Int
+            if let layer {
                 layerMap[id] = layer
             }
-            if (info[kCGWindowIsOnscreen as String] as? Bool) == true {
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) == true
+            if isOnscreen {
                 onscreenIDs.insert(id)
             }
+            // 只把在屏窗口计入 frontToBack：CGWindowList 顺序即前→后，
+            // 光标下判定只需在屏幕上真实占位的窗口。
+            // bounds 为 Quartz 坐标（主屏左上原点、y 向下）的字典值。
+            if isOnscreen,
+               let layer,
+               let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+               let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+               let pidNumber = info[kCGWindowOwnerPID as String] as? Int,
+               let alpha = info[kCGWindowAlpha as String] as? Double {
+                frontToBack.append(OnScreenWindowRef(
+                    pid: pid_t(pidNumber),
+                    layer: layer,
+                    alpha: alpha,
+                    bounds: bounds
+                ))
+            }
         }
-        return (layerMap, onscreenIDs)
+        return (layerMap, onscreenIDs, frontToBack)
     }
 
     // MARK: - AX helpers
@@ -638,7 +753,11 @@ final class WindowEnumerator {
             if minResult != .success {
                 Self.logger.debug("axWindowStates: kAXMinimizedAttribute query failed, error=\(minResult.rawValue)")
             }
-            result.append(AXWindowState(info: info, isMinimized: isMinimized))
+            // 全屏状态：kAXFullScreenAttribute 未导出常量，用字面量 "AXFullScreen"。
+            var fsRef: CFTypeRef?
+            let fsResult = AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &fsRef)
+            let isFullscreen = (fsResult == .success) && ((fsRef as? NSNumber)?.boolValue == true)
+            result.append(AXWindowState(info: info, isMinimized: isMinimized, isFullscreen: isFullscreen))
         }
         return result
     }

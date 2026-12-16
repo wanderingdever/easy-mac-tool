@@ -2,7 +2,7 @@ import AppKit
 
 /// A borderless, click-through-friendly floating panel used to host the switcher				
 /// overlay. Sits above nearly all other windows and joins all Spaces.
-final class OverlayPanel: NSPanel {
+class OverlayPanel: NSPanel {
     init() {
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 800, height: 200),

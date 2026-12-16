@@ -16,6 +16,10 @@ struct WindowThumbnailCell: View {
     let isHover: Bool
     let size: AppSettings.PreviewSize
     let style: AppSettings.SwitcherStyle
+    /// 是否显示状态角标（Space 编号 / 隐藏 / 全屏 / 最小化）。
+    var showStatusBadges: Bool = true
+    /// 标题省略位置。
+    var titleTruncation: AppSettings.SwitcherTitleTruncation = .end
     /// Optional focus controls rendered at the title row's trailing edge.
     var controlsOverlay: AnyView? = nil
 
@@ -54,6 +58,7 @@ struct WindowThumbnailCell: View {
                 Text(item.title)
                     .scaledSystemFont(13, weight: .medium)
                     .lineLimit(1)
+                    .truncationMode(truncationMode)
                     .foregroundStyle(.primary)
             }
             .padding(.trailing, controlsOverlay != nil ? 62 : 0)
@@ -65,7 +70,7 @@ struct WindowThumbnailCell: View {
             thumbnail
                 .frame(width: thumbnailSize.width, height: thumbnailSize.height)
                 .overlay(alignment: .bottomTrailing) {
-                    if item.isOffScreen { stateBadge }
+                    stateBadgeRow
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
@@ -123,6 +128,15 @@ struct WindowThumbnailCell: View {
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
+    /// 标题省略位置对应的 SwiftUI 截断模式。
+    private var truncationMode: Text.TruncationMode {
+        switch titleTruncation {
+        case .start: return .head
+        case .middle: return .middle
+        case .end: return .tail
+        }
+    }
+
     private var accessibilityValue: String {
         var values: [String] = []
         switch item.windowState {
@@ -130,6 +144,8 @@ struct WindowThumbnailCell: View {
         case .minimized: values.append("已最小化")
         case .hidden: values.append("已隐藏")
         }
+        if item.isFullscreen { values.append("全屏") }
+        if let n = item.spaceNumber, !item.isOnCurrentSpace { values.append("第 \(n) 个桌面") }
         if item.isActiveWindow { values.append("当前窗口") }
         if isSelected { values.append("已选择") }
         return values.joined(separator: "，")
@@ -212,23 +228,39 @@ struct WindowThumbnailCell: View {
         .frame(width: thumbnailSize.width, height: thumbnailSize.height)
     }
 
-    /// 状态角标：minimized/hidden 窗口显示对应 SF Symbol，让用户一眼区分窗口状态。
-    /// visible 窗口和 placeholder 不显示角标。
-    /// 设计稿：22×22 圆形徽标，位于缩略图右下角 (right:8, bottom:8)，内部图标 13×13。
+    /// 状态角标行：右下角横向排列（最多 3 个）。整行受全局开关控制。
+    /// 角标种类（对齐 AltTab `StatusIconsView`）：
+    /// - 其它 Space 编号：`spaceNumber != nil && !isOnCurrentSpace`
+    /// - 隐藏：`windowState == .hidden`
+    /// - 全屏：`isFullscreen`
+    /// - 最小化：`windowState == .minimized`
     @ViewBuilder
-    private var stateBadge: some View {
-        switch item.windowState {
-        case .visible:
-            EmptyView()
-        case .minimized:
-            stateBadgeContent(systemName: "minus.rectangle.fill")
-        case .hidden:
-            stateBadgeContent(systemName: "eye.slash.fill")
+    private var stateBadgeRow: some View {
+        if showStatusBadges {
+            let badges = badgeSymbols
+            if !badges.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(badges, id: \.self) { name in
+                        stateBadgeContent(systemName: name)
+                    }
+                }
+                .padding(8)
+            }
         }
     }
 
-    /// 共用的徽标视图：13pt 图标 + 4.5pt padding → 22pt 圆形，背景半透明材质 + 细边框。
-    @ViewBuilder
+    private var badgeSymbols: [String] {
+        var symbols: [String] = []
+        if let n = item.spaceNumber, n >= 1, n <= 50, !item.isOnCurrentSpace {
+            symbols.append("\(n).circle")
+        }
+        if item.windowState == .hidden { symbols.append("eye.slash.fill") }
+        if item.isFullscreen { symbols.append("arrow.up.left.and.arrow.down.right") }
+        if item.windowState == .minimized { symbols.append("minus.rectangle.fill") }
+        return symbols
+    }
+
+    /// 共用的徽标视图：13pt 图标 → 22pt 圆形，背景半透明材质 + 细边框。
     private func stateBadgeContent(systemName: String) -> some View {
         Image(systemName: systemName)
             .font(.system(size: 13))
@@ -238,6 +270,5 @@ struct WindowThumbnailCell: View {
             .overlay(
                 Circle().stroke(Color.primary.opacity(0.12), lineWidth: 1)
             )
-            .padding(8)
     }
 }

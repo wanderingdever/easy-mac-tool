@@ -16,12 +16,25 @@ final class OverlayPanelController: ObservableObject {
     @Published var previewSize: AppSettings.PreviewSize = .small
     @Published var mouseHoverSelects = false
     @Published var switcherStyle: AppSettings.SwitcherStyle = .thumbnails
+    /// 缩略图状态角标总开关（Space 编号 / 隐藏 / 全屏 / 最小化）。
+    @Published var showStatusBadges = true
+    /// 标题省略位置。
+    @Published var titleTruncation: AppSettings.SwitcherTitleTruncation = .end
+    /// 是否显示大预览面板（悬停/选中窗口时跟随）。
+    @Published var previewEnabled = false
     /// Which screen the panel appears on (set per presentation from
     /// AppSettings.displayTarget).
     private var displayTarget: AppSettings.DisplayTarget = .active
 
     private let panel = OverlayPanel()
     private var hostingController: NSHostingController<SwitcherOverlayView>?
+    /// 大预览面板：仅承载图片，`ignoresMouseEvents` 避免吞掉切换器附近的点击。
+    private let previewPanel: SwitcherPreviewPanel = {
+        let panel = SwitcherPreviewPanel()
+        panel.ignoresMouseEvents = true
+        return panel
+    }()
+    private var previewHosting: NSHostingController<SwitcherPreviewView>?
     // 点击面板外部关闭切换器——否则切换器会常驻遮挡其他窗口。
     private var globalMonitor: Any?
     /// 切换器打开时检测 AX 权限是否被撤销。AX 失效后 CGEventTap 被系统禁用，
@@ -56,13 +69,21 @@ final class OverlayPanelController: ObservableObject {
                  previewSize: AppSettings.PreviewSize,
                  displayTarget: AppSettings.DisplayTarget,
                  mouseHoverSelects: Bool,
-                 switcherStyle: AppSettings.SwitcherStyle) {
+                 switcherStyle: AppSettings.SwitcherStyle,
+                 showStatusBadges: Bool,
+                 titleTruncation: AppSettings.SwitcherTitleTruncation,
+                 previewEnabled: Bool) {
+        let interval = InteractionTrace.begin("SwitcherPresent")
+        defer { InteractionTrace.end("SwitcherPresent", interval) }
         allItems = items
         self.items = items
         self.mouseHoverSelects = mouseHoverSelects
         self.switcherStyle = switcherStyle
         self.previewSize = previewSize
         self.displayTarget = displayTarget
+        self.showStatusBadges = showStatusBadges
+        self.titleTruncation = titleTruncation
+        self.previewEnabled = previewEnabled
         // isSwitcherOpen 现在是计算属性，直接反映 panel.isVisible，
         // 无需手动设置。orderFrontRegardless 后自动变为 true。
 
@@ -108,6 +129,7 @@ final class OverlayPanelController: ObservableObject {
         panel.makeKey()
         installDismissMonitor()
         startAXWatchTimer()
+        updatePreviewPanel()
     }
 
     func dismiss() {
@@ -118,6 +140,7 @@ final class OverlayPanelController: ObservableObject {
         axWatchTimer?.invalidate()
         axWatchTimer = nil
         panel.orderOut(nil)
+        previewPanel.orderOut(nil)
         // isSwitcherOpen 现在是计算属性，orderOut 后自动变为 false。
         HotkeyManager.shared.syncSwitcherVisibility()
         HotkeyManager.shared.resetActiveShortcut()
@@ -250,9 +273,52 @@ final class OverlayPanelController: ObservableObject {
     }
 
     /// Notifies AppCoordinator that the selected window changed, so the live
-    /// stream can switch to the newly selected window.
+    /// stream can switch to the newly selected window. Also refreshes the
+    /// large preview panel to follow the current selection.
     private func notifySelectionChanged() {
         onSelectChanged?(selectedItem)
+        updatePreviewPanel()
+    }
+
+    // MARK: - Large preview panel
+
+    /// 把当前选中窗口的预览推给大预览面板；无选中项或功能关闭时隐藏面板。
+    private func updatePreviewPanel() {
+        guard previewEnabled, let item = selectedItem else {
+            previewPanel.orderOut(nil)
+            return
+        }
+        if let hosting = previewHosting {
+            hosting.rootView = SwitcherPreviewView(item: item,
+                                                  showStatusBadges: showStatusBadges)
+        } else {
+            let hosting = NSHostingController(
+                rootView: SwitcherPreviewView(item: item,
+                                              showStatusBadges: showStatusBadges)
+            )
+            hosting.view.wantsLayer = true
+            hosting.view.layer?.isOpaque = false
+            hosting.view.layer?.backgroundColor = nil
+            hosting.view.layer?.cornerRadius = 18
+            hosting.view.layer?.masksToBounds = true
+            previewPanel.contentViewController = hosting
+            previewHosting = hosting
+        }
+        positionPreviewPanel()
+        previewPanel.orderFrontRegardless()
+    }
+
+    /// 大预览位置：与切换器面板同屏，放在屏幕中部偏上（切换器居中，
+    /// 二者纵向错开避免遮挡），水平居中。屏幕不足以容纳时按比例缩小。
+    private func positionPreviewPanel() {
+        guard let screen = selectScreen() else { return }
+        let screenRect = screen.visibleFrame
+        let box = min(640, screenRect.width * 0.6, screenRect.height * 0.45)
+        let margin: CGFloat = 48
+        let origin = CGPoint(x: screenRect.midX - box / 2,
+                             y: screenRect.maxY - box - margin)
+        previewPanel.setFrame(NSRect(origin: origin, size: NSSize(width: box, height: box)),
+                              display: true)
     }
 
     // MARK: - Private
