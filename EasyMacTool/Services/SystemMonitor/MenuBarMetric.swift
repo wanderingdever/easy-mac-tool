@@ -1,7 +1,7 @@
 import Foundation
 
 /// A live reading that can be pinned next to the menu bar icon.
-enum MenuBarMetric: String, CaseIterable, Identifiable, Hashable {
+enum MenuBarMetric: String, CaseIterable, Identifiable, Hashable, Codable {
     case cpu
     case cpuTemperature
     case gpu
@@ -75,6 +75,16 @@ enum MenuBarMetric: String, CaseIterable, Identifiable, Hashable {
             result.append(metric)
         }
         return result
+    }
+
+    static func moving(_ source: MenuBarMetric, to target: MenuBarMetric, in order: [String]) -> [String]? {
+        var metrics = ordered(using: order)
+        guard let from = metrics.firstIndex(of: source),
+              let to = metrics.firstIndex(of: target),
+              from != to else { return nil }
+        metrics.remove(at: from)
+        metrics.insert(source, at: to)
+        return metrics.map(\.rawValue)
     }
 }
 

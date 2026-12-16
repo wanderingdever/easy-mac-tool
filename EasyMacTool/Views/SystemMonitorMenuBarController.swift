@@ -83,6 +83,8 @@ final class SystemMonitorMenuBarController {
     }
 
     private func render() {
+        let interval = InteractionTrace.begin("MonitorRender")
+        defer { InteractionTrace.end("MonitorRender", interval) }
         guard let button = statusItem?.button, !shownMetrics.isEmpty else { return }
         let unit = TemperatureUnit(rawValue: AppSettings.shared.temperatureUnit) ?? .celsius
         let title = MenuBarMetricsRenderer.attributed(for: SystemMonitor.shared.snapshot,

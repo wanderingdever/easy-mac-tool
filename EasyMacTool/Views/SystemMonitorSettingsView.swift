@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 /// 系统监控设置页（Aurora v2）：总开关 + 采样配置 + 菜单栏指标编排 + 面板可见性。
 struct SystemMonitorSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
+    @State private var metricDropTarget: MenuBarMetric?
 
     var body: some View {
         ScrollView {
@@ -127,6 +128,13 @@ struct SystemMonitorSettingsView: View {
 
     private func metricRow(metric: MenuBarMetric) -> some View {
         HStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.secondary)
+                .padding(4)
+                .contentShape(Rectangle())
+                .draggable(MenuBarMetricDrag(metric: metric))
+                .help("拖动以调整\(metric.title)的顺序")
+                .accessibilityLabel("拖动\(metric.title)")
             Image(systemName: metric.symbolName)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -143,6 +151,23 @@ struct SystemMonitorSettingsView: View {
                 .controlSize(.small)
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .background(metricDropTarget == metric ? Color.accentColor.opacity(0.12) : .clear)
+        .dropDestination(for: MenuBarMetricDrag.self) { items, _ in
+            metricDropTarget = nil
+            guard let source = items.first?.metric,
+                  orderedMetrics.contains(source),
+                  let order = MenuBarMetric.moving(source, to: metric, in: settings.menuBarMetricOrder)
+            else { return false }
+            settings.menuBarMetricOrder = order
+            return true
+        } isTargeted: { targeted in
+            if targeted {
+                metricDropTarget = metric
+            } else if metricDropTarget == metric {
+                metricDropTarget = nil
+            }
+        }
     }
 
     private func metricIsOn(_ metric: MenuBarMetric) -> Binding<Bool> {
@@ -150,10 +175,6 @@ struct SystemMonitorSettingsView: View {
             get: { settings.menuBarMetrics[metric.settingsKey] ?? false },
             set: { newValue in
                 settings.menuBarMetrics[metric.settingsKey] = newValue
-                if newValue,
-                   !settings.menuBarMetricOrder.contains(metric.rawValue) {
-                    settings.menuBarMetricOrder.append(metric.rawValue)
-                }
             }
         )
     }
@@ -195,5 +216,14 @@ struct SystemMonitorSettingsView: View {
                     isOn: $settings.monitorShowPower)
             }
         }
+    }
+}
+
+private struct MenuBarMetricDrag: Codable, Transferable {
+    let metric: MenuBarMetric
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "com.easy.easymactool.menu-bar-metric",
+                                                   conformingTo: .data))
     }
 }

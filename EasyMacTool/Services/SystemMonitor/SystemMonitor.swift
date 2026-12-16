@@ -223,6 +223,8 @@ nonisolated final class SystemMonitor: ObservableObject, @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
+            let interval = InteractionTrace.begin("MonitorSample")
+            defer { InteractionTrace.end("MonitorSample", interval) }
             self.prepareIfNeeded()
             let now = ProcessInfo.processInfo.systemUptime
             var next = SystemSnapshot()
