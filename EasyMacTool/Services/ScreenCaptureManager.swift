@@ -347,6 +347,8 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     /// 只触发一次重绘。
     private func captureSnapshot(for item: WindowItem,
                                   previewSize: AppSettings.PreviewSize) async -> CGImage? {
+        let interval = InteractionTrace.begin("SwitcherThumbnail")
+        defer { InteractionTrace.end("SwitcherThumbnail", interval) }
         guard let scWindow = item.scWindow else { return nil }
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let config = SCStreamConfiguration()

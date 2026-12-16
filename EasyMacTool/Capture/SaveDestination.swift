@@ -1,6 +1,7 @@
+import Darwin
 import Foundation
 
-enum SaveDestination {
+nonisolated enum SaveDestination {
     static func displayPath(_ url: URL) -> String {
         let path = url.standardizedFileURL.path
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).standardizedFileURL.path
@@ -13,51 +14,62 @@ enum SaveDestination {
         return path
     }
 
-    static func uniqueFile(in directory: URL, fileName: String) throws -> URL {
+    static func stagingFile(for destination: URL) throws -> URL {
+        let directory = destination.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let stagingDirectory = directory.appendingPathComponent(".EasyMacTool-\(UUID().uuidString)",
+                                                                 isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: false)
+        return stagingDirectory.appendingPathComponent(destination.lastPathComponent)
+    }
 
-        let nameParts = splitFileName(fileName)
-        let rawBase = nameParts.base
-        let fileExtension = nameParts.fileExtension
+    static func save(to destination: URL, replacing: Bool = false,
+                     write: (URL) throws -> Void) throws -> URL {
+        let staged = try stagingFile(for: destination)
+        defer { discardStagingFile(staged) }
+        try write(staged)
+        return try commit(staged, to: destination, replacing: replacing)
+    }
+
+    static func discardStagingFile(_ staged: URL) {
+        try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+    }
+
+    static func removeSource(_ source: URL, afterSavingTo destination: URL) {
+        var original = stat()
+        var saved = stat()
+        // A save panel can return the recovery file itself, including through
+        // an alternate path or different casing on the same volume.
+        guard stat(source.path, &original) == 0, stat(destination.path, &saved) == 0,
+              original.st_dev != saved.st_dev || original.st_ino != saved.st_ino else { return }
+        try? FileManager.default.removeItem(at: source)
+    }
+
+    static func commit(_ staged: URL, to destination: URL, replacing: Bool = false) throws -> URL {
+        let directory = destination.deletingLastPathComponent()
+        let (rawBase, fileExtension) = splitFileName(destination.lastPathComponent)
         let base = rawBase.isEmpty ? "EasyMacTool" : rawBase
-
-        // P2: O_EXCL 语义——用 FileManager.createFile 原子创建（仅当目标
-        // 不存在时成功）替代 fileExists 预检。原先"检查存在 → 返回路径
-        // → 调用方稍后写入"之间存在 TOCTOU 窗口：并发保存或外部进程在
-        // 窗口内创建同名文件时，后续 .atomic 写入会静默覆盖他人文件。
-        // 现在创建成功即独占该文件名（返回的 0 字节占位文件由调用方
-        // 紧随其后的 .atomic 写入用 rename 覆盖）；创建失败（已存在）
-        // 即递增序号重试。若调用方最终未写入，残留一个 0 字节占位——
-        // 相比覆盖他人文件是更安全的失败面（唯一调用方 finishSave 在
-        // 编码成功后才走到这里，写入紧邻发生，窗口极小）。
-        let original = directory.appendingPathComponent(fileName, isDirectory: false)
-        if FileManager.default.createFile(atPath: original.path, contents: nil) {
-            return original
-        }
-
-        for index in 2...999 {
-            let candidateName: String
-            if fileExtension.isEmpty {
-                candidateName = "\(base) \(index)"
-            } else {
-                candidateName = "\(base) \(index).\(fileExtension)"
+        let extensionSuffix = fileExtension.isEmpty ? "" : ".\(fileExtension)"
+        for index in 1...1000 {
+            let candidate: URL
+            switch index {
+            case 1: candidate = destination
+            case 1000: candidate = directory.appendingPathComponent("\(base)-\(UUID().uuidString)\(extensionSuffix)")
+            default: candidate = directory.appendingPathComponent("\(base) \(index)\(extensionSuffix)")
             }
-
-            let candidate = directory.appendingPathComponent(candidateName, isDirectory: false)
-            if FileManager.default.createFile(atPath: candidate.path, contents: nil) {
-                return candidate
+            let errorCode = staged.withUnsafeFileSystemRepresentation { source in
+                candidate.withUnsafeFileSystemRepresentation { target in
+                    guard let source, let target else { return EINVAL }
+                    let result = replacing ? rename(source, target) : renamex_np(source, target, UInt32(RENAME_EXCL))
+                    return result == 0 ? 0 : errno
+                }
             }
+            if errorCode == 0 { return candidate }
+            if !replacing, errorCode == EEXIST, index < 1000 { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errorCode),
+                          userInfo: [NSFilePathErrorKey: candidate.path])
         }
-
-        // 999 个序号全部被占（异常场景）——UUID 后缀直接返回。
-        let token = UUID().uuidString.prefix(8).lowercased()
-        let fallbackName: String
-        if fileExtension.isEmpty {
-            fallbackName = "\(base)-\(token)"
-        } else {
-            fallbackName = "\(base)-\(token).\(fileExtension)"
-        }
-        return directory.appendingPathComponent(fallbackName, isDirectory: false)
+        throw CocoaError(.fileWriteFileExists)
     }
 
     private static func splitFileName(_ fileName: String) -> (base: String, fileExtension: String) {

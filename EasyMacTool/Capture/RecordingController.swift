@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import os
+import UniformTypeIdentifiers
 
 /// Owns the ported `RecordingEngine` and turns its completion into a saved
 /// file in the user's configured recording directory.
@@ -18,19 +19,6 @@ final class RecordingController {
 
     var isActive: Bool { isRecording }
 
-    /// P1-21(1): 清理上次会话遗留的临时录制文件（进程被强杀/崩溃时
-    /// moveItem 前的 tmp 残留）。启动时调用一次。
-    static func purgeOrphanedTemporaryRecordings() {
-        let tmp = FileManager.default.temporaryDirectory
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: tmp,
-            includingPropertiesForKeys: nil
-        ) else { return }
-        for url in entries where url.lastPathComponent.hasPrefix("EasyMacTool-recording-") {
-            try? FileManager.default.removeItem(at: url)
-        }
-    }
-
     func start(rect: NSRect, screen: NSScreen) {
         guard !isRecording else {
             // P2: 原静默 return——重复触发录屏入口时无任何反馈。录屏中
@@ -39,7 +27,20 @@ final class RecordingController {
             NSSound.beep()
             return
         }
+        // 功能触发时按需请求权限（方案 D1）：录屏需要屏幕录制；开启了
+        // 「录制麦克风」还需要麦克风（麦克风不参与启动时的基线检查）。
+        var needed: [AccessibilityChecker.PermissionKind] = []
+        if !AccessibilityChecker.isScreenRecordingTrusted { needed.append(.screenRecording) }
+        if Defaults.recordingMicrophoneEnabled, !AccessibilityChecker.isMicrophoneTrusted {
+            needed.append(.microphone)
+        }
+        guard needed.isEmpty else {
+            _ = AccessibilityChecker.request(needed)
+            ToastWindow.show(message: "录屏需要授权：\(needed.map(\.displayName).joined(separator: "、"))", duration: 3)
+            return
+        }
         isRecording = true
+        HotkeyManager.shared.syncRouteMirror()
         isPaused = false
 
         if AppSettings.shared.captureSettings.showRecordingHUD {
@@ -69,6 +70,7 @@ final class RecordingController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isRecording = false
+                HotkeyManager.shared.syncRouteMirror()
                 self.isPaused = false
                 self.hud?.dismiss()
                 self.hud = nil
@@ -125,73 +127,86 @@ final class RecordingController {
         hud?.setPaused(isPaused)
     }
 
-    /// 按通用设置的「录制保存格式」处理录制结果：
-    /// - 手动选择：弹保存面板；取消则丢弃临时文件
-    /// - MP4：自动保存到录制目录
-    /// - GIF：本地 engine 导出为 MP4（未接入 GIFEncoder），回退 MP4 并记录日志
     private func finalizeRecording(at sourceURL: URL) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let baseName = "录制 \(formatter.string(from: Date()))"
+        let directory = Defaults.recordingSaveDirectory
+        let destination = directory.appendingPathComponent("\(baseName).mp4")
+
         switch Defaults.recordingSavePreference {
         case .manual:
-            presentSavePanel(for: sourceURL)
-        case .gif, .mp4:
-            saveToConfiguredDirectory(sourceURL, requestedGIF: Defaults.recordingSavePreference == .gif)
+            presentSavePanel(for: sourceURL, suggestedDestination: destination, discardOnCancel: true)
+        case .mp4:
+            saveMP4(sourceURL, to: destination)
+        case .gif:
+            Task {
+                do {
+                    let saved = try await RecordingExporter.exportGIF(
+                        from: sourceURL, to: directory.appendingPathComponent("\(baseName).gif")
+                    )
+                    SaveDestination.removeSource(sourceURL, afterSavingTo: saved)
+                    revealIfNeeded(saved)
+                } catch {
+                    Self.logger.error("GIF 导出失败，回退 MP4: \(error.localizedDescription, privacy: .public)")
+                    ToastWindow.show(message: L10n.recordingGIFExportFailed, duration: 3)
+                    saveMP4(sourceURL, to: destination)
+                }
+            }
         }
     }
 
-    private func saveToConfiguredDirectory(_ sourceURL: URL, requestedGIF: Bool) {
-        let directory = Defaults.recordingSaveDirectory
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let name = "录制 \(formatter.string(from: Date())).mp4"
-        let destination = directory.appendingPathComponent(name)
-
-        do {
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: sourceURL, to: destination)
-            if requestedGIF {
-                // GIF 导出管线（RecordingExporter.exportGIF）尚未接线，静默
-                // 落盘 MP4 属功能违约。短期方案：明确 toast 告知用户"GIF 暂
-                // 不可用，已存 MP4"，完整 GIF 实装作为独立后续任务（P0-5）。
-                Self.logger.info("GIF 导出暂不可用，已保存为 MP4: \(destination.path, privacy: .public)")
-                ToastWindow.show(message: "GIF 导出暂不可用，已保存为 MP4", duration: 3)
+    private func saveMP4(_ sourceURL: URL, to destination: URL, replacing: Bool = false) {
+        Task {
+            do {
+                let saved = try await Task.detached(priority: .userInitiated) {
+                    try SaveDestination.save(to: destination, replacing: replacing) { staged in
+                        try FileManager.default.copyItem(at: sourceURL, to: staged)
+                    }
+                }.value
+                SaveDestination.removeSource(sourceURL, afterSavingTo: saved)
+                revealIfNeeded(saved)
+            } catch {
+                presentSaveFailure(error, sourceURL: sourceURL, destination: destination)
             }
-            if Defaults.autoRevealSavedFiles {
-                NSWorkspace.shared.activateFileViewerSelecting([destination])
-            }
-        } catch {
-            // P1-21(1): 落盘失败时清理临时录制文件（原残留 tmp 直至重启）。
-            try? FileManager.default.removeItem(at: sourceURL)
-            NSSound.beep()
         }
     }
 
-    private func presentSavePanel(for sourceURL: URL) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let defaultName = "录制 \(formatter.string(from: Date())).mp4"
+    private func revealIfNeeded(_ url: URL) {
+        if Defaults.autoRevealSavedFiles {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
 
+    private func presentSaveFailure(_ error: Error, sourceURL: URL, destination: URL) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "录屏保存失败"
+        alert.informativeText = "\(error.localizedDescription)\n\n原始录屏已保留在：\n\(sourceURL.path)"
+        alert.addButton(withTitle: "重新选择保存位置")
+        alert.addButton(withTitle: "在 Finder 中显示")
+        alert.addButton(withTitle: "关闭")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            presentSavePanel(for: sourceURL, suggestedDestination: destination, discardOnCancel: false)
+        case .alertSecondButtonReturn:
+            NSWorkspace.shared.activateFileViewerSelecting([sourceURL])
+        default:
+            break
+        }
+    }
+
+    private func presentSavePanel(for sourceURL: URL, suggestedDestination: URL, discardOnCancel: Bool) {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = defaultName
-        panel.directoryURL = Defaults.recordingSaveDirectory
+        panel.nameFieldStringValue = suggestedDestination.lastPathComponent
+        panel.directoryURL = suggestedDestination.deletingLastPathComponent()
+        panel.allowedContentTypes = [.mpeg4Movie]
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
-            guard let self else { return }
             if response == .OK, let url = panel.url {
-                try? FileManager.default.removeItem(at: url)
-                do {
-                    try FileManager.default.moveItem(at: sourceURL, to: url)
-                    if Defaults.autoRevealSavedFiles {
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
-                    }
-                } catch {
-                    // P1-21(1): 保存失败时清理临时录制文件（原残留 tmp 直至重启）。
-                    try? FileManager.default.removeItem(at: sourceURL)
-                    NSSound.beep()
-                }
-            } else {
-                // 用户取消：清理临时录制文件。
+                self?.saveMP4(sourceURL, to: url, replacing: true)
+            } else if discardOnCancel {
                 try? FileManager.default.removeItem(at: sourceURL)
             }
         }

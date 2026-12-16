@@ -88,6 +88,90 @@ class SelectionView: NSView {
         didSet { needsDisplay = true }
     }
 
+    /// false 时隐藏并禁用 8 个控制点（固定尺寸预设区域只用整体拖动）。
+    var showsResizeHandles = true {
+        didSet {
+            if showsResizeHandles != oldValue {
+                refreshCursorRects()
+                needsDisplay = true
+            }
+        }
+    }
+
+    // MARK: - Multi-window selection (Shift 多窗口截图)
+
+    struct MultiWindowSelection: Equatable {
+        /// 已按 `bounds` 钳制的选区坐标，用于并集与最终 captureRect。
+        let rect: NSRect
+        /// 真实窗口用 WindowServer 的 windowID；自由框选用递减的虚拟 ID。
+        let id: CGWindowID
+    }
+
+    /// Shift 多窗口模式开关。开启时保持 `state == .idle`，于是窗口悬停高亮
+    /// 继续工作，点击只做「加入/移出」，既不进入绘制也不完成选区。
+    private(set) var isMultiWindowSelectionActive = false
+    private var multiWindowSelections: [MultiWindowSelection] = []
+    /// 自由框选的虚拟 ID：从 CGWindowID.max 递减，与真实窗口 ID 不会撞号。
+    private var nextVirtualSelectionID: CGWindowID = .max
+    /// 进入多窗口模式前的宽高比，退出时还原。
+    private var storedAspectRatio: CGFloat?
+    private var hasStoredAspectRatio = false
+
+    var multiWindowSelectionCount: Int { multiWindowSelections.count }
+
+    /// 已选窗口的并集（全部为钳制后的 view 坐标，保证不越出本屏快照）。
+    var multiWindowUnionRect: NSRect? {
+        guard let first = multiWindowSelections.first?.rect else { return nil }
+        return multiWindowSelections.dropFirst().reduce(first) { $0.union($1.rect) }
+    }
+
+    func setMultiWindowMode(_ enabled: Bool) {
+        guard enabled != isMultiWindowSelectionActive else { return }
+        if enabled {
+            // 多窗口模式允许自由框选，宽高比约束会干扰拖拽画框，先摘掉。
+            storedAspectRatio = aspectRatio
+            hasStoredAspectRatio = true
+            aspectRatio = nil
+        } else {
+            if hasStoredAspectRatio {
+                aspectRatio = storedAspectRatio
+                hasStoredAspectRatio = false
+            }
+            multiWindowSelections.removeAll()
+        }
+        isMultiWindowSelectionActive = enabled
+        needsDisplay = true
+        refreshCursorRects()
+    }
+
+    /// 收尾：把并集固化为正式选区并退出多窗口模式，返回供 delegate 使用的矩形。
+    func finalizeMultiWindowSelection() -> NSRect? {
+        guard let union = multiWindowUnionRect else {
+            setMultiWindowMode(false)
+            return nil
+        }
+        selectionRect = union
+        state = .selected
+        setMultiWindowMode(false)
+        needsDisplay = true
+        refreshCursorRects()
+        return union
+    }
+
+    private func makeVirtualSelectionID() -> CGWindowID {
+        nextVirtualSelectionID -= 1
+        return nextVirtualSelectionID
+    }
+
+    private func toggleMultiWindowSelection(rect: NSRect, id: CGWindowID) {
+        if let index = multiWindowSelections.firstIndex(where: { $0.id == id }) {
+            multiWindowSelections.remove(at: index)
+        } else {
+            multiWindowSelections.append(MultiWindowSelection(rect: rect, id: id))
+        }
+        needsDisplay = true
+    }
+
     // MARK: - Pre-captured Snapshot
 
     /// Full-screen snapshot taken before overlays appear, preserving transient menus/popups.
@@ -212,6 +296,7 @@ class SelectionView: NSView {
             addCursorRect(bounds, cursor: .crosshair)
         } else if state == .selected,
                   selectionInteractionEnabled,
+                  showsResizeHandles,
                   let rect = selectionRect {
             let positions = SelectionView.handlePositions(for: rect)
             for (index, handle) in HandlePosition.allCases.enumerated() {
@@ -246,6 +331,7 @@ class SelectionView: NSView {
     func setResizeCursorIfNeeded(at point: NSPoint, from sourceView: NSView) -> Bool {
         guard state == .selected,
               selectionInteractionEnabled,
+              showsResizeHandles,
               let rect = selectionRect
         else { return false }
 
@@ -278,6 +364,21 @@ class SelectionView: NSView {
             return
         }
 
+        // Shift 多窗口模式：点击已选区域移出；点击未选窗口加入；空白处直接
+        // 落到下方的自由框选逻辑（松开后作为一块虚拟选区加入）。
+        if isMultiWindowSelectionActive {
+            dragAction = .none
+            if let index = multiWindowSelections.firstIndex(where: { $0.rect.contains(point) }) {
+                multiWindowSelections.remove(at: index)
+                needsDisplay = true
+                return
+            }
+            if state == .idle, let rect = hoverWindowRect, let id = hoverWindowID {
+                toggleMultiWindowSelection(rect: rect, id: id)
+                return
+            }
+        }
+
         // On a highlighted window: defer confirmation until mouseUp.
         // If the user drags past the threshold, fall through to free-form drawing.
         if state == .idle, let hoverRect = hoverWindowRect {
@@ -298,7 +399,7 @@ class SelectionView: NSView {
 
         if let rect = selectionRect, state == .selected {
             // Check control points first
-            if let handle = hitTestHandle(point: point, rect: rect) {
+            if showsResizeHandles, let handle = hitTestHandle(point: point, rect: rect) {
                 dragAction = .resize(handle)
                 dragStart = point
                 dragOriginalRect = rect
@@ -426,6 +527,18 @@ class SelectionView: NSView {
 
         switch dragAction {
         case .drawNew:
+            // 多窗口模式：松开后把画出的框当作一块虚拟选区加入，不完成整个选区。
+            if isMultiWindowSelectionActive {
+                if let rect = selectionRect, rect.width >= 5, rect.height >= 5 {
+                    multiWindowSelections.append(
+                        MultiWindowSelection(rect: rect, id: makeVirtualSelectionID())
+                    )
+                }
+                selectionRect = nil
+                state = .idle
+                needsDisplay = true
+                return
+            }
             // Click without drag → confirm the pending window selection
             if let windowRect = pendingWindowRect {
                 let windowID = pendingWindowID
@@ -580,6 +693,12 @@ class SelectionView: NSView {
             snapshot.draw(in: bounds)
         }
 
+        // Shift 多窗口模式：多挖孔高亮，附「并集 + 已选个数」标签
+        if isMultiWindowSelectionActive, !multiWindowSelections.isEmpty {
+            drawMultiWindowSelections(context)
+            return
+        }
+
         // Hover highlight for window detection (idle state, before any click)
         if state == .idle, let hoverRect = hoverWindowRect {
             // Dark overlay with cutout (even-odd fill preserves snapshot underneath)
@@ -639,7 +758,9 @@ class SelectionView: NSView {
 
         if state == .selected && selectionInteractionEnabled {
             // Draw 8 control handles
-            drawHandles(context: context, rect: rect)
+            if showsResizeHandles {
+                drawHandles(context: context, rect: rect)
+            }
             // Draw size label
             SelectionView.drawSizeLabel(context: context, rect: rect, visibleBounds: bounds)
         } else if state == .selected, let selectionSizeLabelOverride {
@@ -691,6 +812,42 @@ class SelectionView: NSView {
             )
             context.setFillColor(accentColor.cgColor)
             context.fillEllipse(in: handleRect)
+        }
+    }
+
+    /// Shift 多窗口模式的绘制：暗色遮罩挖出所有已选窗口 + 当前悬停候选，
+    /// 已选窗口实线高亮、悬停候选虚线提示，并标注并集尺寸与已选个数。
+    private func drawMultiWindowSelections(_ context: CGContext) {
+        let selectedRects = multiWindowSelections.map(\.rect)
+        let hoverOnly = hoverWindowRect.flatMap { hover in
+            selectedRects.contains(hover) ? nil : hover
+        }
+
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        for rect in selectedRects { path.addRect(rect) }
+        if let hoverOnly { path.addRect(hoverOnly) }
+        context.setFillColor(NSColor.black.withAlphaComponent(dimmingOverlayAlpha).cgColor)
+        context.addPath(path)
+        context.fillPath(using: .evenOdd)
+
+        context.setStrokeColor(accentColor.cgColor)
+        context.setLineWidth(borderWidth)
+        for rect in selectedRects {
+            context.stroke(rect.insetBy(dx: -1, dy: -1))
+        }
+        if let hoverOnly {
+            context.setLineDash(phase: 0, lengths: dashPattern)
+            context.stroke(hoverOnly.insetBy(dx: -1, dy: -1))
+            context.setLineDash(phase: 0, lengths: [])
+        }
+        if let union = multiWindowUnionRect {
+            SelectionView.drawSizeLabel(
+                context: context,
+                rect: union,
+                text: "\(Int(union.width)) x \(Int(union.height)) · \(selectedRects.count) 个窗口",
+                visibleBounds: bounds
+            )
         }
     }
 

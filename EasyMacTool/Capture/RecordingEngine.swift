@@ -456,7 +456,7 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
                 config.colorSpaceName = CGColorSpace.sRGB
             }
 
-            let outputURL = Self.makeOutputURL()
+            let outputURL = try Self.makeOutputURL()
             self.outputURL = outputURL
             try prepareWriter(
                 url: outputURL,
@@ -967,6 +967,9 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
 
     private func succeed() {
         let url = outputURL
+        // Ownership passes to the controller. A later failed recording must
+        // never clean up this completed output.
+        outputURL = nil
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.captureActive.set(false)
@@ -1008,15 +1011,18 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    private static func makeOutputURL() -> URL {
+    private static func makeOutputURL() throws -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         formatter.locale = Locale(identifier: "en_US_POSIX")
         let date = formatter.string(from: Date())
         let token = ProcessInfo.processInfo.globallyUniqueString
             .replacingOccurrences(of: "/", with: "-")
-        return FileManager.default.temporaryDirectory
-            .appendingPathComponent("EasyMacTool-recording-\(date)-\(token).mp4")
+        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+        let directory = support.appendingPathComponent("EasyMacTool/Recording Recovery", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent("EasyMacTool-recording-\(date)-\(token).mp4")
     }
 
     enum RecordingError: LocalizedError {
@@ -1072,6 +1078,7 @@ nonisolated private final class MicrophoneRecorder: @unchecked Sendable {
         case audioUnitUnavailable
         case inputFormatUnavailable
         case converterUnavailable
+        case permissionDenied
 
         var errorDescription: String? {
             switch self {
@@ -1081,6 +1088,8 @@ nonisolated private final class MicrophoneRecorder: @unchecked Sendable {
                 return "The microphone input format is unavailable"
             case .converterUnavailable:
                 return "The microphone audio converter could not be created"
+            case .permissionDenied:
+                return "Microphone permission not granted"
             }
         }
     }
@@ -1110,6 +1119,12 @@ nonisolated private final class MicrophoneRecorder: @unchecked Sendable {
     /// Starts microphone capture or throws so the HUD can report that the
     /// visible enabled state was not actually applied.
     func start() throws {
+        // 麦克风未授权时必须在触碰 inputNode 之前退出：访问输入节点会命中
+        // TCC 保护，若 Info.plist 缺少用途说明，进程会被系统终止。
+        // 这里抛错让上层走已有的「麦克风不可用，本次录制无声音」提示。
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw RecorderError.permissionDenied
+        }
         // Select the user's chosen device BEFORE querying the input format —
         // the format depends on the device.
         if let deviceUID, let deviceID = AudioInputDevices.deviceID(forUID: deviceUID) {

@@ -22,7 +22,7 @@ protocol ScreenSnapshotProviding {
     @discardableResult
     func capture(
         targets: [ScreenSnapshotTarget],
-        eventHandler: @escaping (ScreenSnapshotEvent) -> Void
+        eventHandler: @escaping @Sendable (ScreenSnapshotEvent) -> Void
     ) -> ScreenSnapshotCancellation
 }
 
@@ -65,7 +65,7 @@ final class ScreenSnapshotProvider: ScreenSnapshotProviding {
     @discardableResult
     func capture(
         targets: [ScreenSnapshotTarget],
-        eventHandler: @escaping (ScreenSnapshotEvent) -> Void
+        eventHandler: @escaping @Sendable (ScreenSnapshotEvent) -> Void
     ) -> ScreenSnapshotCancellation {
         let delivery = ScreenSnapshotEventDelivery(eventHandler: eventHandler)
         let contentCache = contentCache
@@ -299,10 +299,10 @@ private actor ScreenSnapshotContentCache {
 
 nonisolated private final class ScreenSnapshotEventDelivery: @unchecked Sendable {
     private let lock = NSRecursiveLock()
-    private var eventHandler: ((ScreenSnapshotEvent) -> Void)?
+    private var eventHandler: (@Sendable (ScreenSnapshotEvent) -> Void)?
     private var isCancelled = false
 
-    init(eventHandler: @escaping (ScreenSnapshotEvent) -> Void) {
+    init(eventHandler: @escaping @Sendable (ScreenSnapshotEvent) -> Void) {
         self.eventHandler = eventHandler
     }
 

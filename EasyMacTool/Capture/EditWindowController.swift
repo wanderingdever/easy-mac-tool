@@ -155,6 +155,9 @@ class EditWindowController {
 
     // Scroll capture state
     private var scrollCapturer: ScrollCapturer?
+    private var manualBusy = false
+    private var manualPending = false
+    private var manualPaused = false
     private var isScrollCapturing = false
     private var isScrollCaptureFinalizing = false
     private var scrollCaptureControlWindow: ScrollCaptureControlWindow?
@@ -166,6 +169,37 @@ class EditWindowController {
     /// Key monitor while EasyMacTool is deactivated for scroll capture, so any
     /// key stops scrolling and moves on to crop mode.
     private var scrollCaptureKeyMonitor: Any?
+    /// Drives synthetic wheel events in automatic mode; nil in manual mode.
+    private var autoScroller: AutoScroller?
+    /// Manual mode samples on the user's own scroll events (see
+    /// `startManualScrollCapture`) instead of on a fixed period.
+    private var manualScrollWheelMonitor: Any?
+    /// Debounced "capture once the page settles" work item.
+    private var manualScrollDebounceItem: DispatchWorkItem?
+    /// Slow safety poll so scrolling that emits no wheel events (keyboard
+    /// paging, scrollbar drags) is still sampled.
+    private var manualScrollFallbackTimer: DispatchSourceTimer?
+    /// Blocking `SCScreenshotManager` captures are dispatched here so they
+    /// never run on the main thread.
+    private let manualScrollCaptureQueue = DispatchQueue(
+        label: "EasyMacTool.manual-scroll-capture",
+        qos: .userInitiated
+    )
+    /// How long the page is given to finish animating after the last wheel
+    /// event before a frame is taken.
+    private let manualScrollSettleDelay: TimeInterval = 0.14
+    /// Fastest rate at which the safety poll is allowed to take a frame.
+    private let manualScrollMinCaptureGap: TimeInterval = 1.5
+    private let manualScrollFallbackInterval: TimeInterval = 1.0
+    /// Consecutive scroll-triggered captures with no new content that mean
+    /// "this region does not scroll".
+    private let manualScrollNoProgressWarnThreshold = 6
+    private var manualScrollLastCaptureTime: CFAbsoluteTime = 0
+    /// True when a scroll event arrived since the last capture — used to tell
+    /// "the user scrolled but nothing moved" apart from "the user is idle".
+    private var manualScrollSawEventSinceCapture = false
+    private var manualScrollNoProgressCount = 0
+    private var manualScrollDidWarnNoScroll = false
 
     // Crop mode state — shown between scroll capture and the editor so the
     // user can trim any content auto-scroll over-shot.
@@ -1392,17 +1426,49 @@ class EditWindowController {
         if isScrollCapturing {
             stopScrollCapture()
         } else {
-            startScrollCapture()
+            showScrollCaptureModeMenu()
         }
     }
 
-    private func startScrollCapture() {
+    private enum ScrollCaptureMode {
+        case automatic
+        case manual
+    }
+
+    private func showScrollCaptureModeMenu() {
+        canvasView?.commitActiveTextEditing()
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(ClosureMenuItem(title: L10n.scrollCaptureModeAuto) { [weak self] in
+            DispatchQueue.main.async {
+                self?.startScrollCapture(mode: .automatic)
+            }
+        })
+        menu.addItem(ClosureMenuItem(title: L10n.scrollCaptureModeManual) { [weak self] in
+            DispatchQueue.main.async {
+                self?.startScrollCapture(mode: .manual)
+            }
+        })
+        popUpToolbarMenu(menu, anchoredTo: .scrollCapture)
+    }
+
+    private func startScrollCapture(mode: ScrollCaptureMode) {
         guard isScrollCaptureAllowed else { return }
         guard !isScrollCaptureBusy else { return }
         guard canvasView?.hasPreviewImage != true else { return }
 
         if isBeautifyActive {
             deactivateBeautify()
+        }
+
+        if mode == .automatic {
+            // Automatic scroll posts synthetic events; without Accessibility
+            // access EasyMacTool cannot move the target page.
+            guard AutoScroller.isPermitted else {
+                AutoScroller.requestPermission()
+                ToastWindow.show(message: L10n.autoScrollPermissionNeeded, on: screen)
+                return
+            }
         }
 
         isScrollCapturing = true
@@ -1415,58 +1481,237 @@ class EditWindowController {
         toolbars.forEach { $0.setScrollCaptureActive(true) }
         hostSelectionView?.scrollCaptureActive = true
         updateEditorInteractionState()
-        // 事件驱动抓帧：首帧由 captureLoop 异步抓取（SCScreenshotManager）。
-        // 进入滚动捕获模式前强制重绘提交，确保选中框/角柄等编辑器 chrome
-        // 不残留进首帧画面。
-        hostSelectionView?.display()
-        CATransaction.flush()
-
-        // 在抓帧前显示选区内提示，并从抓帧中排除提示窗，避免混入拼接结果。
-        let hintText = L10n.scrollCaptureManualHint
+        let hintText = mode == .automatic ? L10n.scrollCaptureAutoHint : L10n.scrollCaptureManualHint
         let hintWindow = ScrollCaptureHintWindow(text: hintText)
         hintWindow.present(in: selectionRect)
         scrollCaptureHintWindow = hintWindow
-
-        // 排除采集自窗：提示窗 + 编辑 host overlay（含 dim 遮罩层，ScreenCaptureKit
-        // 会把它并进每一帧 → 滚动画面带遮罩）。overlay 之下的才是要截的页面。
-        var excludedWindowIDs = [CGWindowID(max(0, hintWindow.windowNumber))]
-        if let hostWindowID = hostSelectionView?.window?.windowNumber, hostWindowID > 0 {
-            excludedWindowIDs.append(CGWindowID(hostWindowID))
+        showScrollCaptureControl()
+        scrollPreviewWindow = ScrollPreviewWindow()
+        let chrome: [NSWindow?] = [hostSelectionView?.window, hintWindow, scrollCaptureControlWindow, scrollPreviewWindow]
+        let excluded = chrome.compactMap { window -> CGWindowID? in
+            guard let window, window.windowNumber > 0 else { return nil }
+            return CGWindowID(window.windowNumber)
         }
-        let capturer = ScrollCapturer(
-            rect: captureRect,
-            screen: screen,
-            excludingWindowNumbers: excludedWindowIDs,
-            preSnapshot: preSnapshot
-        )
-        capturer.onPreviewUpdated = { [weak self] image in
-            self?.updateScrollPreview(image)
-        }
-        // 引擎状态提示（页面已到底/正在生成长图…）走 toast 通道。
-        capturer.onStatusMessage = { [weak self] message, isError in
-            guard let self else { return }
-            ToastWindow.show(message: message, on: self.screen, duration: isError ? 4 : 2)
+        let capturer = ScrollCapturer(rect: captureRect, screen: screen, excludingWindowNumbers: excluded) { [weak self] image in
+            self?.updateScrollPreview(NSImage(cgImage: image, size: .zero))
         }
         scrollCapturer = capturer
         installScrollCaptureKeyMonitor()
-        showScrollCaptureControl()
         toolbars.forEach { $0.isHidden = true }
-        // The overlay stays click-through so the user's scroll input reaches
-        // the page underneath; 引擎用 NSEvent 滚轮监听（弱先验）+ SCStream 帧
-        // 匹配拼接，不需要辅助功能权限。
         hostSelectionView?.window?.ignoresMouseEvents = true
         NSApp.deactivate()
-        // 引擎：SCStream 连续采集，主线程按需采样，滚动停止后低占用。
-        Task { await capturer.start() }
+        capturer.start { [weak self, weak capturer] success in
+            guard let self, let capturer, self.scrollCapturer === capturer, self.isScrollCapturing else { return }
+            guard success else { self.stopScrollCapture(); return }
+            switch mode {
+            case .automatic: self.startAutoScroll(capturer: capturer)
+            case .manual: self.startManualScrollCapture()
+            }
+        }
+    }
+
+    /// Runs adaptive automatic scrolling over the capture region. The
+    /// cursor is left unconstrained so the user can reach the stop button;
+    /// the synthetic scroll events are aimed at the region by event location.
+    private func startAutoScroll(capturer: ScrollCapturer) {
+        // Scroll ~15% of the capture height per step. Smaller steps give
+        // ~85% inter-frame overlap, which keeps the Vision-based
+        // translational image registration well inside its reliable range
+        // even on pages with repetitive content or imperfectly-detected
+        // sticky elements. Larger steps caused visible content skips in
+        // testing.
+        let stepPoints = max(60, min(180, selectionRect.height * 0.15))
+        let center = CGPoint(x: captureRect.midX, y: captureRect.midY)
+
+        let scroller = AutoScroller(
+            centerPoint: center,
+            blockingRect: captureRect,
+            stepPixels: Int(stepPoints),
+            onKeyPressed: { [weak self] in
+                guard let self, self.isScrollCapturing else { return }
+                self.stopScrollCapture()
+            }
+        )
+        autoScroller = scroller
+        // 同上：AutoScroller 在它自己的后台队列上调用 captureStep，
+        // 必须是显式的非隔离闭包，否则同样会在隔离检查处 trap。
+        let captureStep: @Sendable () -> AutoScroller.StepResult = { [weak capturer] in
+            guard let capturer else { return .stalled }
+            switch capturer.captureSynchronously(expectedShiftPoints: stepPoints) {
+            case .appended: return .progressed
+            case .unmatched, .revisited: return .pause
+            case .noNewContent: return .stalled
+            case .atFrameLimit: return .finished
+            }
+        }
+        scroller.start(
+            captureStep: captureStep,
+            onFinished: { [weak self, weak capturer] paused in
+                guard let self, let capturer, self.scrollCapturer === capturer, self.isScrollCapturing else { return }
+                if paused {
+                    self.autoScroller?.stop()
+                    self.autoScroller = nil
+                    self.startManualScrollCapture()
+                    self.pauseScrollCapture()
+                } else {
+                    self.stopScrollCapture()
+                }
+            }
+        )
+    }
+
+    /// Samples the selected region in response to the user's own scroll events,
+    /// debounced so a frame is never taken mid-animation.
+    ///
+    /// iShot drives its long screenshot the same way (`MXClipView.scrollWheel:`
+    /// → `screenShotsAtScrollScreenshots`). The previous fixed 0.25s poll fired
+    /// while the page was still moving; a fractional scroll offset rounded to
+    /// whole rows leaves a ±1px error, which is the thin line that showed up at
+    /// each seam on pages with dividers. Capturing after the scroll settles
+    /// removes those frames at the source, and an idle session no longer takes
+    /// a frame four times a second.
+    private func startManualScrollCapture() {
+        manualScrollLastCaptureTime = CFAbsoluteTimeGetCurrent()
+        manualScrollSawEventSinceCapture = false
+        manualScrollNoProgressCount = 0
+        manualScrollDidWarnNoScroll = false
+
+        // Global rather than local monitor: EasyMacTool is deactivated for the
+        // duration of scroll capture, so a local monitor would never fire — the
+        // same reason `installScrollCaptureKeyMonitor` uses a global one.
+        manualScrollWheelMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] _ in
+            self?.noteManualScrollEvent()
+        }
+
+        // Safety net for scrolling that emits no wheel events (keyboard paging,
+        // scrollbar drags). It runs far slower than the old poll and skips
+        // frames until enough time has passed since the last capture.
+        let timer = DispatchSource.makeTimerSource(queue: manualScrollCaptureQueue)
+        timer.schedule(
+            deadline: .now() + manualScrollFallbackInterval,
+            repeating: manualScrollFallbackInterval,
+            leeway: .milliseconds(200)
+        )
+        let fallbackHandler: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in
+                self?.performManualScrollCapture(force: false)
+            }
+        }
+        timer.setEventHandler(handler: fallbackHandler)
+        timer.resume()
+        manualScrollFallbackTimer = timer
+    }
+
+    /// A wheel event arrived: restart the settle timer so the frame is taken
+    /// once the page stops moving.
+    private func noteManualScrollEvent() {
+        guard isScrollCapturing else { return }
+        if manualPaused {
+            manualPaused = false
+            scrollCaptureHintWindow?.update(text: L10n.scrollCaptureManualHint, in: selectionRect)
+        }
+        manualScrollSawEventSinceCapture = true
+        manualScrollDebounceItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.performManualScrollCapture(force: true)
+        }
+        manualScrollDebounceItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + manualScrollSettleDelay, execute: item)
+    }
+
+    /// Takes one frame, unless the safety poll is asking too soon after the
+    /// previous one.
+    private func performManualScrollCapture(force: Bool) {
+        guard isScrollCapturing, let capturer = scrollCapturer else { return }
+
+        guard !manualPaused else { return }
+        if manualBusy {
+            if force { manualPending = true }
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force, now - manualScrollLastCaptureTime < manualScrollMinCaptureGap { return }
+        manualScrollLastCaptureTime = now
+
+        manualBusy = true
+        let afterScroll = manualScrollSawEventSinceCapture
+        manualScrollSawEventSinceCapture = false
+
+        // `captureSynchronously` blocks on a semaphore, so it must stay off the
+        // main thread. The closure is explicitly @Sendable because this project
+        // defaults to MainActor isolation — an inferred main-actor closure
+        // invoked on this queue traps in Swift 6's isolation check.
+        let capture: @Sendable () -> Void = { [weak self, weak capturer] in
+            guard let capturer else { return }
+            let outcome = capturer.captureSynchronously(expectedShiftPoints: 0)
+            Task { @MainActor in
+                guard let self, self.scrollCapturer === capturer else { return }
+                self.manualBusy = false
+                if self.manualPending {
+                    self.manualPending = false
+                    self.performManualScrollCapture(force: true)
+                } else if afterScroll || outcome != .noNewContent {
+                    self.handleManualScrollOutcome(outcome)
+                }
+            }
+        }
+        manualScrollCaptureQueue.async(execute: capture)
+    }
+
+    /// Turns no-progress feedback into a one-shot hint. Only outcomes that
+    /// followed an actual scroll are counted, so idling in an unscrolled
+    /// region cannot produce a false warning.
+    private func handleManualScrollOutcome(_ outcome: ScrollCapturer.FrameOutcome) {
+        guard isScrollCapturing else { return }
+        switch outcome {
+        case .unmatched:
+            pauseScrollCapture()
+        case .appended, .revisited:
+            manualScrollNoProgressCount = 0
+            manualScrollDidWarnNoScroll = false
+        case .noNewContent:
+            manualScrollNoProgressCount += 1
+            guard manualScrollNoProgressCount >= manualScrollNoProgressWarnThreshold,
+                  !manualScrollDidWarnNoScroll else { return }
+            manualScrollDidWarnNoScroll = true
+            ToastWindow.show(message: L10n.scrollCaptureNoScrollWarn, on: screen)
+        case .atFrameLimit:
+            stopScrollCapture()
+        }
+    }
+
+    private func pauseScrollCapture() {
+        manualPaused = true
+        scrollCaptureHintWindow?.update(text: "未能对齐，已暂停。请手动回滚到上次位置，或结束并保留已拼接部分。", in: selectionRect)
+    }
+
+    private func stopManualScrollCapture() {
+        manualPaused = false
+        manualPending = false
+        manualBusy = false
+        if let manualScrollWheelMonitor {
+            NSEvent.removeMonitor(manualScrollWheelMonitor)
+            self.manualScrollWheelMonitor = nil
+        }
+        manualScrollDebounceItem?.cancel()
+        manualScrollDebounceItem = nil
+        manualScrollFallbackTimer?.setEventHandler {}
+        manualScrollFallbackTimer?.cancel()
+        manualScrollFallbackTimer = nil
+        manualScrollSawEventSinceCapture = false
+        manualScrollNoProgressCount = 0
+        manualScrollDidWarnNoScroll = false
     }
 
     private func stopScrollCapture() {
         guard isScrollCapturing else { return }
         isScrollCapturing = false
         isScrollCaptureFinalizing = true
+        autoScroller?.stop()
+        autoScroller = nil
+        stopManualScrollCapture()
         removeScrollCaptureKeyMonitor()
         let finishingCapturer = scrollCapturer
-        finishingCapturer?.onPreviewUpdated = nil
         scrollCapturer = nil
         scrollCaptureControlWindow?.dismiss()
         scrollCaptureControlWindow = nil
@@ -1485,8 +1730,15 @@ class EditWindowController {
             finishScrollCapture(stitchedImage: nil)
             return
         }
-        finishingCapturer.stopAndStitch { [weak self] stitchedImage in
-            self?.finishScrollCapture(stitchedImage: stitchedImage)
+        finishingCapturer.stopAndStitch { [weak self] image, incomplete in
+            guard let self, self.isScrollCaptureFinalizing else { return }
+            let scale = self.screen.backingScaleFactor
+            self.finishScrollCapture(stitchedImage: image.map { ScreenCapturer.windowImage(from: $0, scale: scale) })
+            if image == nil {
+                ToastWindow.show(message: "长截图采集失败，请检查录屏权限和选区大小", on: self.screen)
+            } else if incomplete {
+                ToastWindow.show(message: "已保留成功拼接的部分，请检查末尾内容", on: self.screen)
+            }
         }
     }
 
@@ -1646,7 +1898,7 @@ class EditWindowController {
                 ToastWindow.show(message: L10n.screenshotCompressionFailed, on: targetScreen, duration: 3.0)
             case .success(let output):
                 do {
-                    let destination: URL
+                    let requestedDestination: URL
                     if let destinationOverride {
                         // P1-16: 面板返回的目标扩展名与实际编码格式校正一致
                         //（用户可能在面板中改掉扩展名），否则产出扩展名与内容
@@ -1656,28 +1908,24 @@ class EditWindowController {
                             let baseName = destinationOverride
                                 .deletingPathExtension()
                                 .lastPathComponent
-                            destination = destinationOverride
+                            requestedDestination = destinationOverride
                                 .deletingLastPathComponent()
                                 .appendingPathComponent("\(baseName).\(quality.fileExtension)")
                         } else {
-                            destination = destinationOverride
+                            requestedDestination = destinationOverride
                         }
-                        try FileManager.default.createDirectory(
-                            at: destination.deletingLastPathComponent(),
-                            withIntermediateDirectories: true
-                        )
                     } else {
                         let filename = FilenameTemplate.imageFileName(
                             for: finalImage,
                             fileExtension: output.fileExtension,
                             imageSize: output.pixelSize
                         )
-                        destination = try SaveDestination.uniqueFile(
-                            in: Defaults.screenshotSaveDirectory,
-                            fileName: filename
-                        )
+                        requestedDestination = Defaults.screenshotSaveDirectory.appendingPathComponent(filename)
                     }
-                    try output.data.write(to: destination, options: .atomic)
+                    let destination = try SaveDestination.save(
+                        to: requestedDestination,
+                        replacing: requestedDestination == destinationOverride
+                    ) { try output.data.write(to: $0) }
                     let directoryPath = SaveDestination.displayPath(destination.deletingLastPathComponent())
                     ToastWindow.show(message: L10n.screenshotSaved(to: directoryPath), on: targetScreen)
                     if Defaults.autoRevealSavedFiles {
@@ -2277,57 +2525,76 @@ class EditWindowController {
         }
     }
 
-    func undoFromKeyboard(for event: NSEvent) -> Bool {
-        guard !isScrollCaptureBusy, !isCropping else { return false }
-        return canvasView?.undoFromKeyboard(for: event) ?? false
-    }
-
-    func redoFromKeyboard(for event: NSEvent) -> Bool {
-        guard !isScrollCaptureBusy, !isCropping else { return false }
-        return canvasView?.redoFromKeyboard(for: event) ?? false
-    }
-
-    func handleAnnotationClipboardShortcutFromKeyboard(for event: NSEvent) -> Bool {
-        guard !isScrollCaptureBusy, !isCropping else { return false }
-        return canvasView?.handleAnnotationClipboardShortcutFromKeyboard(for: event) ?? false
-    }
-
-    func nudgeSelectedAnnotationFromKeyboard(for event: NSEvent) -> Bool {
-        guard !isScrollCaptureBusy, !isCropping else { return false }
-        return canvasView?.nudgeSelectedAnnotationFromKeyboard(for: event) ?? false
-    }
-
-    func deleteSelectedAnnotationFromKeyboard(for event: NSEvent) -> Bool {
-        guard !isScrollCaptureBusy, !isCropping else { return false }
-        return canvasView?.deleteSelectedAnnotationFromKeyboard(for: event) ?? false
-    }
-
+    /// 编辑器快捷键统一入口：按配置（EditorHotkeyAction）匹配事件并分发。
+    /// 保存/复制也会命中此处的 default（⌘S / Enter），但它们在
+    /// OverlayWindowController 键盘链更早处已被 eventMatchesFileSaveHotkey /
+    /// eventMatchesClipboardHotkey 消费，此处等同兜底。
     func handleEditorShortcutFromKeyboard(for event: NSEvent) -> Bool {
         guard !isScrollCaptureBusy, !isCropping else { return false }
-
-        // 配置的编辑器操作快捷键（钉图/取消）。保存/复制在 OverlayWindowController
-        // 键盘链更早处（eventMatchesFileSaveHotkey/eventMatchesClipboardHotkey）处理。
-        // 默认 P/X 与原硬编码一致；用户在设置页改键后旧键位不再生效。
-        if let capture = HotkeyManager.shared.settings?.captureSettings {
-            if capture.shortcut(for: .pin).matches(event) {
-                pin()
-                return true
-            }
-            if capture.shortcut(for: .cancel).matches(event) {
-                close()
-                return true
-            }
+        guard let capture = HotkeyManager.shared.settings?.captureSettings,
+              let action = capture.editorAction(for: event) else {
+            return false
         }
+        return performEditorShortcut(action)
+    }
 
-        guard let shortcut = EditorKeyboardShortcut(event: event) else { return false }
-
-        switch shortcut {
+    /// 分发单个编辑器快捷键动作。返回是否已处理（供键盘链决定是否吞掉事件）。
+    private func performEditorShortcut(_ action: EditorHotkeyAction) -> Bool {
+        switch action {
+        case .pin:
+            pin()
+        case .cancel:
+            close()
+        case .save:
+            saveFromKeyboard()
+        case .copy:
+            confirmFromKeyboard()
         case .select:
             selectTool(.none)
-        case .tool(let tool):
-            selectTool(tool)
+        case .rectangle:
+            selectTool(.rectangle)
+        case .ellipse:
+            selectTool(.ellipse)
+        case .line:
+            selectTool(.line)
+        case .arrow:
+            selectTool(.arrow)
+        case .pen:
+            selectTool(.pen)
+        case .marker:
+            selectTool(.marker)
+        case .mosaic:
+            selectTool(.mosaic)
+        case .eraser:
+            selectTool(.eraser)
+        case .text:
+            selectTool(.text)
+        case .numbered:
+            selectTool(.numbered)
         case .fill:
             return toggleShapeFillFromKeyboard()
+        case .undo:
+            return canvasView?.undo() ?? false
+        case .redo:
+            return canvasView?.redo() ?? false
+        case .cutAnnotation:
+            return canvasView?.cutSelectedAnnotation() ?? false
+        case .copyAnnotation:
+            return canvasView?.copySelectedAnnotation() ?? false
+        case .pasteAnnotation:
+            return canvasView?.pasteCopiedAnnotation() ?? false
+        case .selectAllAnnotations:
+            return canvasView?.selectAllAnnotations() ?? false
+        case .deleteAnnotation:
+            return canvasView?.deleteSelectedAnnotation() ?? false
+        case .nudgeLeft:
+            return canvasView?.nudgeSelectedAnnotation(by: NSPoint(x: -1, y: 0)) ?? false
+        case .nudgeRight:
+            return canvasView?.nudgeSelectedAnnotation(by: NSPoint(x: 1, y: 0)) ?? false
+        case .nudgeDown:
+            return canvasView?.nudgeSelectedAnnotation(by: NSPoint(x: 0, y: -1)) ?? false
+        case .nudgeUp:
+            return canvasView?.nudgeSelectedAnnotation(by: NSPoint(x: 0, y: 1)) ?? false
         }
         return true
     }
@@ -2374,6 +2641,9 @@ class EditWindowController {
         cancelActiveColorSampler()
         isScrollCapturing = false
         isScrollCaptureFinalizing = false
+        autoScroller?.stop()
+        autoScroller = nil
+        stopManualScrollCapture()
         removeScrollCaptureKeyMonitor()
         scrollCapturer = nil
         isCropping = false
@@ -2752,39 +3022,6 @@ class EditWindowController {
     }
 }
 
-private enum EditorKeyboardShortcut {
-    case select
-    case tool(EditTool)
-    case fill
-
-    // 钉图(P)/取消(X)不在此处——已改为读配置的 EditorHotkeyAction
-    //（handleEditorShortcutFromKeyboard 开头匹配），支持设置页自定义。
-
-    init?(event: NSEvent) {
-        let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard modifiers.intersection(blockedModifiers).isEmpty else { return nil }
-        guard let key = event.charactersIgnoringModifiers?.lowercased(), key.count == 1 else {
-            return nil
-        }
-
-        switch key {
-        case "v": self = .select
-        case "r": self = .tool(.rectangle)
-        case "o": self = .tool(.ellipse)
-        case "l": self = .tool(.line)
-        case "a": self = .tool(.arrow)
-        case "d": self = .tool(.pen)
-        case "h": self = .tool(.marker)
-        case "m": self = .tool(.mosaic)
-        case "e": self = .tool(.eraser)
-        case "f": self = .fill
-        case "t": self = .tool(.text)
-        case "n": self = .tool(.numbered)
-        default: return nil
-        }
-    }
-}
 
 // MARK: - Main Toolbar View
 
@@ -3541,7 +3778,8 @@ final class ScrollPreviewWindow: NSPanel {
         var y = anchorRect.maxY - windowH
         y = min(max(y, screenFrame.minY), screenFrame.maxY - windowH)
 
-        setFrame(NSRect(x: x, y: y, width: windowW, height: windowH), display: true)
+        let target = NSRect(x: x, y: y, width: windowW, height: windowH)
+        if frame != target { setFrame(target, display: true) }
 
         if !isVisible {
             orderFrontRegardless()

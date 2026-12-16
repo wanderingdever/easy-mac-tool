@@ -745,18 +745,11 @@ class EditCanvasView: NSView {
         return true
     }
 
-    func deleteSelectedAnnotationFromKeyboard(for event: NSEvent) -> Bool {
-        guard EditCanvasView.isSelectionDeleteKey(event) else { return false }
-        return deleteSelectedAnnotation()
-    }
-
-    func nudgeSelectedAnnotationFromKeyboard(for event: NSEvent) -> Bool {
+    /// 按位移量微调当前选中的标注（方向键）。命中即返回 true。
+    @discardableResult
+    func nudgeSelectedAnnotation(by delta: NSPoint) -> Bool {
         let indexes = validSelectedIndexes
-        guard
-            activeTextField == nil,
-            let delta = EditCanvasView.selectionNudgeDelta(for: event),
-            !indexes.isEmpty
-        else {
+        guard activeTextField == nil, !indexes.isEmpty else {
             return false
         }
         recordUndo()
@@ -771,32 +764,6 @@ class EditCanvasView: NSView {
         needsDisplay = true
         refreshCursorAtCurrentLocation()
         return true
-    }
-
-    func undoFromKeyboard(for event: NSEvent) -> Bool {
-        guard EditCanvasView.isUndoKey(event) else { return false }
-        return undo()
-    }
-
-    func redoFromKeyboard(for event: NSEvent) -> Bool {
-        guard EditCanvasView.isRedoKey(event) else { return false }
-        return redo()
-    }
-
-    func handleAnnotationClipboardShortcutFromKeyboard(for event: NSEvent) -> Bool {
-        guard let shortcut = EditCanvasView.commandShortcutCharacter(for: event) else { return false }
-        switch shortcut {
-        case "x":
-            return cutSelectedAnnotation()
-        case "c":
-            return copySelectedAnnotation()
-        case "v":
-            return pasteCopiedAnnotation()
-        case "a":
-            return selectAllAnnotations()
-        default:
-            return false
-        }
     }
 
     @discardableResult
@@ -3985,63 +3952,11 @@ class EditCanvasView: NSView {
         updateCursor(at: local)
     }
 
+    // 编辑器快捷键统一由 EditWindowController.handleEditorShortcutFromKeyboard
+    // （配置驱动、由 OverlayWindowController 的 local monitor 分发）处理，
+    // 画布不再自行匹配硬编码键位。
     override func keyDown(with event: NSEvent) {
-        if undoFromKeyboard(for: event) {
-            return
-        }
-        if redoFromKeyboard(for: event) {
-            return
-        }
-        if handleAnnotationClipboardShortcutFromKeyboard(for: event) {
-            return
-        }
-        if nudgeSelectedAnnotationFromKeyboard(for: event) {
-            return
-        }
-        if deleteSelectedAnnotationFromKeyboard(for: event) {
-            return
-        }
         super.keyDown(with: event)
-    }
-
-    private static func isUndoKey(_ event: NSEvent) -> Bool {
-        commandShortcutCharacter(for: event) == "z"
-    }
-
-    private static func isRedoKey(_ event: NSEvent) -> Bool {
-        let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard modifiers.intersection(blockedModifiers).isEmpty else { return false }
-        return event.charactersIgnoringModifiers?.lowercased() == "z"
-    }
-
-    private static func commandShortcutCharacter(for event: NSEvent) -> String? {
-        let activeModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
-        let modifiers = event.modifierFlags.intersection(activeModifiers)
-        guard modifiers == .command else { return nil }
-        return event.charactersIgnoringModifiers?.lowercased()
-    }
-
-    private static func isSelectionDeleteKey(_ event: NSEvent) -> Bool {
-        let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard modifiers.intersection(blockedModifiers).isEmpty else { return false }
-        return event.keyCode == 51 || event.keyCode == 117
-    }
-
-    private static func selectionNudgeDelta(for event: NSEvent) -> NSPoint? {
-        let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard modifiers.intersection(blockedModifiers).isEmpty else { return nil }
-
-        let step: CGFloat = 1
-        switch event.keyCode {
-        case 123: return NSPoint(x: -step, y: 0) // Left Arrow
-        case 124: return NSPoint(x: step, y: 0)  // Right Arrow
-        case 125: return NSPoint(x: 0, y: -step) // Down Arrow
-        case 126: return NSPoint(x: 0, y: step)  // Up Arrow
-        default: return nil
-        }
     }
 }
 

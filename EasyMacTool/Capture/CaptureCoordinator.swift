@@ -9,20 +9,33 @@ final class CaptureCoordinator {
     private static let logger = Logger(subsystem: "com.easymactool", category: "CaptureCoordinator")
 
     private var overlayController: OverlayWindowController?
-    private var regionOverlayController: CaptureOverlayController?
     private var editorController: CaptureEditorController?
     private var countdownActive = false
 
-    /// P1-13: 任何捕获表面（截图遮罩/长截图选区遮罩/编辑器）激活时，
-    /// 拒绝弹出新的捕获表面。原各入口 guard 只查自身控制器互不交叉，
-    /// 截图遮罩期间按长截图热键会叠加第二个遮罩。
+    /// P1-13: 任何捕获表面（截图遮罩/编辑器）激活时，拒绝弹出新的捕获表面。
     private var isAnyCaptureSurfaceActive: Bool {
-        overlayController != nil || regionOverlayController != nil || editorController != nil
+        overlayController != nil || editorController != nil
+    }
+
+    /// 是否有任意捕获相关表面处于激活态（截图遮罩 / 编辑器 / 倒计时 / 录屏）。
+    /// 供窗口拖拽吸附等全局鼠标交互做互斥，避免截图、录屏期间误触发吸附。
+    static var isCaptureSurfaceActive: Bool { shared.hasActiveCaptureSurface }
+
+    private var hasActiveCaptureSurface: Bool {
+        isAnyCaptureSurfaceActive || countdownActive || RecordingController.shared.isActive
     }
 
     private init() {}
 
     func handle(_ action: CaptureHotkeyAction) {
+        // 功能触发时按需请求权限（方案 D1）：采集类动作缺屏幕录制权限时
+        // 不继续走采集（否则只会拿到黑帧/失败），而是请求权限并打开系统设置。
+        if action.requiresScreenRecording,
+           AccessibilityChecker.missingPermissions.contains(.screenRecording) {
+            _ = AccessibilityChecker.request([.screenRecording])
+            ToastWindow.show(message: "需要屏幕录制权限，已为你打开系统设置", duration: 3)
+            return
+        }
         switch action {
         case .screenshot:
             presentScreenshot()
@@ -34,8 +47,8 @@ final class CaptureCoordinator {
             pinClipboardImage()
         case .mergeImages:
             presentImageMerge()
-        case .longScreenshot:
-            presentLongScreenshot()
+        case .presetArea:
+            presentPresetAreaScreenshot()
         case .recording:
             presentRecording()
         case .stopRecording:
@@ -51,8 +64,8 @@ final class CaptureCoordinator {
             triggerContext: CaptureTriggerContext(source: .programmatic),
             // 与参考实现 startCapture 一致：总传 onRecordingSelection，使编辑器
             // 内「长截图」「录屏」按钮可用（isLiveScreenCaptureSession == true）。
-            onRecordingSelection: { rect, screen in
-                RecordingController.shared.start(rect: rect, screen: screen)
+            onRecordingSelection: { [weak self] rect, screen in
+                self?.startRecordingAfterCountdown(rect: rect, screen: screen)
             },
             onRequestFocusReturn: {
                 frontmost?.activate(options: [])
@@ -88,14 +101,46 @@ final class CaptureCoordinator {
         )
     }
 
+    /// 固定尺寸预设区域截图：遮罩出现后立即在光标处放一个配置尺寸的选区，
+    /// 只能整体拖动、单击/松开即完成（沿用普通截图 → 编辑器的完整链路）。
+    private func presentPresetAreaScreenshot() {
+        guard !isAnyCaptureSurfaceActive else { return }
+        let capture = AppSettings.shared.captureSettings
+        let size = NSSize(
+            width: max(50, capture.presetAreaWidth),
+            height: max(50, capture.presetAreaHeight)
+        )
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let controller = OverlayWindowController(
+            postCaptureAction: .edit,
+            fixedSizeAreaSize: size,
+            triggerContext: CaptureTriggerContext(source: .programmatic),
+            onRecordingSelection: { [weak self] rect, screen in
+                self?.startRecordingAfterCountdown(rect: rect, screen: screen)
+            },
+            onRequestFocusReturn: {
+                frontmost?.activate(options: [])
+            },
+            onComplete: { [weak self] image in
+                guard let self else { return }
+                self.overlayController = nil
+                if let image {
+                    Self.copyImageToClipboard(image)
+                }
+            }
+        )
+        overlayController = controller
+        controller.activate()
+    }
+
     private func presentRecording() {
         guard !isAnyCaptureSurfaceActive, !RecordingController.shared.isActive else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
         let controller = OverlayWindowController(
             postCaptureAction: .record,
             triggerContext: CaptureTriggerContext(source: .programmatic),
-            onRecordingSelection: { rect, screen in
-                RecordingController.shared.start(rect: rect, screen: screen)
+            onRecordingSelection: { [weak self] rect, screen in
+                self?.startRecordingAfterCountdown(rect: rect, screen: screen)
             },
             onRequestFocusReturn: {
                 frontmost?.activate(options: [])
@@ -108,43 +153,22 @@ final class CaptureCoordinator {
         controller.activate()
     }
 
-    private func presentLongScreenshot() {
-        guard !isAnyCaptureSurfaceActive else { return }
-        let frontmost = NSWorkspace.shared.frontmostApplication
-        // EAS-long-flow：长截图在选区遮罩内直接开抓（复刻 LongScreenShot 单遮罩
-        // 流程），滚动+裁剪都在 CaptureOverlayController 内部完成；结束后把裁剪
-        // 结果送进固定图编辑器标注。
-        regionOverlayController = CaptureOverlayController(mode: .scroll) { [weak self] result in
-            guard let self else { return }
-            self.regionOverlayController = nil
-            switch result {
-            case let .longResult(image, screen):
-                self.presentEditorForLongResult(image, on: screen, restoreFocus: frontmost)
-            default:
-                frontmost?.activate(options: [])
-            }
-        }
-        regionOverlayController?.present()
-    }
+    // MARK: - Recording
 
-    /// 长截图滚动+裁剪后的结果 → 固定图编辑器标注 → 确认复制并归还前台。
-    private func presentEditorForLongResult(
-        _ image: NSImage,
-        on screen: NSScreen,
-        restoreFocus frontmost: NSRunningApplication?
-    ) {
-        guard image.size.width > 0, image.size.height > 0 else {
-            frontmost?.activate(options: [])
+    /// 触发录屏：按设置先显示倒计时，结束后再真正开始录制（Esc 可取消）。
+    private func startRecordingAfterCountdown(rect: NSRect, screen: NSScreen) {
+        let seconds = Defaults.recordingCountdownSeconds
+        guard seconds > 0 else {
+            RecordingController.shared.start(rect: rect, screen: screen)
             return
         }
-        editorController = CaptureEditorController(image: image, on: screen) { [weak self] finalImage in
-            guard let self else { return }
-            self.editorController = nil
-            if let finalImage {
-                Self.copyImageToClipboard(finalImage)
-            }
-            frontmost?.activate(options: [])
-        }
+        CountdownWindow.start(
+            seconds: seconds,
+            onFinish: {
+                RecordingController.shared.start(rect: rect, screen: screen)
+            },
+            onCancel: {}
+        )
     }
 
     private static func copyImageToClipboard(_ image: NSImage) {

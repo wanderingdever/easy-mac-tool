@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-final class GIFEncoder {
+nonisolated final class GIFEncoder {
     private let url: URL
     private let targetFPS: Int
     private let sourceEstimatedFPS: Int

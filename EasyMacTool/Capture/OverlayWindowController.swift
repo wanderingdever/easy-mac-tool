@@ -68,6 +68,10 @@ class OverlayWindowController {
     private var screenFramesByDisplayID: [CGDirectDisplayID: NSRect] = [:]
     private var escLocalMonitor: Any?
     private var escGlobalMonitor: Any?
+    /// Shift 多窗口截图的修饰键监听（local 覆盖本 app 事件，global 兜底）。
+    private var shiftFlagsLocalMonitor: Any?
+    private var shiftFlagsGlobalMonitor: Any?
+    private var multiWindowShiftHeld = false
     private var leftMouseLocalMonitor: Any?
     private var rightMouseLocalMonitor: Any?
     private var rightMouseGlobalMonitor: Any?
@@ -87,6 +91,7 @@ class OverlayWindowController {
     private let triggerContext: CaptureTriggerContext?
     private let onFirstFramePresented: (() -> Void)?
     private var screenSnapshots: [CGDirectDisplayID: CGImage] = [:]
+    private var waitingForDesktop = false
     private var selectionViewsByDisplayID: [CGDirectDisplayID: SelectionView] = [:]
     private var expectedSnapshotDisplayIDs = Set<CGDirectDisplayID>()
     private var failedSnapshotDisplayIDs = Set<CGDirectDisplayID>()
@@ -107,8 +112,13 @@ class OverlayWindowController {
     private let presetImage: NSImage?
     /// In image-edit mode, where `presetImage` came from. nil otherwise.
     private let presetSource: PresetSource?
+    /// 固定尺寸预设区域模式：非 nil 时遮罩呈现后立即放一个该尺寸的选区
+    /// （只能整体拖动、单击/松开即完成）。
+    private let fixedSizeAreaSize: NSSize?
     private let suspendedDraft: SuspendedEditDraft?
     private let keepsEditorAcrossSpaces: Bool
+    /// 跨屏多窗口：一次性合成好的底图（普通单屏走 preSnapshot 裁剪，不用它）。
+    private var composedOverrideImage: NSImage?
     private var presentationScheduled = false
     /// Bumped whenever a presentation starts or ends so stale asynchronous
     /// snapshot/window-list callbacks cannot mutate a newer overlay session.
@@ -205,6 +215,7 @@ class OverlayWindowController {
 
     init(
         postCaptureAction: PostCaptureAction = .edit,
+        fixedSizeAreaSize: NSSize? = nil,
         triggerContext: CaptureTriggerContext = CaptureTriggerContext(source: .programmatic),
         snapshotProvider: ScreenSnapshotProviding = ScreenSnapshotProvider.shared,
         windowSnapshotLoader: @escaping WindowSnapshotLoader = {
@@ -239,6 +250,7 @@ class OverlayWindowController {
     ) {
         self.presetImage = nil
         self.presetSource = nil
+        self.fixedSizeAreaSize = fixedSizeAreaSize
         self.suspendedDraft = nil
         self.keepsEditorAcrossSpaces = false
         self.postCaptureAction = postCaptureAction
@@ -268,6 +280,7 @@ class OverlayWindowController {
     ) {
         self.presetImage = presetImage
         self.presetSource = presetSource
+        self.fixedSizeAreaSize = nil
         self.suspendedDraft = nil
         self.keepsEditorAcrossSpaces = keepsEditorAcrossSpaces
         self.postCaptureAction = .edit
@@ -309,6 +322,7 @@ class OverlayWindowController {
     ) {
         self.presetImage = nil
         self.presetSource = nil
+        self.fixedSizeAreaSize = nil
         self.suspendedDraft = suspendedDraft
         self.keepsEditorAcrossSpaces = suspendedDraft.keepsEditorAcrossSpaces
         self.postCaptureAction = .edit
@@ -381,6 +395,7 @@ class OverlayWindowController {
         let generation = presentationGeneration
         sessionEnded = false
         screenSnapshots.removeAll()
+        waitingForDesktop = shouldCaptureSnapshots
         selectionViewsByDisplayID.removeAll()
         failedSnapshotDisplayIDs.removeAll()
         snapshotCaptureFinished = false
@@ -399,11 +414,15 @@ class OverlayWindowController {
 
         startWindowEnumeration(generation: generation)
         startSnapshotCapture(targets: targets, generation: generation)
-        if let presentationBlocker {
-            if !shouldCaptureSnapshots {
-                dismissPresentationBlockerIfActive(presentationBlocker)
-                scheduleOverlayPresentation(generation: generation)
+        // Keep the previous app active while the provider captures all displays
+        // concurrently. A slow display must not block the main run loop.
+        if shouldCaptureSnapshots {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.finishDeferredPresentationIfReady(generation: generation)
             }
+        } else if let presentationBlocker {
+            dismissPresentationBlockerIfActive(presentationBlocker)
+            scheduleOverlayPresentation(generation: generation)
         } else {
             presentOverlay(generation: generation)
         }
@@ -417,10 +436,11 @@ class OverlayWindowController {
               generation == presentationGeneration,
               !sessionEnded else { return }
         triggerContext?.mark(.snapshotCaptureStarted)
+
         let context = triggerContext
         snapshotCancellation = snapshotProvider.capture(targets: targets) { [weak self] event in
             context?.mark(.snapshotResultReady)
-            MainRunLoopScheduler.perform {
+            MainRunLoopScheduler.perform { [weak self] in
                 self?.handleSnapshotEvent(event, generation: generation)
             }
         }
@@ -456,7 +476,7 @@ class OverlayWindowController {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = snapshotLoader(primaryScreenArea)
             context?.mark(.windowEnumerationReady)
-            MainRunLoopScheduler.perform {
+            MainRunLoopScheduler.perform { [weak self] in
                 guard let self,
                       generation == self.presentationGeneration,
                       !self.sessionEnded else { return }
@@ -491,49 +511,31 @@ class OverlayWindowController {
                 )
             }
             resumePendingSelectionIfReady(displayID: displayID)
-            finishDeferredPresentationIfReady(
-                displayID: displayID,
-                generation: generation
-            )
         case .failure(let displayID, _):
             failedSnapshotDisplayIDs.insert(displayID)
             if pendingSelection?.displayID == displayID {
                 finishSelectionCaptureFailure()
             }
-            finishDeferredPresentationIfReady(
-                displayID: displayID,
-                generation: generation
-            )
         case .finished:
             snapshotCaptureFinished = true
             if let pendingSelection,
                screenSnapshots[pendingSelection.displayID] == nil {
                 finishSelectionCaptureFailure()
             }
-            finishDeferredPresentationIfReady(
-                generation: generation,
-                force: true
-            )
+            finishDeferredPresentationIfReady(generation: generation)
         }
     }
 
-    private func finishDeferredPresentationIfReady(
-        displayID: CGDirectDisplayID? = nil,
-        generation: Int,
-        force: Bool = false
-    ) {
-        guard let presentationBlocker = deferredPresentationBlocker,
-              generation == presentationGeneration,
-              !sessionEnded else { return }
-        if !force,
-           let firstFrameTargetDisplayID,
-           displayID != firstFrameTargetDisplayID {
-            return
+    private func finishDeferredPresentationIfReady(generation: Int) {
+        guard waitingForDesktop, generation == presentationGeneration, !sessionEnded else { return }
+        waitingForDesktop = false
+        if let blocker = deferredPresentationBlocker {
+            deferredPresentationBlocker = nil
+            dismissPresentationBlockerIfActive(blocker)
+            scheduleOverlayPresentation(generation: generation)
+        } else {
+            presentOverlay(generation: generation)
         }
-
-        deferredPresentationBlocker = nil
-        dismissPresentationBlockerIfActive(presentationBlocker)
-        scheduleOverlayPresentation(generation: generation)
     }
 
     private func activePresentationBlocker() -> PresentationBlocker? {
@@ -589,9 +591,8 @@ class OverlayWindowController {
             }
         }
 
-        // The transparent selection shell is deliberately created without
-        // waiting for frozen pixels. Until a snapshot arrives, AppKit simply
-        // reveals the live desktop through the clear panel.
+        // On timeout the clear shell can reveal the live desktop until the
+        // remaining displays finish. A late result is scoped to this generation.
         for screen in NSScreen.screens {
             let window = OverlayPanelPool.shared.lease(for: screen)
             let surfacePresentationToken = window.surfacePresentationToken
@@ -672,21 +673,6 @@ class OverlayWindowController {
                 return nil
             }
             if self?.editController?.confirmCropFromKeyboard(for: event) == true {
-                return nil
-            }
-            if self?.editController?.undoFromKeyboard(for: event) == true {
-                return nil
-            }
-            if self?.editController?.redoFromKeyboard(for: event) == true {
-                return nil
-            }
-            if self?.editController?.handleAnnotationClipboardShortcutFromKeyboard(for: event) == true {
-                return nil
-            }
-            if self?.editController?.nudgeSelectedAnnotationFromKeyboard(for: event) == true {
-                return nil
-            }
-            if self?.editController?.deleteSelectedAnnotationFromKeyboard(for: event) == true {
                 return nil
             }
             if event.keyCode == 53 { // Escape
@@ -775,6 +761,11 @@ class OverlayWindowController {
             // the previous frontmost app before this point and restores focus
             // via onRequestFocusReturn when the capture session ends.
             NSApp.activate(ignoringOtherApps: true)
+            if let fixedSizeAreaSize {
+                enterFixedSizeAreaSelection(fixedSizeAreaSize)
+            } else {
+                registerMultiWindowShiftMonitors()
+            }
         } else {
             // Skip cursor push so tearDown's pop doesn't strip an unrelated cursor.
             cursorPopped = true
@@ -891,7 +882,7 @@ class OverlayWindowController {
     }
 
     private var usesAspectRatioSelection: Bool {
-        guard presetImage == nil, suspendedDraft == nil else { return false }
+        guard presetImage == nil, suspendedDraft == nil, fixedSizeAreaSize == nil else { return false }
         switch postCaptureAction {
         case .edit, .record:
             return true
@@ -932,6 +923,8 @@ class OverlayWindowController {
     private func cycleSelectionAspectRatioFromKeyboard(for event: NSEvent) -> Bool {
         guard usesAspectRatioSelection else { return false }
         guard editController == nil, event.keyCode == 15 else { return false }
+        // 多窗口模式下 R 无意义：切换宽高比会覆盖 chip 的多选提示。
+        guard !activeSelectionViews.contains(where: \.isMultiWindowSelectionActive) else { return false }
         let modifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
         guard event.modifierFlags.intersection(modifierMask).isEmpty else { return false }
 
@@ -979,34 +972,8 @@ class OverlayWindowController {
         let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(cursorPoint) })
             ?? NSScreen.screens.first
         guard let screen = targetScreen else { return }
-        guard let window = windows.first(where: { $0.screen == screen }),
-              let selectionView = window.contentView as? SelectionView else { return }
-
-        let displayMetrics = Self.displayMetrics(for: presetImage.size, on: screen)
-        let imageSize = displayMetrics.viewportSize
-        let visibleRect = Self.visibleRectInSelectionView(for: screen)
-        let centeredOrigin = NSPoint(
-            x: visibleRect.midX - imageSize.width / 2,
-            y: visibleRect.midY - imageSize.height / 2
-        )
-        let viewRect = NSRect(origin: centeredOrigin, size: imageSize)
-
-        selectionView.updateSelectionRect(viewRect)
-        selectionView.selectionSizeLabelOverride = Self.scaleLabelText(
-            imageSize: presetImage.size,
-            displaySize: displayMetrics.canvasSize
-        )
-        // Lock immediately so user can't drag/resize a fixed-image canvas.
-        selectionView.selectionLocked = true
-        selectionView.selectionInteractionEnabled = false
-
-        // Drive the same path as a real selection completion. The captureRect
-        // is irrelevant because the editor uses overrideBaseImage, but we
-        // pass a sensible value derived from the selection rect.
-        selectionDidComplete(rect: viewRect, inView: selectionView, isWindowSelection: false, windowID: nil)
 
         // Pin a hint to the center of the loaded image: X exits editing.
-        let anchorRect = convertToScreenRect(viewRect, view: selectionView)
         let hint: String
         switch presetSource {
         case .clipboard:
@@ -1020,11 +987,247 @@ class OverlayWindowController {
         case .finder, nil:
             hint = L10n.finderEditExitHint
         }
+        presentFixedImageInEditor(presetImage, screen: screen, hint: hint)
+    }
+
+    /// 把一张已固定/已合成的图片按「适配屏幕」的尺寸居中呈现，并直接进入
+    /// 编辑器。钉图 / 剪贴板 / 合并 / 跨屏多窗口共用这条路径。
+    ///
+    /// 跨屏多窗口的并集可能远大于单屏，若按原始屏幕坐标摆放，编辑器画布会
+    /// 落到宿主屏之外——因此统一缩放居中。
+    private func presentFixedImageInEditor(_ image: NSImage, screen: NSScreen, hint: String) {
+        guard let window = windows.first(where: { $0.screen == screen }),
+              let selectionView = window.contentView as? SelectionView else { return }
+
+        let displayMetrics = Self.displayMetrics(for: image.size, on: screen)
+        let imageSize = displayMetrics.viewportSize
+        let visibleRect = Self.visibleRectInSelectionView(for: screen)
+        let viewRect = NSRect(
+            origin: NSPoint(
+                x: visibleRect.midX - imageSize.width / 2,
+                y: visibleRect.midY - imageSize.height / 2
+            ),
+            size: imageSize
+        )
+
+        selectionView.updateSelectionRect(viewRect)
+        selectionView.selectionSizeLabelOverride = Self.scaleLabelText(
+            imageSize: image.size,
+            displaySize: displayMetrics.canvasSize
+        )
+        // Lock immediately so user can't drag/resize a fixed-image canvas.
+        selectionView.selectionLocked = true
+        selectionView.selectionInteractionEnabled = false
+
+        // Drive the same path as a real selection completion. The captureRect
+        // is irrelevant because the editor uses overrideBaseImage, but we
+        // pass a sensible value derived from the selection rect.
+        selectionDidComplete(rect: viewRect, inView: selectionView, isWindowSelection: false, windowID: nil)
+
+        let anchorRect = convertToScreenRect(viewRect, view: selectionView)
         ToastWindow.show(
             message: hint,
             centerAnchor: NSPoint(x: anchorRect.midX, y: anchorRect.midY),
             duration: 3.0
         )
+    }
+
+    /// 固定尺寸预设区域模式：在光标所在屏放一个固定尺寸选区，居中于光标、
+    /// 钳制在屏内；锁定后点击选区外不新建选区，拖动或单击选区内部即完成。
+    private func enterFixedSizeAreaSelection(_ size: NSSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        let cursorPoint = NSEvent.mouseLocation
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(cursorPoint) })
+            ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen = targetScreen,
+              let window = windows.first(where: { $0.screen == screen }),
+              let selectionView = window.contentView as? SelectionView
+        else { return }
+
+        // 固定尺寸与「上次选区宽高比」互斥。
+        selectionView.aspectRatio = nil
+        selectionView.showsResizeHandles = false
+
+        let windowPoint = window.convertPoint(fromScreen: cursorPoint)
+        let cursorInView = selectionView.convert(windowPoint, from: nil)
+        let fitted = NSSize(
+            width: min(size.width, selectionView.bounds.width),
+            height: min(size.height, selectionView.bounds.height)
+        )
+        var origin = NSPoint(
+            x: cursorInView.x - fitted.width / 2,
+            y: cursorInView.y - fitted.height / 2
+        )
+        origin.x = max(0, min(selectionView.bounds.width - fitted.width, origin.x))
+        origin.y = max(0, min(selectionView.bounds.height - fitted.height, origin.y))
+
+        selectionView.updateSelectionRect(NSRect(origin: origin, size: fitted))
+        selectionView.selectionLocked = true
+        selectionView.selectionInteractionEnabled = true
+        chipWindow?.updateText(L10n.presetAreaCursorChip)
+    }
+
+    /// 注册 Shift 多窗口截图监听。
+    ///
+    /// ⌘⇧A 是默认截图键，遮罩出现时 Shift 很可能仍被按住——先同步当前状态，
+    /// 只在「后续真正按下 Shift」的 false→true 跃迁才进入多窗口模式。
+    /// local monitor 覆盖遮罩为 key window 时的事件，global monitor 作兜底。
+    private func registerMultiWindowShiftMonitors() {
+        multiWindowShiftHeld = NSEvent.modifierFlags.contains(.shift)
+
+        shiftFlagsLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.handleMultiWindowModifierChange(event.modifierFlags)
+            return event
+        }
+        shiftFlagsGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.handleMultiWindowModifierChange(event.modifierFlags)
+        }
+    }
+
+    private func handleMultiWindowModifierChange(_ flags: NSEvent.ModifierFlags) {
+        guard editController == nil, !sessionEnded else { return }
+        let held = flags.contains(.shift)
+        // 两个 monitor 的去重闸门：同一按键状态只处理一次跃迁。
+        guard held != multiWindowShiftHeld else { return }
+        multiWindowShiftHeld = held
+        setMultiWindowMode(held)
+    }
+
+    private func setMultiWindowMode(_ enabled: Bool) {
+        if enabled {
+            activeSelectionViews.forEach { $0.setMultiWindowMode(true) }
+            chipWindow?.updateText(L10n.multiWindowSelectionChip)
+            return
+        }
+
+        // 松开 Shift：收集所有屏的多选结果（每屏各自钳制在屏内），全部固化为
+        // 选中态并退出多选模式。
+        let contributions = activeSelectionViews.compactMap {
+            view -> (view: SelectionView, unionInView: NSRect, onScreen: NSRect)? in
+            guard let unionInView = view.multiWindowUnionRect else { return nil }
+            return (view, unionInView, convertToScreenRect(unionInView, view: view))
+        }
+        guard !contributions.isEmpty else {
+            activeSelectionViews.forEach { $0.setMultiWindowMode(false) }
+            chipWindow?.updateText(currentCursorChipText)
+            return
+        }
+        contributions.forEach { $0.view.finalizeMultiWindowSelection() }
+        activeSelectionViews.forEach { $0.setMultiWindowMode(false) }
+        chipWindow?.dismiss()
+        chipWindow = nil
+
+        if contributions.count == 1, let only = contributions.first {
+            selectionDidComplete(
+                rect: only.unionInView,
+                inView: only.view,
+                isWindowSelection: false,
+                windowID: nil
+            )
+            return
+        }
+        completeMultiScreenSelection(contributions)
+    }
+
+    /// 跨屏多窗口：把各屏选中区域的快照按全局并集合成到一张图，再按「固定图片」
+    /// 路径缩放到宿主屏内进入编辑器（并集可能远大于单屏）。
+    private func completeMultiScreenSelection(
+        _ contributions: [(view: SelectionView, unionInView: NSRect, onScreen: NSRect)]
+    ) {
+        guard let composed = composeMultiScreenSelection(contributions) else {
+            // 合成失败：退回光标所在屏（或第一份）的单屏结果，避免整体失败。
+            let fallback = contributions.first { $0.view.window?.screen == screenForMouseLocation() }
+                ?? contributions[0]
+            selectionDidComplete(
+                rect: fallback.unionInView,
+                inView: fallback.view,
+                isWindowSelection: false,
+                windowID: nil
+            )
+            return
+        }
+        guard let screen = contributions.first?.view.window?.screen
+            ?? screenForMouseLocation()
+            ?? NSScreen.main else { return }
+        composedOverrideImage = composed.image
+        presentFixedImageInEditor(
+            composed.image,
+            screen: screen,
+            hint: L10n.multiWindowEditExitHint
+        )
+    }
+
+    /// 把各屏快照按全局并集裁剪后合成到一张位图。各屏与并集都用「y 向上」的
+    /// AppKit 坐标，因此只需按各自原点做平移，无需翻转。
+    ///
+    /// 目标位图按参与屏中最大的 backingScaleFactor 取像素，避免 Retina 屏降采样。
+    private func composeMultiScreenSelection(
+        _ contributions: [(view: SelectionView, unionInView: NSRect, onScreen: NSRect)]
+    ) -> (image: NSImage, unionScreenRect: NSRect)? {
+        guard let first = contributions.first else { return nil }
+        let union = contributions.dropFirst().reduce(first.onScreen) { $0.union($1.onScreen) }
+        guard union.width > 1, union.height > 1 else { return nil }
+
+        let scale = contributions.compactMap { $0.view.window?.screen?.backingScaleFactor }.max() ?? 2
+        let pixelWidth = max(1, Int((union.width * scale).rounded()))
+        let pixelHeight = max(1, Int((union.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelWidth,
+            pixelsHigh: pixelHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = union.size
+        guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        for entry in contributions {
+            guard let screen = entry.view.window?.screen else { continue }
+            let displayID = screen.deviceDescription[
+                NSDeviceDescriptionKey("NSScreenNumber")
+            ] as? CGDirectDisplayID
+            // 以控制器手中的快照为准（视图可能尚未被喂入快照），再退回视图自带的那份。
+            let snapshot: NSImage?
+            if let displayID, let cgImage = screenSnapshots[displayID] {
+                snapshot = NSImage(cgImage: cgImage, size: screen.frame.size)
+            } else {
+                snapshot = entry.view.backgroundSnapshot
+            }
+            guard let snapshot else { continue }
+            let visible = entry.onScreen.intersection(screen.frame)
+            guard !visible.isNull, visible.width > 0, visible.height > 0 else { continue }
+            let source = NSRect(
+                x: visible.minX - screen.frame.minX,
+                y: visible.minY - screen.frame.minY,
+                width: visible.width,
+                height: visible.height
+            )
+            let destination = NSRect(
+                x: visible.minX - union.minX,
+                y: visible.minY - union.minY,
+                width: visible.width,
+                height: visible.height
+            )
+            snapshot.draw(
+                in: destination,
+                from: source,
+                operation: .copy,
+                fraction: 1
+            )
+        }
+        context.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let image = NSImage(size: union.size)
+        image.addRepresentation(rep)
+        return (image, union)
     }
 
     private func enterSuspendedSelection() {
@@ -1217,6 +1420,9 @@ class OverlayWindowController {
 
         if let m = escLocalMonitor { NSEvent.removeMonitor(m); escLocalMonitor = nil }
         if let m = escGlobalMonitor { NSEvent.removeMonitor(m); escGlobalMonitor = nil }
+        if let m = shiftFlagsLocalMonitor { NSEvent.removeMonitor(m); shiftFlagsLocalMonitor = nil }
+        if let m = shiftFlagsGlobalMonitor { NSEvent.removeMonitor(m); shiftFlagsGlobalMonitor = nil }
+        multiWindowShiftHeld = false
         if let m = magnifierLensPanelKeyDownGlobalMonitor { NSEvent.removeMonitor(m); magnifierLensPanelKeyDownGlobalMonitor = nil }
         if let m = mouseMovedLocalMonitor { NSEvent.removeMonitor(m); mouseMovedLocalMonitor = nil }
         if let m = mouseMovedGlobalMonitor { NSEvent.removeMonitor(m); mouseMovedGlobalMonitor = nil }
@@ -1230,6 +1436,7 @@ class OverlayWindowController {
         }
         windows.removeAll()
         screenSnapshots.removeAll()
+        composedOverrideImage = nil
         selectionViewsByDisplayID.removeAll()
         expectedSnapshotDisplayIDs.removeAll()
         failedSnapshotDisplayIDs.removeAll()
@@ -1383,8 +1590,11 @@ class OverlayWindowController {
 
 extension OverlayWindowController: SelectionViewDelegate {
     func selectionDidStart(reason: SelectionStartReason) {
-        chipWindow?.dismiss()
-        chipWindow = nil
+        // 多窗口模式的 chip 是「松开 Shift 完成」的唯一提示，自由框选期间要留住。
+        if !activeSelectionViews.contains(where: \.isMultiWindowSelectionActive) {
+            chipWindow?.dismiss()
+            chipWindow = nil
+        }
         // The magnifier belongs to the initial selection gesture only. Once a
         // selection exists, resizing or moving it should preserve the frame's
         // own cursor affordances instead of restoring the startup lens.
@@ -1478,6 +1688,9 @@ extension OverlayWindowController: SelectionViewDelegate {
     private func lockSelectionForCompletion(activeWindow: NSWindow) {
         for case let selectionView as SelectionView in windows.compactMap(\.contentView) {
             selectionView.selectionLocked = true
+            // 固定尺寸模式在定位阶段隐藏了控制点；完成时复位，保证进入编辑器后
+            // 与普通区域截图的把手行为完全一致。
+            selectionView.showsResizeHandles = true
         }
         for existingWindow in windows where existingWindow != activeWindow {
             existingWindow.orderOut(nil)
@@ -1608,6 +1821,9 @@ extension OverlayWindowController: SelectionViewDelegate {
         switch postCaptureAction {
         case .edit:
             // 与参考实现一致：截图选区完成后直接进入编辑器。
+            // 跨屏多窗口已把各屏快照合成为一张图，这里作为固定底图交给编辑器。
+            let overrideBaseImage = presetImage ?? composedOverrideImage
+            composedOverrideImage = nil
             showEditor(
                 captureRect: request.captureRect,
                 screen: request.screen,
@@ -1615,7 +1831,7 @@ extension OverlayWindowController: SelectionViewDelegate {
                 selectionViewRect: request.rect,
                 hostSelectionView: request.selectionView,
                 preSnapshot: preSnapshot,
-                overrideBaseImage: presetImage,
+                overrideBaseImage: overrideBaseImage,
                 windowBaseImage: windowBaseImage,
                 isWindowCapture: shouldApplyWindowEffects
             )

@@ -1,7 +1,24 @@
 import Foundation
+import os
+
+nonisolated enum InteractionTrace {
+    static let log = OSLog(subsystem: "com.easy.EasyMacTool", category: .pointsOfInterest)
+
+    static func begin(_ name: StaticString) -> OSSignpostID {
+        guard log.signpostsEnabled else { return .invalid }
+        let id = OSSignpostID(log: log)
+        os_signpost(.begin, log: log, name: name, signpostID: id)
+        return id
+    }
+
+    static func end(_ name: StaticString, _ id: OSSignpostID) {
+        guard id != .invalid else { return }
+        os_signpost(.end, log: log, name: name, signpostID: id)
+    }
+}
 
 /// Preserves the screenshot trigger API used across asynchronous capture paths.
-struct CaptureTriggerContext: @unchecked Sendable {
+nonisolated struct CaptureTriggerContext: Sendable {
     enum Source: String, Sendable {
         case keyboardShortcut = "keyboard-shortcut"
         case doubleCommand = "double-command"
@@ -32,8 +49,8 @@ struct CaptureTriggerContext: @unchecked Sendable {
     }
 }
 
-/// No-op compatibility surface retained so trigger plumbing stays unchanged.
-final class CaptureLatencyTrace: @unchecked Sendable {
+/// One correlated interval per trigger, including time spent waiting for the UI.
+nonisolated final class CaptureLatencyTrace: @unchecked Sendable {
     enum Stage: String, Sendable {
         case carbonEventReceived = "carbon-event-received"
         case doubleCommandDetected = "double-command-detected"
@@ -62,13 +79,33 @@ final class CaptureLatencyTrace: @unchecked Sendable {
         case rerouted
     }
 
-    init(
-        sessionID _: UUID,
-        source _: CaptureTriggerContext.Source,
-        eventUptime _: TimeInterval
-    ) {}
+    private let id: OSSignpostID
+    private let start: TimeInterval
+    private let lock = NSLock()
+    private var finished = false
 
-    func mark(_: Stage) {}
+    init(sessionID _: UUID, source: CaptureTriggerContext.Source, eventUptime: TimeInterval) {
+        id = InteractionTrace.begin("Capture")
+        start = eventUptime
+        if id != .invalid {
+            os_signpost(.event, log: InteractionTrace.log, name: "Trigger", signpostID: id,
+                        "%{public}s", source.rawValue)
+        }
+    }
 
-    func finish(_: Outcome) {}
+    func mark(_ stage: Stage) {
+        guard id != .invalid else { return }
+        os_signpost(.event, log: InteractionTrace.log, name: "CaptureStage", signpostID: id,
+                    "%{public}s %.2f ms", stage.rawValue, (ProcessInfo.processInfo.systemUptime - start) * 1000)
+    }
+
+    func finish(_ outcome: Outcome) {
+        guard id != .invalid else { return }
+        lock.withLock {
+            guard !finished else { return }
+            finished = true
+            os_signpost(.end, log: InteractionTrace.log, name: "Capture", signpostID: id,
+                        "%{public}s", outcome.rawValue)
+        }
+    }
 }
