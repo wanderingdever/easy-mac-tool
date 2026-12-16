@@ -161,12 +161,18 @@ enum L10n {
     static func dragToRecordAspect(_ ratio: String) -> String {
         String(format: s("dragToRecordAspect"), ratio)
     }
+    static var presetAreaCursorChip: String { s("presetAreaCursorChip") }
+    static var multiWindowSelectionChip: String { s("multiWindowSelectionChip") }
 
     // Toast
     static var mergedLongScreenshot: String { s("mergedLongScreenshot") }
+    static var autoScrollPermissionNeeded: String { s("autoScrollPermissionNeeded") }
     static var cropLongScreenshotHint: String { s("cropLongScreenshotHint") }
     static var scrollCaptureManualHint: String { s("scrollCaptureManualHint") }
-    static var scrollCaptureAccessibilityNeeded: String { s("scrollCaptureAccessibilityNeeded") }
+    static var scrollCaptureAutoHint: String { s("scrollCaptureAutoHint") }
+    static var scrollCaptureModeAuto: String { s("scrollCaptureModeAuto") }
+    static var scrollCaptureModeManual: String { s("scrollCaptureModeManual") }
+    static var scrollCaptureNoScrollWarn: String { s("scrollCaptureNoScrollWarn") }
     static var finderEditExitHint: String { s("finderEditExitHint") }
     static var clipboardEditExitHint: String { s("clipboardEditExitHint") }
     static var pinEditExitHint: String { s("pinEditExitHint") }
@@ -174,6 +180,7 @@ enum L10n {
     static var editSuspendedResumeToast: String { s("editSuspendedResumeToast") }
     static var fullScreenScreenshotFailed: String { s("fullScreenScreenshotFailed") }
     static var mergeEditExitHint: String { s("mergeEditExitHint") }
+    static var multiWindowEditExitHint: String { s("multiWindowEditExitHint") }
     static var imageMergeNeedTwoImages: String { s("imageMergeNeedTwoImages") }
     static var imageMergeSomeImagesSkipped: String { s("imageMergeSomeImagesSkipped") }
     static var imageMergeNoClipboardImage: String { s("imageMergeNoClipboardImage") }
@@ -190,6 +197,7 @@ enum L10n {
     static var recordingMicrophoneHint: String { s("recordingMicrophoneHint") }
     static var recordingMicrophoneDeviceLabel: String { s("recordingMicrophoneDeviceLabel") }
     static var recordingMicrophoneDeviceDefault: String { s("recordingMicrophoneDeviceDefault") }
+    static var recordingGIFExportFailed: String { s("recordingGIFExportFailed") }
 
     // Microphone permission row
     static func screenshotSaved(to path: String) -> String {
@@ -384,31 +392,6 @@ struct Defaults {
         }
     }
 
-    // Custom screenshot hotkey. When the key is absent, no custom hotkey is set
-    // (fall back to double-tap ⌘). keyCode 0 is a valid value — it is the `A` key
-    // (kVK_ANSI_A) — so presence must be checked via `hasCustomScreenshotHotkey`,
-    // never by comparing the key code to 0.
-    // Modifiers are stored using Carbon flags (cmdKey | shiftKey | optionKey | controlKey).
-
-    static var screenshotHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "screenshotHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "screenshotHotkeyKeyCode") }
-    }
-
-    static var screenshotHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "screenshotHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "screenshotHotkeyModifiers") }
-    }
-
-    static var hasCustomScreenshotHotkey: Bool {
-        defaults.object(forKey: "screenshotHotkeyKeyCode") != nil
-    }
-
-    static func clearScreenshotHotkey() {
-        defaults.removeObject(forKey: "screenshotHotkeyKeyCode")
-        defaults.removeObject(forKey: "screenshotHotkeyModifiers")
-    }
-
     static let selectionAspectRatioPresets: [CGFloat] = [
         1.0,
         2.35,
@@ -441,234 +424,13 @@ struct Defaults {
         defaults.removeObject(forKey: "selectionAspectRatio")
     }
 
-    private static func clearLegacyPinHotkey() {
-        defaults.removeObject(forKey: "pinHotkeyKeyCode")
-        defaults.removeObject(forKey: "pinHotkeyModifiers")
-    }
-
-    // Custom pin-image hotkeys. They are global Carbon hotkeys with no
-    // defaults: users opt in from Settings. The selected-image shortcut reads
-    // images selected in Finder; the clipboard-image shortcut reads only the
-    // clipboard image.
-
-    static var selectedImagePinHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "selectedImagePinHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "selectedImagePinHotkeyKeyCode") }
-    }
-
-    static var selectedImagePinHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "selectedImagePinHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "selectedImagePinHotkeyModifiers") }
-    }
-
-    static var hasCustomSelectedImagePinHotkey: Bool {
-        defaults.object(forKey: "selectedImagePinHotkeyKeyCode") != nil
-    }
-
-    static func clearSelectedImagePinHotkey() {
-        defaults.removeObject(forKey: "selectedImagePinHotkeyKeyCode")
-        defaults.removeObject(forKey: "selectedImagePinHotkeyModifiers")
-    }
-
-    static var clipboardImagePinHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "clipboardImagePinHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "clipboardImagePinHotkeyKeyCode") }
-    }
-
-    static var clipboardImagePinHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "clipboardImagePinHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "clipboardImagePinHotkeyModifiers") }
-    }
-
-    static var hasCustomClipboardImagePinHotkey: Bool {
-        defaults.object(forKey: "clipboardImagePinHotkeyKeyCode") != nil
-    }
-
-    static func clearClipboardImagePinHotkey() {
-        defaults.removeObject(forKey: "clipboardImagePinHotkeyKeyCode")
-        defaults.removeObject(forKey: "clipboardImagePinHotkeyModifiers")
-    }
-
-    static var clipboardTextPinHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "clipboardTextPinHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "clipboardTextPinHotkeyKeyCode") }
-    }
-
-    static var clipboardTextPinHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "clipboardTextPinHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "clipboardTextPinHotkeyModifiers") }
-    }
-
-    static var hasCustomClipboardTextPinHotkey: Bool {
-        defaults.object(forKey: "clipboardTextPinHotkeyKeyCode") != nil
-    }
-
-    static func clearClipboardTextPinHotkey() {
-        defaults.removeObject(forKey: "clipboardTextPinHotkeyKeyCode")
-        defaults.removeObject(forKey: "clipboardTextPinHotkeyModifiers")
-    }
-
     static func resetShortcutHotkeysToDefaults() {
-        clearScreenshotHotkey()
-        clearLegacyPinHotkey()
-        clearSelectedImagePinHotkey()
-        clearClipboardImagePinHotkey()
-        clearClipboardTextPinHotkey()
-        clearSelectedImageEditHotkey()
-        clearClipboardImageEditHotkey()
-        clearTextRecognitionHotkey()
-        clearCopyImageTextHotkey()
-        clearRecordHotkey()
-        clearImageMergeHotkey()
-        clearFullScreenScreenshotHotkey()
         clearColorPickerHotkey()
         clearClipboardHotkey()
         clearFileSaveHotkey()
         clearPreviousHistoryImageHotkey()
         clearNextHistoryImageHotkey()
         clearHistoryPanelHotkey()
-    }
-
-    // Custom image-edit hotkeys. They are global Carbon hotkeys with no
-    // defaults: users opt in from Settings. The selected-image shortcut reads
-    // one image selected in Finder; the clipboard-image shortcut reads only
-    // the clipboard image.
-
-    static var selectedImageEditHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "selectedImageEditHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "selectedImageEditHotkeyKeyCode") }
-    }
-
-    static var selectedImageEditHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "selectedImageEditHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "selectedImageEditHotkeyModifiers") }
-    }
-
-    static var hasCustomSelectedImageEditHotkey: Bool {
-        defaults.object(forKey: "selectedImageEditHotkeyKeyCode") != nil
-    }
-
-    static func clearSelectedImageEditHotkey() {
-        defaults.removeObject(forKey: "selectedImageEditHotkeyKeyCode")
-        defaults.removeObject(forKey: "selectedImageEditHotkeyModifiers")
-    }
-
-    static var clipboardImageEditHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "clipboardImageEditHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "clipboardImageEditHotkeyKeyCode") }
-    }
-
-    static var clipboardImageEditHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "clipboardImageEditHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "clipboardImageEditHotkeyModifiers") }
-    }
-
-    static var hasCustomClipboardImageEditHotkey: Bool {
-        defaults.object(forKey: "clipboardImageEditHotkeyKeyCode") != nil
-    }
-
-    static func clearClipboardImageEditHotkey() {
-        defaults.removeObject(forKey: "clipboardImageEditHotkeyKeyCode")
-        defaults.removeObject(forKey: "clipboardImageEditHotkeyModifiers")
-    }
-
-    // Custom OCR hotkeys. They are global Carbon hotkeys with no defaults:
-    // users opt in from Settings, then select a region that is sent straight
-    // to the corresponding result panel.
-
-    static var textRecognitionHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "textRecognitionHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "textRecognitionHotkeyKeyCode") }
-    }
-
-    static var textRecognitionHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "textRecognitionHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "textRecognitionHotkeyModifiers") }
-    }
-
-    static var hasCustomTextRecognitionHotkey: Bool {
-        defaults.object(forKey: "textRecognitionHotkeyKeyCode") != nil
-    }
-
-    static func clearTextRecognitionHotkey() {
-        defaults.removeObject(forKey: "textRecognitionHotkeyKeyCode")
-        defaults.removeObject(forKey: "textRecognitionHotkeyModifiers")
-    }
-
-    static var copyImageTextHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "copyImageTextHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "copyImageTextHotkeyKeyCode") }
-    }
-
-    static var copyImageTextHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "copyImageTextHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "copyImageTextHotkeyModifiers") }
-    }
-
-    static var hasCustomCopyImageTextHotkey: Bool {
-        defaults.object(forKey: "copyImageTextHotkeyKeyCode") != nil
-    }
-
-    static func clearCopyImageTextHotkey() {
-        defaults.removeObject(forKey: "copyImageTextHotkeyKeyCode")
-        defaults.removeObject(forKey: "copyImageTextHotkeyModifiers")
-    }
-
-    static var recordHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "recordHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "recordHotkeyKeyCode") }
-    }
-
-    static var recordHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "recordHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "recordHotkeyModifiers") }
-    }
-
-    static var hasCustomRecordHotkey: Bool {
-        defaults.object(forKey: "recordHotkeyKeyCode") != nil
-    }
-
-    static func clearRecordHotkey() {
-        defaults.removeObject(forKey: "recordHotkeyKeyCode")
-        defaults.removeObject(forKey: "recordHotkeyModifiers")
-    }
-
-    static var imageMergeHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "imageMergeHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "imageMergeHotkeyKeyCode") }
-    }
-
-    static var imageMergeHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "imageMergeHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "imageMergeHotkeyModifiers") }
-    }
-
-    static var hasCustomImageMergeHotkey: Bool {
-        defaults.object(forKey: "imageMergeHotkeyKeyCode") != nil
-    }
-
-    static func clearImageMergeHotkey() {
-        defaults.removeObject(forKey: "imageMergeHotkeyKeyCode")
-        defaults.removeObject(forKey: "imageMergeHotkeyModifiers")
-    }
-
-    static var fullScreenScreenshotHotkeyKeyCode: Int {
-        get { defaults.integer(forKey: "fullScreenScreenshotHotkeyKeyCode") }
-        set { defaults.set(newValue, forKey: "fullScreenScreenshotHotkeyKeyCode") }
-    }
-
-    static var fullScreenScreenshotHotkeyModifiers: Int {
-        get { defaults.integer(forKey: "fullScreenScreenshotHotkeyModifiers") }
-        set { defaults.set(newValue, forKey: "fullScreenScreenshotHotkeyModifiers") }
-    }
-
-    static var hasCustomFullScreenScreenshotHotkey: Bool {
-        defaults.object(forKey: "fullScreenScreenshotHotkeyKeyCode") != nil
-    }
-
-    static func clearFullScreenScreenshotHotkey() {
-        defaults.removeObject(forKey: "fullScreenScreenshotHotkeyKeyCode")
-        defaults.removeObject(forKey: "fullScreenScreenshotHotkeyModifiers")
     }
 
     static var colorPickerHotkeyKeyCode: Int {
@@ -817,6 +579,17 @@ struct Defaults {
         }
         set {
             defaults.set(newValue, forKey: "recordingMicrophoneDeviceUID")
+        }
+    }
+
+    /// 录制开始前的倒计时秒数（0 = 不倒数，直接开录）。
+    static var recordingCountdownSeconds: Int {
+        get {
+            let value = defaults.integer(forKey: "recordingCountdownSeconds")
+            return min(max(value, 0), 10)
+        }
+        set {
+            defaults.set(min(max(newValue, 0), 10), forKey: "recordingCountdownSeconds")
         }
     }
 
@@ -1790,6 +1563,20 @@ struct Defaults {
     static var pinAcrossSpaces: Bool {
         get { defaults.bool(forKey: "pinAcrossSpaces") }
         set { defaults.set(newValue, forKey: "pinAcrossSpaces") }
+    }
+
+    /// 钉图是否显示边框（即窗口系统阴影）。默认关闭：关闭后钉图边缘不再有
+    /// 深色描边，图片直接贴住桌面内容。仅作用于图片贴图，文本贴图不受影响。
+    static var pinShowsBorder: Bool {
+        get {
+            if defaults.object(forKey: "pinShowsBorder") == nil {
+                return false
+            }
+            return defaults.bool(forKey: "pinShowsBorder")
+        }
+        set {
+            defaults.set(newValue, forKey: "pinShowsBorder")
+        }
     }
 
     // Window-capture drop shadow. When enabled, single-window screenshots get

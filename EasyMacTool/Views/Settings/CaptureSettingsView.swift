@@ -1,7 +1,8 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
-/// 截图录屏设置页：通用 / 快捷键 / 编辑器工具栏。
+/// 截图录屏设置页：截图 / 录屏 / 保存与命名 / 快捷键 / 编辑器工具栏。
 struct CaptureSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
     @State private var globalRecording = false
@@ -13,6 +14,7 @@ struct CaptureSettingsView: View {
     // 通用区块：贴图跨桌面 / 窗口阴影 / 美化默认值 / 截图质量 / 录制保存偏好 / 录制音频 / 文件名规则。
     // 全部从 Defaults 读取，改动时同步写回（与 askSaveLocation 现有模式一致）。
     @State private var pinAcrossSpaces = Defaults.pinAcrossSpaces
+    @State private var pinShowsBorder = Defaults.pinShowsBorder
     @State private var windowShadowEnabled = Defaults.windowShadowEnabled
     @State private var windowShadowSize = Defaults.windowShadowSize
     @State private var beautifyAutoEnabled = Defaults.beautifyAutoEnabled
@@ -25,6 +27,7 @@ struct CaptureSettingsView: View {
     @State private var recordingSystemAudioEnabled = Defaults.recordingSystemAudioEnabled
     @State private var recordingMicrophoneEnabled = Defaults.recordingMicrophoneEnabled
     @State private var recordingMicrophoneDeviceUID = Defaults.recordingMicrophoneDeviceUID
+    @State private var recordingCountdownSeconds = Defaults.recordingCountdownSeconds
     @State private var imageFilenameTemplate = Defaults.imageFilenameTemplate
     @State private var recordingFilenameTemplate = Defaults.recordingFilenameTemplate
     @State private var filenamePreset: FilenamePresetOption = .custom
@@ -38,7 +41,9 @@ struct CaptureSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
-                generalSection
+                screenshotSection
+                recordingSection
+                saveNamingSection
                 shortcutSection
                 toolbarSection
             }
@@ -50,39 +55,45 @@ struct CaptureSettingsView: View {
         .background(DesignTokens.Aurora.pageBackground)
     }
 
-    // MARK: - 通用
+    // MARK: - 截图
 
-    private var generalSection: some View {
+    private var screenshotSection: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
-            SettingsSectionHeader(title: "通用", systemImage: "gear")
-            basicCard
+            SettingsSectionHeader(title: "截图", systemImage: "camera.viewfinder")
+            screenshotBasicsCard
             windowShadowCard
             beautifyDefaultsCard
             screenshotQualityCard
+        }
+    }
+
+    // MARK: - 录屏
+
+    private var recordingSection: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
+            SettingsSectionHeader(title: "录屏", systemImage: "record.circle")
+            recordingBasicsCard
             recordingAudioCard
+        }
+    }
+
+    // MARK: - 保存与命名
+
+    private var saveNamingSection: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
+            SettingsSectionHeader(title: "保存与命名", systemImage: "folder")
+            savePathCard
             filenameRuleCard
         }
     }
 
-    /// 基础卡片：截图/录屏开关、倒计时、录制保存偏好、贴图跨桌面、存储路径。
-    private var basicCard: some View {
+    /// 截图基础：开关、倒计时截图秒数、预设区域尺寸、贴图跨桌面。
+    private var screenshotBasicsCard: some View {
         SettingsCard(spacing: 10) {
             SettingsToggleRow(
                 title: "启用截图",
                 description: "允许使用截图快捷键呼出选区遮罩。",
                 isOn: captureBinding.screenshotEnabled
-            )
-            SettingsRowDivider()
-            SettingsToggleRow(
-                title: "启用录屏",
-                description: "允许使用录屏快捷键开始屏幕录制。",
-                isOn: captureBinding.recordingEnabled
-            )
-            SettingsRowDivider()
-            SettingsToggleRow(
-                title: "录制时显示 HUD",
-                description: "录制过程中显示当前时长和停止按钮。",
-                isOn: captureBinding.showRecordingHUD
             )
             SettingsRowDivider()
             HStack {
@@ -97,6 +108,78 @@ struct CaptureSettingsView: View {
                 Spacer(minLength: 0)
                 Stepper(value: captureBinding.countdownSeconds, in: 3...10) {
                     Text("\(captureBinding.countdownSeconds.wrappedValue) 秒")
+                        .scaledSystemFont(12)
+                        .monospacedDigit()
+                }
+            }
+            SettingsRowDivider()
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("预设区域尺寸")
+                        .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                        .foregroundStyle(.primary)
+                    Text("「预设区域截图」快捷键的固定选区大小（逻辑点）。")
+                        .scaledSystemFont(11, relativeTo: .caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Stepper(value: captureBinding.presetAreaWidth, in: 50...4000, step: 10) {
+                    Text("\(captureBinding.presetAreaWidth.wrappedValue)")
+                        .scaledSystemFont(12)
+                        .monospacedDigit()
+                        .frame(width: 44, alignment: .trailing)
+                }
+                Text("×")
+                    .foregroundStyle(.secondary)
+                Stepper(value: captureBinding.presetAreaHeight, in: 50...4000, step: 10) {
+                    Text("\(captureBinding.presetAreaHeight.wrappedValue)")
+                        .scaledSystemFont(12)
+                        .monospacedDigit()
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+            SettingsRowDivider()
+            SettingsToggleRow(
+                title: L10n.pinAcrossSpaces,
+                description: L10n.pinAcrossSpacesHint,
+                isOn: pinAcrossSpacesBinding
+            )
+            SettingsRowDivider()
+            SettingsToggleRow(
+                title: "钉图显示边框",
+                description: "开启后钉图外围会有一圈深色描边（窗口阴影）；关闭则图片直接贴住桌面。",
+                isOn: pinShowsBorderBinding
+            )
+        }
+    }
+
+    /// 录屏基础：开关、录制 HUD、录制倒计时、录制保存格式。
+    private var recordingBasicsCard: some View {
+        SettingsCard(spacing: 10) {
+            SettingsToggleRow(
+                title: "启用录屏",
+                description: "允许使用录屏快捷键开始屏幕录制。",
+                isOn: captureBinding.recordingEnabled
+            )
+            SettingsRowDivider()
+            SettingsToggleRow(
+                title: "录制时显示 HUD",
+                description: "录制过程中显示当前时长和停止按钮。",
+                isOn: captureBinding.showRecordingHUD
+            )
+            SettingsRowDivider()
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("录制倒计时")
+                        .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                        .foregroundStyle(.primary)
+                    Text("开始录制前等待的秒数，Esc 可取消；0 表示立即开始。")
+                        .scaledSystemFont(11, relativeTo: .caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Stepper(value: recordingCountdownBinding, in: 0...10) {
+                    Text("\(recordingCountdownBinding.wrappedValue) 秒")
                         .scaledSystemFont(12)
                         .monospacedDigit()
                 }
@@ -120,13 +203,12 @@ struct CaptureSettingsView: View {
                 .labelsHidden()
                 .frame(width: 150)
             }
-            SettingsRowDivider()
-            SettingsToggleRow(
-                title: L10n.pinAcrossSpaces,
-                description: L10n.pinAcrossSpacesHint,
-                isOn: pinAcrossSpacesBinding
-            )
-            SettingsRowDivider()
+        }
+    }
+
+    /// 存储路径与保存行为（截图/录屏共用）。
+    private var savePathCard: some View {
+        SettingsCard(spacing: 10) {
             Text("存储路径")
                 .scaledSystemFont(DesignTokens.SettingsTypography.subHeader, weight: .semibold)
                 .foregroundStyle(.primary)
@@ -389,61 +471,34 @@ struct CaptureSettingsView: View {
     /// 快捷键行 label 统一列宽：最长"钉住剪贴板图片"7 字 ≈ 98pt + 余量，
     /// 保证所有行（两组、长短 label）的输入框左边缘严格对齐。
     private let shortcutLabelWidth: CGFloat = 112
+    private let shortcutColumns = [GridItem(.adaptive(minimum: 320), spacing: DesignTokens.Settings.formRowGap)]
 
     private var shortcutSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(title: "快捷键", systemImage: "keyboard")
-            SettingsCard(spacing: 10) {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: DesignTokens.Settings.formRowGap),
-                        GridItem(.flexible()),
-                    ],
-                    alignment: .leading,
-                    spacing: DesignTokens.Settings.contentSpacing
-                ) {
-                    ForEach(CaptureHotkeyAction.allCases) { action in
-                        HStack(spacing: DesignTokens.Settings.formRowGap) {
-                            Text(action.displayName)
-                                .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .frame(width: shortcutLabelWidth, alignment: .leading)
-                            Spacer(minLength: 0)
-                            KeyRecorderView(
-                                keyCode: shortcutBinding(for: action).keyCode,
-                                modifiers: shortcutBinding(for: action).modifiers,
-                                validationMessage: { keyCode, modifiers in
-                                    settings.captureShortcutConflictMessage(
-                                        keyCode: keyCode,
-                                        modifiers: modifiers,
-                                        excluding: action
-                                    )
-                                },
-                                isGlobalRecording: $globalRecording
-                            )
-                        }
-                    }
-                }
-            }
+            globalShortcutCard
             editorShortcutCard
         }
     }
 
-    /// 编辑器内操作快捷键（钉图/保存/复制/取消）：仅在截图编辑面板打开时
-    /// 生效，不进全局路由，支持无修饰键（allowsBareKey），可录制/清除/校验
-    /// 冲突，交互与全局快捷键一致。
-    private var editorShortcutCard: some View {
+    /// 全局快捷键：在所有应用中生效，需至少一个修饰键（走系统级 CGEventTap）。
+    private var globalShortcutCard: some View {
         SettingsCard(spacing: 10) {
+            Text("全局快捷键")
+                .scaledSystemFont(DesignTokens.SettingsTypography.subHeader, weight: .semibold)
+                .foregroundStyle(.primary)
+            Text("在所有应用中生效，需至少一个修饰键（⌘⌥⌃⇧）或功能键。")
+                .scaledSystemFont(DesignTokens.SettingsTypography.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 560, alignment: .leading)
+            SettingsRowDivider()
             LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: DesignTokens.Settings.formRowGap),
-                    GridItem(.flexible()),
-                ],
+                columns: shortcutColumns,
                 alignment: .leading,
                 spacing: DesignTokens.Settings.contentSpacing
             ) {
-                ForEach(EditorHotkeyAction.allCases) { action in
+                ForEach(CaptureHotkeyAction.allCases) { action in
                     HStack(spacing: DesignTokens.Settings.formRowGap) {
                         Text(action.displayName)
                             .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
@@ -452,22 +507,74 @@ struct CaptureSettingsView: View {
                             .frame(width: shortcutLabelWidth, alignment: .leading)
                         Spacer(minLength: 0)
                         KeyRecorderView(
-                            keyCode: editorShortcutBinding(for: action).keyCode,
-                            modifiers: editorShortcutBinding(for: action).modifiers,
+                            shortcut: shortcutBinding(for: action),
+                            defaultShortcut: CaptureSettings.defaultShortcut(for: action),
                             validationMessage: { keyCode, modifiers in
-                                settings.editorShortcutConflictMessage(
+                                settings.shortcutConflictMessage(
                                     keyCode: keyCode,
                                     modifiers: modifiers,
-                                    excluding: action
+                                    excludingCaptureAction: action
                                 )
                             },
-                            isGlobalRecording: $globalRecording,
-                            allowsBareKey: true
+                            isGlobalRecording: $globalRecording
                         )
                     }
                 }
             }
-            Text("编辑器内快捷键仅在截图编辑面板打开时生效，支持无修饰键（如直接按字母或回车）；Esc 始终可取消截图。")
+        }
+    }
+
+    /// 编辑器内快捷键（面板操作 / 标注工具 / 编辑操作）：仅在截图编辑面板
+    /// 打开时生效，不进全局路由，支持无修饰键（allowsBareKey），可录制/清除/
+    /// 校验冲突，交互与全局快捷键一致。
+    private var editorShortcutCard: some View {
+        SettingsCard(spacing: 10) {
+            Text("编辑器快捷键")
+                .scaledSystemFont(DesignTokens.SettingsTypography.subHeader, weight: .semibold)
+                .foregroundStyle(.primary)
+            Text("仅在截图编辑面板打开时生效，支持无修饰键（如直接按字母或回车）。")
+                .scaledSystemFont(DesignTokens.SettingsTypography.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 560, alignment: .leading)
+            ForEach(EditorShortcutGroup.allCases) { group in
+                SettingsRowDivider()
+                Text(group.title)
+                    .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel, weight: .semibold)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                LazyVGrid(
+                    columns: shortcutColumns,
+                    alignment: .leading,
+                    spacing: DesignTokens.Settings.contentSpacing
+                ) {
+                    ForEach(EditorHotkeyAction.allCases.filter { $0.group == group }) { action in
+                        HStack(spacing: DesignTokens.Settings.formRowGap) {
+                            Text(action.displayName)
+                                .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .frame(width: shortcutLabelWidth, alignment: .leading)
+                            Spacer(minLength: 0)
+                            KeyRecorderView(
+                                shortcut: editorShortcutBinding(for: action),
+                                defaultShortcut: CaptureSettings.defaultEditorShortcut(for: action),
+                                validationMessage: { keyCode, modifiers in
+                                    settings.editorShortcutConflictMessage(
+                                        keyCode: keyCode,
+                                        modifiers: modifiers,
+                                        excluding: action
+                                    )
+                                },
+                                isGlobalRecording: $globalRecording,
+                                allowsBareKey: true
+                            )
+                        }
+                    }
+                }
+            }
+            SettingsRowDivider()
+            Text("Esc 始终可取消截图、Enter 在裁剪阶段确认裁剪（固定，不可修改）。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -545,6 +652,28 @@ struct CaptureSettingsView: View {
             set: { newValue in
                 pinAcrossSpaces = newValue
                 Defaults.pinAcrossSpaces = newValue
+            }
+        )
+    }
+
+    private var pinShowsBorderBinding: Binding<Bool> {
+        Binding(
+            get: { pinShowsBorder },
+            set: { newValue in
+                pinShowsBorder = newValue
+                Defaults.pinShowsBorder = newValue
+                // 已钉起的图片立即跟随设置，避免用户以为开关没生效。
+                PinLauncher.applyBorderPreferenceToAllPins()
+            }
+        )
+    }
+
+    private var recordingCountdownBinding: Binding<Int> {
+        Binding(
+            get: { recordingCountdownSeconds },
+            set: { newValue in
+                recordingCountdownSeconds = newValue
+                Defaults.recordingCountdownSeconds = newValue
             }
         )
     }
@@ -643,8 +772,37 @@ struct CaptureSettingsView: View {
         Binding(
             get: { recordingMicrophoneEnabled },
             set: { newValue in
-                recordingMicrophoneEnabled = newValue
-                Defaults.recordingMicrophoneEnabled = newValue
+                guard newValue else {
+                    recordingMicrophoneEnabled = false
+                    Defaults.recordingMicrophoneEnabled = false
+                    return
+                }
+                // 显式按需请求麦克风权限：录制时 AVAudioEngine 访问输入节点
+                // 会命中 TCC，未授权前不能开这个开关，否则录音会失败
+                // （用途说明缺失时进程还会被终止）。
+                switch AVCaptureDevice.authorizationStatus(for: .audio) {
+                case .authorized:
+                    recordingMicrophoneEnabled = true
+                    Defaults.recordingMicrophoneEnabled = true
+                case .notDetermined:
+                    AVCaptureDevice.requestAccess(for: .audio) { granted in
+                        Task { @MainActor in
+                            if granted {
+                                recordingMicrophoneEnabled = true
+                                Defaults.recordingMicrophoneEnabled = true
+                            } else {
+                                recordingMicrophoneEnabled = false
+                                Defaults.recordingMicrophoneEnabled = false
+                                ToastWindow.show(message: "麦克风权限未授予，无法录制麦克风")
+                            }
+                        }
+                    }
+                default:
+                    // 已拒绝/受限：系统不会再弹窗，直接回滚并提示去系统设置开启。
+                    recordingMicrophoneEnabled = false
+                    Defaults.recordingMicrophoneEnabled = false
+                    ToastWindow.show(message: "麦克风权限未授予，请在系统设置中开启")
+                }
             }
         )
     }

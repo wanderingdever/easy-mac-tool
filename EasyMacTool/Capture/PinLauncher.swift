@@ -17,7 +17,16 @@ final class PinWindow: NSWindow {
     /// which have no external source to clear.
     var pinSource: PinSource?
 
+    /// 该窗口承载的图片。文本贴图为 nil——边框设置只作用于图片贴图。
+    var pinImage: NSImage?
+
     override var canBecomeKey: Bool { true }
+
+    /// 按当前设置重算窗口阴影（设置页切换开关时对已存在的钉图即时生效）。
+    func applyBorderPreference() {
+        guard let pinImage else { return }
+        hasShadow = Defaults.pinShowsBorder && PinLauncher.shouldUseSystemWindowShadow(for: pinImage)
+    }
 
     override func resignKey() {
         super.resignKey()
@@ -179,7 +188,10 @@ enum PinLauncher {
         // rectangular backing window, leaving a dark seam just outside the
         // image's original shadow. Keep the native lift for opaque screenshots
         // only; transparent pins must composite exactly as their pixels specify.
-        window.hasShadow = shouldUseSystemWindowShadow(for: image)
+        //
+        // 边框（窗口系统阴影）由设置项控制，默认关闭，避免图片外围出现深色描边。
+        window.pinImage = image
+        window.hasShadow = Defaults.pinShowsBorder && shouldUseSystemWindowShadow(for: image)
         window.isReleasedWhenClosed = false
         window.pinSource = source
 
@@ -232,6 +244,11 @@ enum PinLauncher {
     }
 
     // MARK: - Helpers
+
+    /// 设置页切换「钉图显示边框」后，同步刷新已存在的钉图窗口。
+    static func applyBorderPreferenceToAllPins() {
+        PinWindowManager.shared.applyBorderPreferenceToAll()
+    }
 
     private static func activeScreen() -> NSScreen? {
         let cursor = NSEvent.mouseLocation
@@ -365,6 +382,13 @@ final class PinWindowManager {
 
     func remove(_ window: NSWindow) {
         windows.removeAll { $0 === window }
+    }
+
+    /// 设置项变更后，让已存在的图片贴图跟随新的边框偏好。
+    func applyBorderPreferenceToAll() {
+        for case let pin as PinWindow in windows {
+            pin.applyBorderPreference()
+        }
     }
 }
 
@@ -936,15 +960,12 @@ private enum PinZoom {
     static let interactivePreviewEndDelay: TimeInterval = 0.1
     static let toolbarAnimationDuration: TimeInterval = 0.16
     static let toolbarHoverDuration: TimeInterval = 2.0
+    /// 指针离开图片后，等这么久再回查一次全局指针位置。
+    /// 图片与操作栏之间有 8pt 空隙且空隙内收不到鼠标事件，必须靠定时回查。
+    static let toolbarHideGraceDuration: TimeInterval = 0.3
 }
 
 enum PinImageLayout {
-    static let fullNormalizedContentRect = NSRect(x: 0, y: 0, width: 1, height: 1)
-
-    private static let contentAnalysisMaxPixelDimension = 1024
-    private static let contentAlphaThreshold: UInt8 = 250
-    private static let requiredOpaqueCoverage = 0.5
-
     static func scaledSize(baseSize: NSSize, scale: CGFloat) -> NSSize {
         guard baseSize.width > 0, baseSize.height > 0, scale > 0 else { return .zero }
         return NSSize(
@@ -982,169 +1003,37 @@ enum PinImageLayout {
             height: targetSize.height
         )
     }
-
-    /// Finds the mostly opaque rectangular body of an image while ignoring
-    /// transparent padding and soft screenshot shadows around its edges.
-    /// The returned rect uses AppKit's bottom-left coordinate system.
-    static func normalizedContentRect(for source: CGImage) -> NSRect {
-        switch source.alphaInfo {
-        case .none, .noneSkipFirst, .noneSkipLast:
-            return fullNormalizedContentRect
-        default:
-            break
-        }
-
-        let longestEdge = max(source.width, source.height)
-        guard longestEdge > 0 else { return fullNormalizedContentRect }
-
-        let analysisScale = min(
-            1,
-            CGFloat(contentAnalysisMaxPixelDimension) / CGFloat(longestEdge)
-        )
-        let width = max(1, Int((CGFloat(source.width) * analysisScale).rounded()))
-        let height = max(1, Int((CGFloat(source.height) * analysisScale).rounded()))
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-
-        let didDraw = pixels.withUnsafeMutableBytes { bytes -> Bool in
-            guard let context = CGContext(
-                data: bytes.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                return false
-            }
-
-            context.interpolationQuality = .medium
-            context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard didDraw else { return fullNormalizedContentRect }
-
-        var opaquePixelsByColumn = [Int](repeating: 0, count: width)
-        var opaquePixelsByRow = [Int](repeating: 0, count: height)
-        for y in 0..<height {
-            for x in 0..<width {
-                let alpha = pixels[(y * width + x) * 4 + 3]
-                guard alpha >= contentAlphaThreshold else { continue }
-                opaquePixelsByColumn[x] += 1
-                opaquePixelsByRow[y] += 1
-            }
-        }
-
-        // A screenshot body spans most of both axes; isolated opaque artwork
-        // does not. This keeps transparent images from producing a misleading
-        // toolbar anchor while reliably excluding rectangular window shadows.
-        let requiredColumnCoverage = max(1, Int(ceil(CGFloat(height) * requiredOpaqueCoverage)))
-        let requiredRowCoverage = max(1, Int(ceil(CGFloat(width) * requiredOpaqueCoverage)))
-        guard let left = opaquePixelsByColumn.firstIndex(where: { $0 >= requiredColumnCoverage }),
-              let right = opaquePixelsByColumn.lastIndex(where: { $0 >= requiredColumnCoverage }),
-              let top = opaquePixelsByRow.firstIndex(where: { $0 >= requiredRowCoverage }),
-              let bottom = opaquePixelsByRow.lastIndex(where: { $0 >= requiredRowCoverage })
-        else {
-            return fullNormalizedContentRect
-        }
-
-        return NSRect(
-            x: CGFloat(left) / CGFloat(width),
-            y: CGFloat(height - bottom - 1) / CGFloat(height),
-            width: CGFloat(right - left + 1) / CGFloat(width),
-            height: CGFloat(bottom - top + 1) / CGFloat(height)
-        )
-    }
-
-    static func contentRect(
-        in bounds: NSRect,
-        normalizedContentRect: NSRect
-    ) -> NSRect {
-        let normalized = normalizedContentRect.standardized
-            .intersection(fullNormalizedContentRect)
-        guard !normalized.isNull, normalized.width > 0, normalized.height > 0 else {
-            return bounds
-        }
-
-        return NSRect(
-            x: bounds.minX + normalized.minX * bounds.width,
-            y: bounds.minY + normalized.minY * bounds.height,
-            width: normalized.width * bounds.width,
-            height: normalized.height * bounds.height
-        )
-    }
-
-    static func toolbarFrame(
-        in bounds: NSRect,
-        preferredSize: NSSize,
-        inset: CGFloat = 8
-    ) -> NSRect {
-        let width = min(preferredSize.width, bounds.width)
-        let height = min(preferredSize.height, bounds.height)
-        let x = bounds.width >= width + inset * 2 ? bounds.minX + inset : bounds.minX
-        let yInset = bounds.height >= height + inset * 2 ? inset : 0
-        return NSRect(
-            x: x,
-            y: max(bounds.minY, bounds.maxY - height - yInset),
-            width: width,
-            height: height
-        )
-    }
 }
 
-struct PinImageDragPayload {
-    let pasteboardItem: NSPasteboardItem
-    let temporaryFileURL: URL
+/// Keeps the drag file available for all sessions using this pinned image.
+private nonisolated final class PreparedPinDrag: Sendable {
+    private let pngData: Data
+    private let fileURL: URL
 
-    private static let defaultTemporaryDirectory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("EasyMacTool-pin-drag", isDirectory: true)
-
-    /// - Parameter precomputedPNGData: P1-25(2) 调用方可传入后台预生成的
-    ///   PNG 数据（image didSet 时预生成），拖拽开始直接复用，避免大图
-    ///   PNG 编码（数百 ms 级）卡住主线程；nil 时回退现场编码。
-    ///   TIFF 不再现场编码：改由 `PinDragTIFFDataProvider` 在拖拽目标
-    ///   实际读取 TIFF 类型时才按需生成——既消除拖拽开始的第二份
-    ///   同步编码，也避免预生成路径把 PNG+TIFF 双份编码数据常驻内存。
-    static func make(
-        from image: NSImage,
-        precomputedPNGData: Data? = nil,
-        in directory: URL = defaultTemporaryDirectory
-    ) -> PinImageDragPayload? {
-        guard let pngData = precomputedPNGData ?? image.pngDataPreservingBacking() else { return nil }
-
-        do {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true
-            )
-            let fileURL = directory.appendingPathComponent(
-                "EasyMacTool-pin-\(UUID().uuidString).png",
-                isDirectory: false
-            )
-            try pngData.write(to: fileURL, options: .atomic)
-
-            let pasteboardItem = NSPasteboardItem()
-            pasteboardItem.setString(fileURL.absoluteString, forType: .fileURL)
-            pasteboardItem.setData(pngData, forType: .png)
-            pasteboardItem.setDataProvider(
-                PinDragTIFFDataProvider(image: image),
-                forTypes: [.tiff]
-            )
-            return PinImageDragPayload(
-                pasteboardItem: pasteboardItem,
-                temporaryFileURL: fileURL
-            )
-        } catch {
-            return nil
-        }
+    init(pngData: Data) throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EasyMacTool-pin-drag", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("EasyMacTool-pin-\(UUID().uuidString).png")
+        try pngData.write(to: url, options: .atomic)
+        self.pngData = pngData
+        fileURL = url
     }
 
-    static func removeTemporaryFile(
-        at fileURL: URL,
-        after delay: TimeInterval = 600
-    ) {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
-            try? FileManager.default.removeItem(at: fileURL)
+    @MainActor
+    func pasteboardItem(for image: NSImage) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setString(fileURL.absoluteString, forType: .fileURL)
+        item.setData(pngData, forType: .png)
+        item.setDataProvider(PinDragTIFFDataProvider(image: image), forTypes: [.tiff])
+        return item
+    }
+
+    deinit {
+        let url = fileURL
+        // Some destinations load the promised file after the drag ends.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 600) {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 }
@@ -1238,8 +1127,10 @@ private enum PinInteractivePreviewRenderer {
 final class PinContentView: NSView, NSDraggingSource {
     var image: NSImage? {
         didSet {
-            prepareInteractivePreview(for: image)
-            precomputeDragPNGData(for: image)
+            let source = image?.cgImagePreservingBacking()
+            let logicalSize = image?.size ?? .zero
+            prepareInteractivePreview(from: source, logicalSize: logicalSize)
+            prepareImageDrag(from: source, logicalSize: logicalSize)
             zoomScale = 1.0
             resetOCRSelection()
             needsDisplay = true
@@ -1251,6 +1142,11 @@ final class PinContentView: NSView, NSDraggingSource {
 
     private let baseImageSize: NSSize
     private let toolbar = PinToolbarView()
+    /// Panel hosting `toolbar` (see `PinToolbarWindow`).
+    private var toolbarWindow: PinToolbarWindow?
+    private weak var toolbarParentWindow: NSWindow?
+    private nonisolated(unsafe) var pinGeometryObservers: [NSObjectProtocol] = []
+    private var toolbarOffset: NSPoint?
     private let ocrOverlay: OCRLineSelectionOverlayView
     private var zoomScale: CGFloat = 1.0 {
         didSet {
@@ -1283,16 +1179,15 @@ final class PinContentView: NSView, NSDraggingSource {
     private var usesLowResolutionPreview: Bool {
         isZoomingInteractively || isWindowAnimating
     }
-    private var normalizedImageContentRect = PinImageLayout.fullNormalizedContentRect
-    private var dragTemporaryFileURLs: [ObjectIdentifier: URL] = [:]
-    /// P1-25(2): 后台预生成的拖拽 PNG 数据（image didSet 时启动）。
-    /// 拖拽开始直接复用，避免大图 PNG 编码卡主线程；image 更换时按
-    /// generation 丢弃旧结果。TIFF 不预生成（懒加载），控制常驻内存。
-    private var precomputedDragPNGData: Data?
-    private var dragPayloadGeneration = UUID()
+    private var activeDrags: [ObjectIdentifier: PreparedPinDrag] = [:]
+    private var preparedDrag: PreparedPinDrag?
+    private var dragPreparationFailed = false
+    private var dragPreparationTask: Task<Void, Never>?
     private var imageTrackingArea: NSTrackingArea?
     private var isToolbarVisible = false
     private nonisolated(unsafe) var toolbarAutoHideTimer: Timer?
+    /// 指针离开图片/操作栏后的回查定时器（穿过 8pt 空隙用）。
+    private nonisolated(unsafe) var toolbarHideGraceTimer: Timer?
     private var toolbarIsSuppressedAfterAutoHide = false
     private var isOCRSelectionEnabled = false {
         didSet {
@@ -1322,7 +1217,12 @@ final class PinContentView: NSView, NSDraggingSource {
         interactiveZoomEndTimer?.invalidate()
         windowAnimationTimer?.invalidate()
         toolbarAutoHideTimer?.invalidate()
+        toolbarHideGraceTimer?.invalidate()
         ocrRecognitionTask?.cancel()
+        dragPreparationTask?.cancel()
+        for observer in pinGeometryObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     private func setupOCROverlay() {
@@ -1345,7 +1245,6 @@ final class PinContentView: NSView, NSDraggingSource {
 
     private func setupToolbar() {
         toolbar.alphaValue = 0
-        toolbar.isHidden = true
 
         toolbar.onEdit = { [weak self] in
             self?.editPinnedImage()
@@ -1357,7 +1256,7 @@ final class PinContentView: NSView, NSDraggingSource {
             self?.copyPinnedImage()
         }
         toolbar.onDrag = { [weak self] event in
-            self?.beginPinnedImageDrag(with: event)
+            self?.beginPinnedImageDrag(with: event) ?? false
         }
         toolbar.onResetZoom = { [weak self] in
             self?.resetZoomTo100Percent()
@@ -1374,7 +1273,18 @@ final class PinContentView: NSView, NSDraggingSource {
         toolbar.onMagnify = { [weak self] event in
             self?.handleMagnify(event, focusesAtEventLocation: false)
         }
-        addSubview(toolbar)
+
+        // The bar lives in its own panel rather than inside this view: the pin
+        // window is exactly the size of the image, so nothing drawn here could
+        // avoid covering it.
+        let toolbarSize = NSSize(
+            width: PinToolbarView.preferredWidth,
+            height: PinToolbarView.preferredHeight
+        )
+        let window = PinToolbarWindow(size: toolbarSize)
+        toolbar.frame = NSRect(origin: .zero, size: toolbarSize)
+        window.contentView = toolbar
+        toolbarWindow = window
     }
 
     private func copyPinnedImage() {
@@ -1383,38 +1293,64 @@ final class PinContentView: NSView, NSDraggingSource {
         ToastWindow.show()
     }
 
-    /// P1-25(2): 贴图创建后即后台预编码 PNG 数据，拖拽开始直接复用。
-    /// 原先拖拽瞬间在主线程同步做 PNG 编码 + 写盘 + TIFF 编码，大尺寸
-    /// 钉图可卡数百 ms。
-    private func precomputeDragPNGData(for image: NSImage?) {
-        let generation = UUID()
-        dragPayloadGeneration = generation
-        precomputedDragPNGData = nil
-        guard let image else { return }
+    private func prepareImageDrag(from source: CGImage?, logicalSize: NSSize) {
+        dragPreparationTask?.cancel()
+        preparedDrag = nil
+        dragPreparationFailed = false
+        guard let source else {
+            dragPreparationFailed = image != nil
+            return
+        }
 
-        Task.detached(priority: .utility) { [weak self] in
-            let pngData = image.pngDataPreservingBacking()
+        dragPreparationTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let image = NSImage(cgImage: source, size: logicalSize)
+            let prepared: PreparedPinDrag?
+            if let data = image.pngDataPreservingBacking(), !Task.isCancelled {
+                prepared = try? PreparedPinDrag(pngData: data)
+            } else {
+                prepared = nil
+            }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, self.dragPayloadGeneration == generation else { return }
-                self.precomputedDragPNGData = pngData
+                guard let self, !Task.isCancelled else { return }
+                self.preparedDrag = prepared
+                self.dragPreparationFailed = prepared == nil
+                self.toolbar.resumePendingImageDrag()
             }
         }
     }
 
-    private func beginPinnedImageDrag(with event: NSEvent) {
-        guard !usesLowResolutionPreview,
-              let image,
-              // P1-25(2): 优先复用后台预生成的 PNG 数据；未就绪（刚贴图
-              // 就立即拖拽）时降级现场编码，保持原路径兜底。
-              let payload = PinImageDragPayload.make(
-                  from: image,
-                  precomputedPNGData: precomputedDragPNGData
-              )
-        else {
-            return
+    private func beginPinnedImageDrag(with event: NSEvent) -> Bool {
+        guard !usesLowResolutionPreview, let image, let pinWindow = window else { return false }
+        guard let preparedDrag else {
+            if dragPreparationFailed {
+                ToastWindow.show(message: "无法准备拖放图片", duration: 2)
+                return true
+            }
+            return false
         }
 
-        let location = convert(event.locationInWindow, from: nil)
+        // The bar now lives in its own window, so the incoming event's
+        // `locationInWindow` is in that window's coordinates. Convert through
+        // the screen, then hand AppKit an equivalent event owned by the pin
+        // window so the drag session tracks the pointer correctly.
+        let screenPoint = event.window?.convertPoint(toScreen: event.locationInWindow)
+            ?? NSEvent.mouseLocation
+        let pinPoint = pinWindow.convertPoint(fromScreen: screenPoint)
+        let location = convert(pinPoint, from: nil)
+        let dragEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: pinPoint,
+            modifierFlags: event.modifierFlags,
+            timestamp: event.timestamp,
+            windowNumber: pinWindow.windowNumber,
+            context: nil,
+            eventNumber: event.eventNumber,
+            clickCount: event.clickCount,
+            pressure: event.pressure
+        ) ?? event
+
         let imageSize = image.size
         let previewScale: CGFloat
         if imageSize.width > 0, imageSize.height > 0 {
@@ -1426,7 +1362,7 @@ final class PinContentView: NSView, NSDraggingSource {
             width: max(1, imageSize.width * previewScale),
             height: max(1, imageSize.height * previewScale)
         )
-        let draggingItem = NSDraggingItem(pasteboardWriter: payload.pasteboardItem)
+        let draggingItem = NSDraggingItem(pasteboardWriter: preparedDrag.pasteboardItem(for: image))
         draggingItem.setDraggingFrame(
             NSRect(
                 x: location.x - previewSize.width / 2,
@@ -1434,13 +1370,14 @@ final class PinContentView: NSView, NSDraggingSource {
                 width: previewSize.width,
                 height: previewSize.height
             ),
-            contents: image
+            contents: interactivePreviewImage ?? image
         )
 
-        let session = beginDraggingSession(with: [draggingItem], event: event, source: self)
+        let session = beginDraggingSession(with: [draggingItem], event: dragEvent, source: self)
         session.draggingFormation = .none
         session.animatesToStartingPositionsOnCancelOrFail = true
-        dragTemporaryFileURLs[ObjectIdentifier(session)] = payload.temporaryFileURL
+        activeDrags[ObjectIdentifier(session)] = preparedDrag
+        return true
     }
 
     private func editPinnedImage() {
@@ -1458,18 +1395,12 @@ final class PinContentView: NSView, NSDraggingSource {
         CaptureCoordinator.shared.openEditorFromPin(image: imageForEditing)
     }
 
-    private func prepareInteractivePreview(for image: NSImage?) {
+    private func prepareInteractivePreview(from source: CGImage?, logicalSize: NSSize) {
         let generation = UUID()
         interactivePreviewGeneration = generation
         interactivePreviewImage = nil
-        normalizedImageContentRect = PinImageLayout.fullNormalizedContentRect
 
-        guard let image,
-              let source = image.cgImagePreservingBacking()
-        else { return }
-
-        normalizedImageContentRect = PinImageLayout.normalizedContentRect(for: source)
-        let logicalSize = image.size
+        guard let source else { return }
         PinInteractivePreviewRenderer.makePreview(from: source) { [weak self] preview in
             guard let self,
                   self.interactivePreviewGeneration == generation,
@@ -1637,7 +1568,7 @@ final class PinContentView: NSView, NSDraggingSource {
 
     override func layout() {
         super.layout()
-        updateToolbarFrame()
+        updateToolbarWindowFrame()
         updateOCROverlayFrame()
         updateImageTrackingArea()
         refreshToolbarVisibility(animated: false)
@@ -1650,7 +1581,39 @@ final class PinContentView: NSView, NSDraggingSource {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateToolbarWindowAttachment()
         refreshToolbarVisibility(animated: false)
+    }
+
+    private func updateToolbarWindowAttachment() {
+        guard let toolbarWindow, toolbarParentWindow !== window else { return }
+
+        for observer in pinGeometryObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        pinGeometryObservers.removeAll()
+        toolbarParentWindow?.removeChildWindow(toolbarWindow)
+        toolbarParentWindow = window
+        toolbarOffset = nil
+
+        guard let window else {
+            toolbarWindow.orderOut(nil)
+            return
+        }
+        window.addChildWindow(toolbarWindow, ordered: .above)
+        if isToolbarVisible {
+            updateToolbarWindowFrame()
+        } else {
+            toolbarWindow.ignoresMouseEvents = true
+            toolbarWindow.orderOut(nil)
+        }
+        for name in [NSWindow.didMoveNotification, NSWindow.didChangeScreenNotification] {
+            let observer = NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.updateToolbarWindowFrame() }
+            }
+            pinGeometryObservers.append(observer)
+        }
     }
 
     private func updateOCROverlayFrame() {
@@ -1716,12 +1679,7 @@ final class PinContentView: NSView, NSDraggingSource {
         endedAt screenPoint: NSPoint,
         operation: NSDragOperation
     ) {
-        guard let fileURL = dragTemporaryFileURLs.removeValue(
-            forKey: ObjectIdentifier(session)
-        ) else {
-            return
-        }
-        PinImageDragPayload.removeTemporaryFile(at: fileURL)
+        activeDrags.removeValue(forKey: ObjectIdentifier(session))
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -1955,6 +1913,8 @@ final class PinContentView: NSView, NSDraggingSource {
     }
 
     private func zoomAtEventLocation(_ proposedScale: CGFloat, event: NSEvent) {
+        let interval = InteractionTrace.begin("PinZoom")
+        defer { InteractionTrace.end("PinZoom", interval) }
         let point = convert(event.locationInWindow, from: nil)
         guard let unitPoint = imageUnitPoint(for: point) else {
             setZoom(proposedScale)
@@ -2049,36 +2009,47 @@ final class PinContentView: NSView, NSDraggingSource {
         return rect
     }
 
-    private func updateToolbarFrame() {
-        let contentRect = PinImageLayout.contentRect(
-            in: bounds,
-            normalizedContentRect: normalizedImageContentRect
-        )
-        toolbar.frame = PinImageLayout.toolbarFrame(
-            in: contentRect,
-            preferredSize: NSSize(
-                width: PinToolbarView.preferredWidth,
-                height: PinToolbarView.preferredHeight
-            )
-        )
+    /// Places the operation bar just outside the pinned image. The pin window
+    /// is exactly the size of the image, so "outside the window" is the only
+    /// placement that can never cover a pixel of it — which matters most for
+    /// small pins, where the in-window top-left bar used to cover nearly the
+    /// whole picture.
+    private func updateToolbarWindowFrame() {
+        let interval = InteractionTrace.begin("PinToolbarLayout")
+        defer { InteractionTrace.end("PinToolbarLayout", interval) }
+        guard isToolbarVisible, let toolbarWindow, let pinWindow = window else { return }
+        let frame = pinWindow.frame
+        let screen = pinWindow.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let origin = FloatingControlChrome.origin(for: toolbarWindow.frame.size,
+                                                  relativeTo: frame,
+                                                  visibleFrame: screen?.visibleFrame)
+        let offset = NSPoint(x: origin.x - frame.minX, y: origin.y - frame.minY)
+        // AppKit already translates the child with the pin. Reposition only
+        // when the relative placement changes due to size or screen edges.
+        if let previous = toolbarOffset,
+           abs(previous.x - offset.x) < 0.5, abs(previous.y - offset.y) < 0.5 { return }
+        toolbarOffset = offset
+        toolbarWindow.setFrameOrigin(origin)
     }
 
     private func updateImageInteractionGeometry() {
-        updateToolbarFrame()
+        updateToolbarWindowFrame()
         updateOCROverlayFrame()
         updateImageTrackingArea()
         refreshToolbarVisibility(animated: true)
     }
 
     private func updateImageTrackingArea() {
+        let rect = imageHoverRect()
         if let imageTrackingArea {
+            guard imageTrackingArea.rect != rect else { return }
             removeTrackingArea(imageTrackingArea)
             self.imageTrackingArea = nil
         }
 
-        let rect = imageHoverRect()
         guard rect.width > 0, rect.height > 0 else {
             cancelToolbarAutoHide()
+            cancelToolbarHideGrace()
             toolbarIsSuppressedAfterAutoHide = false
             setToolbarVisible(false, animated: false)
             return
@@ -2113,6 +2084,7 @@ final class PinContentView: NSView, NSDraggingSource {
 
     private func updateToolbarHover(at point: NSPoint, animated: Bool) {
         if usesLowResolutionPreview {
+            cancelToolbarHideGrace()
             cancelToolbarAutoHide()
             toolbarIsSuppressedAfterAutoHide = false
             setToolbarVisible(true, animated: animated)
@@ -2120,21 +2092,28 @@ final class PinContentView: NSView, NSDraggingSource {
         }
 
         let overImage = imageHoverRect().contains(point)
-        let overToolbar = toolbar.frame.contains(point)
+        let overToolbar = isPointOverToolbar(point)
 
-        guard overImage else {
-            cancelToolbarAutoHide()
-            toolbarIsSuppressedAfterAutoHide = false
-            setToolbarVisible(false, animated: animated)
-            return
-        }
-
+        // 操作栏位于图片外侧，必须先判栏：原先先判图片，指针一离开图片
+        // 就把栏隐藏，栏永远点不到。
         if overToolbar {
+            cancelToolbarHideGrace()
             cancelToolbarAutoHide()
             toolbarIsSuppressedAfterAutoHide = false
             setToolbarVisible(true, animated: animated)
             return
         }
+
+        guard overImage else {
+            cancelToolbarAutoHide()
+            toolbarIsSuppressedAfterAutoHide = false
+            // 图片与栏之间有空隙，空隙内收不到鼠标事件：先不隐藏，
+            // 交给回查定时器确认指针是移到了栏上还是真正移开。
+            scheduleToolbarHideGrace()
+            return
+        }
+
+        cancelToolbarHideGrace()
 
         // Hovering over the pinned image outside of the toolbar only keeps the
         // toolbar visible for a short time. Once that time expires the toolbar
@@ -2169,11 +2148,20 @@ final class PinContentView: NSView, NSDraggingSource {
 
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         let overImage = imageHoverRect().contains(point)
-        let overToolbar = toolbar.frame.contains(point)
+        let overToolbar = isPointOverToolbar(point)
         guard overImage, !overToolbar else { return }
 
         toolbarIsSuppressedAfterAutoHide = true
         setToolbarVisible(false, animated: true)
+    }
+
+    /// The bar is a separate window now, so hovering it means comparing
+    /// screen-space frames rather than hit-testing a subview rect. Without this
+    /// the bar would hide itself the moment the pointer moved from the image
+    /// onto the bar.
+    private func isPointOverToolbar(_ pointInView: NSPoint) -> Bool {
+        guard let toolbarWindow, let pinWindow = window else { return false }
+        return toolbarWindow.frame.contains(pinWindow.convertPoint(toScreen: pointInView))
     }
 
     private func cancelToolbarAutoHide() {
@@ -2181,16 +2169,66 @@ final class PinContentView: NSView, NSDraggingSource {
         toolbarAutoHideTimer = nil
     }
 
+    private func scheduleToolbarHideGrace() {
+        guard isToolbarVisible else { return }
+        guard toolbarHideGraceTimer == nil else { return }
+        let timer = Timer(
+            timeInterval: PinZoom.toolbarHideGraceDuration,
+            repeats: false
+        ) { [weak self] _ in
+            self?.toolbarHideGraceTimer = nil
+            self?.evaluateToolbarHideAfterGrace()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        toolbarHideGraceTimer = timer
+    }
+
+    /// 回查全局指针位置：仍在图片/操作栏/两者之间的空隙内就继续保持，
+    /// 否则隐藏。空隙内没有鼠标事件，只能轮询（0.3s 一次，仅空隙期间）。
+    private func evaluateToolbarHideAfterGrace() {
+        guard let window else {
+            setToolbarVisible(false, animated: true)
+            return
+        }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if imageHoverRect().contains(point) || isPointInToolbarBridge(point) {
+            scheduleToolbarHideGrace()
+            return
+        }
+        setToolbarVisible(false, animated: true)
+    }
+
+    /// 指针是否落在「图片 + 空隙 + 操作栏」的合并区域内。
+    /// 操作栏紧贴图片外侧（间距 `FloatingControlChrome.gap`），
+    /// 两者包围盒的并集正好覆盖这段空隙。
+    private func isPointInToolbarBridge(_ pointInView: NSPoint) -> Bool {
+        guard let toolbarWindow, let pinWindow = window else { return false }
+        let screenPoint = pinWindow.convertPoint(toScreen: pointInView)
+        return pinWindow.frame.union(toolbarWindow.frame).contains(screenPoint)
+    }
+
+    private func cancelToolbarHideGrace() {
+        toolbarHideGraceTimer?.invalidate()
+        toolbarHideGraceTimer = nil
+    }
+
     private func setToolbarVisible(_ visible: Bool, animated: Bool) {
         guard visible != isToolbarVisible else { return }
+        if !visible { cancelToolbarHideGrace() }
+        toolbarOffset = nil
         isToolbarVisible = visible
         if visible {
-            toolbar.isHidden = false
+            updateToolbarWindowFrame()
+            // Only a bar that is on screen may take clicks; while hidden it must
+            // let them through to whatever sits behind the pin.
+            toolbarWindow?.ignoresMouseEvents = false
+            toolbarWindow?.orderFrontRegardless()
         }
 
         let finish = { [weak self] in
             guard let self, !self.isToolbarVisible else { return }
-            self.toolbar.isHidden = true
+            self.toolbarWindow?.ignoresMouseEvents = true
+            self.toolbarWindow?.orderOut(nil)
         }
         if animated {
             NSAnimationContext.runAnimationGroup { context in
@@ -2209,6 +2247,38 @@ final class PinContentView: NSView, NSDraggingSource {
 
 // MARK: - Pin Toolbar
 
+/// The pinned image's operation bar lives in its own borderless panel instead
+/// of inside the pin window. The pin window is exactly the size of the image,
+/// so a bar drawn inside it can only sit *on top of* the picture — worst for
+/// small pins, where it used to cover nearly the whole image. Attached with
+/// `addChildWindow`, this panel follows the pin while it is dragged or zoomed
+/// and always stays outside the image.
+private final class PinToolbarWindow: NSPanel {
+    init(size: NSSize) {
+        super.init(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        // Always above the pin window (`.floating`), but never key: the pin
+        // window keeps handling Esc / X in its own `keyDown`.
+        level = .floating + 1
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        ignoresMouseEvents = false
+        isMovableByWindowBackground = false
+        hidesOnDeactivate = false
+        animationBehavior = .none
+        if Defaults.pinAcrossSpaces {
+            collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        }
+    }
+
+    override var canBecomeKey: Bool { false }
+}
+
 final class PinToolbarView: NSView {
     static let preferredWidth: CGFloat = 202
     static let preferredHeight = FloatingControlChrome.height
@@ -2221,7 +2291,7 @@ final class PinToolbarView: NSView {
     var onEdit: (() -> Void)?
     var onOCR: (() -> Void)?
     var onCopy: (() -> Void)?
-    var onDrag: ((NSEvent) -> Void)?
+    var onDrag: ((NSEvent) -> Bool)?
     var onResetZoom: (() -> Void)?
     var onClose: (() -> Void)?
     var onPointerEvent: (() -> Void)?
@@ -2252,6 +2322,10 @@ final class PinToolbarView: NSView {
         accessibilityLabel: L10n.pinToolbarCopy,
         symbolPointSize: 14
     )
+    func resumePendingImageDrag() {
+        dragButton.resumePendingDrag()
+    }
+
     private let dragButton = PinToolbarDragButton(
         symbolName: "cursorarrow.motionlines",
         accessibilityLabel: L10n.pinToolbarDrag,
@@ -2299,7 +2373,7 @@ final class PinToolbarView: NSView {
         dragButton.toolTip = L10n.pinToolbarDrag
         dragButton.onDrag = { [weak self] event in
             self?.onPointerEvent?()
-            self?.onDrag?(event)
+            return self?.onDrag?(event) ?? false
         }
 
         zoomLabel.onClick = { [weak self] in
@@ -2583,27 +2657,40 @@ private class PinToolbarIconButton: NSButton {
 }
 
 private final class PinToolbarDragButton: PinToolbarIconButton {
-    var onDrag: ((NSEvent) -> Void)?
+    var onDrag: ((NSEvent) -> Bool)?
     private var mouseDownPoint: NSPoint?
+    private var pendingDragEvent: NSEvent?
     private var didStartDrag = false
 
     override func mouseDown(with event: NSEvent) {
         mouseDownPoint = convert(event.locationInWindow, from: nil)
+        pendingDragEvent = nil
         didStartDrag = false
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard !didStartDrag, let mouseDownPoint else { return }
         let point = convert(event.locationInWindow, from: nil)
-        guard hypot(point.x - mouseDownPoint.x, point.y - mouseDownPoint.y) > 3 else {
+        guard pendingDragEvent != nil || hypot(point.x - mouseDownPoint.x, point.y - mouseDownPoint.y) > 3 else {
             return
         }
+        pendingDragEvent = event
+        resumePendingDrag()
+    }
+
+    func resumePendingDrag() {
+        guard !didStartDrag, let event = pendingDragEvent, NSEvent.pressedMouseButtons & 1 != 0 else { return }
         didStartDrag = true
-        onDrag?(event)
+        if onDrag?(event) == true {
+            pendingDragEvent = nil
+        } else {
+            didStartDrag = false
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
         mouseDownPoint = nil
+        pendingDragEvent = nil
         didStartDrag = false
     }
 
