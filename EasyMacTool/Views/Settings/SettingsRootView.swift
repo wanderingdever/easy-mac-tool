@@ -9,6 +9,7 @@ struct SettingsRootView: View {
     enum Section: String, CaseIterable, Identifiable {
         case windowSwitcher = "窗口切换"
         case windowLayout = "窗口布局"
+        case mouse = "鼠标与键盘"
         case clipboard = "剪切板"
         case capture = "截图录屏"
         case systemMonitor = "系统监控"
@@ -108,6 +109,8 @@ struct SettingsRootView: View {
             WindowSwitcherSettingsView()
         case .windowLayout:
             WindowLayoutSettingsView()
+        case .mouse:
+            MouseSettingsView()
         case .clipboard:
             ClipboardSettingsView()
         case .capture:
@@ -125,6 +128,7 @@ struct SettingsRootView: View {
         switch section {
         case .windowSwitcher: return "square.grid.2x2"
         case .windowLayout: return "rectangle.split.2x2"
+        case .mouse: return "computermouse"
         case .clipboard: return "list.clipboard"
         case .capture: return "camera.viewfinder"
         case .systemMonitor: return "gauge"

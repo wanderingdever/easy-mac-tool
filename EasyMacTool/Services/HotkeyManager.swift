@@ -53,11 +53,9 @@ private final class RouteMirror: @unchecked Sendable {
     private nonisolated(unsafe) var _switcherCombos: [(keyCode: CGKeyCode, mods: CGEventFlags)] = []
     private nonisolated(unsafe) var _layoutEnabled = false
     private nonisolated(unsafe) var _layoutCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: WindowLayoutAction)] = []
-    private nonisolated(unsafe) var _captureEnabled = false
     private nonisolated(unsafe) var _captureCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: CaptureHotkeyAction)] = []
     private nonisolated(unsafe) var _switcherPermissionsReady = false
     private nonisolated(unsafe) var _layoutPermissionReady = false
-    private nonisolated(unsafe) var _capturePermissionsReady = false
     private nonisolated(unsafe) var _syntheticMarker: Int64 = 0
 
     nonisolated init() {}
@@ -88,13 +86,11 @@ private final class RouteMirror: @unchecked Sendable {
     nonisolated var layoutCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: WindowLayoutAction)] {
         lock.lock(); defer { lock.unlock() }; return _layoutCombos
     }
-    nonisolated var captureEnabled: Bool { lock.lock(); defer { lock.unlock() }; return _captureEnabled }
     nonisolated var captureCombos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: CaptureHotkeyAction)] {
         lock.lock(); defer { lock.unlock() }; return _captureCombos
     }
     nonisolated var switcherPermissionsReady: Bool { lock.lock(); defer { lock.unlock() }; return _switcherPermissionsReady }
     nonisolated var layoutPermissionReady: Bool { lock.lock(); defer { lock.unlock() }; return _layoutPermissionReady }
-    nonisolated var capturePermissionsReady: Bool { lock.lock(); defer { lock.unlock() }; return _capturePermissionsReady }
 
     nonisolated func setRecording(_ value: Bool) { lock.lock(); defer { lock.unlock() }; _isRecording = value }
     nonisolated func setSessionActive(_ value: Bool) {
@@ -130,16 +126,14 @@ private final class RouteMirror: @unchecked Sendable {
         _layoutEnabled = enabled
         _layoutCombos = combos
     }
-    nonisolated func setCapture(enabled: Bool, combos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: CaptureHotkeyAction)]) {
+    nonisolated func setCapture(combos: [(keyCode: CGKeyCode, mods: CGEventFlags, action: CaptureHotkeyAction)]) {
         lock.lock(); defer { lock.unlock() }
-        _captureEnabled = enabled
         _captureCombos = combos
     }
-    nonisolated func setPermissions(switcherReady: Bool, layoutReady: Bool, captureReady: Bool) {
+    nonisolated func setPermissions(switcherReady: Bool, layoutReady: Bool) {
         lock.lock(); defer { lock.unlock() }
         _switcherPermissionsReady = switcherReady
         _layoutPermissionReady = layoutReady
-        _capturePermissionsReady = captureReady
     }
 }
 
@@ -168,9 +162,67 @@ final class HotkeyManager {
     nonisolated private static let logger = Logger(subsystem: "com.easymactool", category: "HotkeyManager")
     nonisolated private static let routeMirror = RouteMirror()
 
+    nonisolated let input = InputRouter()
+    private nonisolated(unsafe) var extendedMask = false
+
+    func setInputEnabled(_ enabled: Bool) {
+        let changed = lifecycleLock.withLock {
+            let changed = extendedMask != enabled
+            extendedMask = enabled
+            return changed && tapThread != nil
+        }
+        if changed { restart() }
+    }
+
+    // CoreFoundation executes these blocks on the event tap thread. An
+    // inferred @MainActor block traps there under Swift 6 isolation checks.
+    nonisolated static func enqueueOnTap(_ loop: CFRunLoop, _ work: @escaping @Sendable () -> Void) {
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue, work)
+        CFRunLoopWakeUp(loop)
+    }
+
+    func vendorButton(_ button: Int, down: Bool?) {
+        guard let loop = lifecycleLock.withLock({ tapRunLoop }), !isRecording,
+              let sample = CGEvent(source: nil) else { return }
+        let point = sample.location
+        let flags = sample.flags
+        Self.enqueueOnTap(loop) { [input] in
+            input.vendor(button, down: down, point: point, flags: flags)
+        }
+    }
+
+    func vendorMotion(_ dx: Double, _ dy: Double) {
+        guard !isRecording, let loop = lifecycleLock.withLock({ tapRunLoop }) else { return }
+        Self.enqueueOnTap(loop) { [input] in input.vendorMotion(dx, dy) }
+    }
+
+    static func mousePanelShortcut(_ shortcuts: [ShortcutConfig]) -> ShortcutConfig? {
+        guard var shortcut = shortcuts.first(where: { $0.keyCode == VK.tab && $0.modifiers == .maskAlternate })
+                ?? shortcuts.first(where: { !$0.isUnset }) else { return nil }
+        // The thumb click has already ended. No keyboard modifier is held.
+        shortcut.releaseBehavior = .hold
+        return shortcut
+    }
+
+    func mouseSwitch() {
+        guard let settings, settings.windowSwitcherEnabled,
+              let shortcut = Self.mousePanelShortcut(settings.shortcuts) else {
+            MouseCenter.shared.message = "请先启用窗口切换并设置快捷键，或选择系统 ⌘Tab。"
+            return
+        }
+        if isSwitcherOpen { onEvent?(.next); return }
+        onEvent?(.open(shortcut))
+    }
+
+    func dismissForSystemAction() {
+        if isSwitcherOpen || activeShortcut != nil { onEvent?(.cancel) }
+    }
+
+    nonisolated let middleButton = MiddleButtonTap()
+
     /// Marks synthetic events this app posts (clipboard paste), so the tap can
     /// skip them and never re-enter on its own output. "EAST".
-    static let syntheticMarker: Int64 = 0x4541_5354
+    nonisolated static let syntheticMarker: Int64 = 0x4541_5354
 
     /// Restrict to the modifier bits we care about (drop non-modifier flags).
     nonisolated private static let modifierMask: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate]
@@ -258,6 +310,9 @@ final class HotkeyManager {
         activeShortcut = nil
         updateSessionMirror()
         Self.routeMirror.setRecording(true)
+        if let loop = lifecycleLock.withLock({ tapRunLoop }) {
+            Self.enqueueOnTap(loop) { [input] in input.reset() }
+        }
     }
 
     func endRecording() {
@@ -280,7 +335,6 @@ final class HotkeyManager {
     func syncRouteMirror() {
         guard let settings else { return }
         Self.routeMirror.setSyntheticMarker(Self.syntheticMarker)
-        // 未设置的快捷键（keyCode 0）不写入镜像，避免与普通按键（如 A 键）匹配。
         let clipboard = settings.clipboardShortcut
         Self.routeMirror.setClipboard(enabled: settings.clipboardCapturingEnabled && !clipboard.isUnset,
                                  keyCode: clipboard.keyCode,
@@ -289,50 +343,37 @@ final class HotkeyManager {
                                 combos: settings.shortcuts.filter { !$0.isUnset }.map { ($0.keyCode, $0.modifiers) })
         Self.routeMirror.setLayout(enabled: settings.windowLayoutEnabled,
                               combos: settings.windowLayoutShortcuts.filter { !$0.isUnset }.map { ($0.keyCode, $0.modifiers, $0.action) })
+        let missing = AccessibilityChecker.missingPermissions
+        let recordingActive = RecordingController.shared.isActive
+        let screenRecordingAllowed = !missing.contains(.screenRecording)
+        let capture = settings.captureSettings
         let captureCombos = CaptureHotkeyAction.allCases.compactMap { action -> (CGKeyCode, CGEventFlags, CaptureHotkeyAction)? in
-            let shortcut = settings.captureSettings.shortcut(for: action)
-            guard !shortcut.isUnset else { return nil }
-            return (shortcut.keyCode, shortcut.modifiers, action)
+            guard let combo = capture.routableShortcut(for: action,
+                                                        screenRecordingAllowed: screenRecordingAllowed,
+                                                        recordingActive: recordingActive) else { return nil }
+            return (combo.keyCode, combo.modifiers, action)
         }
-        Self.routeMirror.setCapture(
-            enabled: settings.captureSettings.screenshotEnabled
-                || settings.captureSettings.recordingEnabled
-                || !captureCombos.isEmpty,
-            combos: captureCombos
-        )
-        Self.routeMirror.setPermissions(
-            switcherReady: AccessibilityChecker.missingPermissions.isEmpty,
-            layoutReady: AccessibilityChecker.isTrusted,
-            captureReady: AccessibilityChecker.missingPermissions.isEmpty
-        )
+        Self.routeMirror.setCapture(combos: captureCombos)
+        Self.routeMirror.setPermissions(switcherReady: missing.isEmpty,
+                                        layoutReady: !missing.contains(.accessibility))
     }
 
     private func bindSettings(_ settings: AppSettings) {
-        cancellables = []
-        settings.$clipboardCapturingEnabled
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncRouteMirror() }
-            .store(in: &cancellables)
-        settings.$clipboardShortcut
-            .sink { [weak self] _ in self?.syncRouteMirror() }
-            .store(in: &cancellables)
-        settings.$windowSwitcherEnabled
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncRouteMirror() }
-            .store(in: &cancellables)
-        settings.$shortcuts
-            .sink { [weak self] _ in self?.syncRouteMirror() }
-            .store(in: &cancellables)
-        settings.$windowLayoutEnabled
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncRouteMirror() }
-            .store(in: &cancellables)
-        settings.$windowLayoutShortcuts
-            .sink { [weak self] _ in self?.syncRouteMirror() }
-            .store(in: &cancellables)
-        settings.$captureSettings
-            .sink { [weak self] _ in self?.syncRouteMirror() }
-            .store(in: &cancellables)
+        cancellables.removeAll()
+        // @Published emits during willSet. Read the complete settings after the
+        // setter returns, including the single write for a recorded key combo.
+        Publishers.MergeMany([
+            settings.$clipboardCapturingEnabled.map { _ in () }.eraseToAnyPublisher(),
+            settings.$clipboardShortcut.map { _ in () }.eraseToAnyPublisher(),
+            settings.$windowSwitcherEnabled.map { _ in () }.eraseToAnyPublisher(),
+            settings.$shortcuts.map { _ in () }.eraseToAnyPublisher(),
+            settings.$windowLayoutEnabled.map { _ in () }.eraseToAnyPublisher(),
+            settings.$windowLayoutShortcuts.map { _ in () }.eraseToAnyPublisher(),
+            settings.$captureSettings.map { _ in () }.eraseToAnyPublisher(),
+        ])
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.syncRouteMirror() }
+        .store(in: &cancellables)
     }
 
     func start() {
@@ -375,10 +416,7 @@ final class HotkeyManager {
         if let runLoop = snapshot.runLoop {
             // 从外部停止 run loop，绝不 join——停止与 tap 线程正在主线程上的工作
             // 之间不会互相死锁。
-            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
-                CFRunLoopStop(runLoop)
-            }
-            CFRunLoopWakeUp(runLoop)
+            Self.enqueueOnTap(runLoop) { CFRunLoopStop(CFRunLoopGetCurrent()) }
         } else if !snapshot.threadExists {
             lifecycleLock.withLock {
                 shouldStopTapThread = false
@@ -411,9 +449,18 @@ final class HotkeyManager {
                 return
             }
 
-            let mask: CGEventMask =
+            var mask: CGEventMask =
                 (1 << CGEventType.keyDown.rawValue) |
-                (1 << CGEventType.flagsChanged.rawValue)
+                (1 << CGEventType.flagsChanged.rawValue) |
+                (1 << CGEventType.otherMouseDown.rawValue) |
+                (1 << CGEventType.otherMouseUp.rawValue) |
+                (1 << CGEventType.otherMouseDragged.rawValue)
+            let extended = lifecycleLock.withLock { extendedMask }
+            if extended {
+                let extra: [CGEventType] = [.keyUp, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                                            .leftMouseDragged, .rightMouseDragged, .scrollWheel, .mouseMoved]
+                for kind in extra { mask |= 1 << kind.rawValue }
+            }
             guard let port = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
                 place: .headInsertEventTap,
@@ -430,14 +477,18 @@ final class HotkeyManager {
             lifecycleLock.withLock { tap = port; runLoopSource = source }
             CFRunLoopAddSource(runLoop, source, .commonModes)
             CGEvent.tapEnable(tap: port, enable: true)
+            DispatchQueue.main.async { RadialLayoutController.shared.refreshTapStatus() }
 
             if lifecycleLock.withLock({ shouldStopTapThread }) {
                 CGEvent.tapEnable(tap: port, enable: false)
             } else {
+                if extended { input.attach() }
                 CFRunLoopRun()
+                if extended { input.detach() }
             }
 
             CGEvent.tapEnable(tap: port, enable: false)
+            middleButton.reset("监听已重启")
             CFRunLoopRemoveSource(runLoop, source, .commonModes)
             if clearEventTapThread() { restartOnMain() }
         }
@@ -467,6 +518,9 @@ final class HotkeyManager {
     /// callback never waits for the main run loop.
     nonisolated fileprivate func route(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            input.reset()
+            input.health.update { $0.timeouts &+= 1 }
+            middleButton.reset("系统暂停了事件监听")
             let currentTap = lifecycleLock.withLock { shouldStopTapThread ? nil : tap }
             if let currentTap { CGEvent.tapEnable(tap: currentTap, enable: true) }
             return Unmanaged.passUnretained(event)
@@ -474,6 +528,18 @@ final class HotkeyManager {
         // 自家合成事件（如剪贴板粘贴）：绝不重新进入处理流程。
         if event.getIntegerValueField(.eventSourceUserData) == Self.routeMirror.syntheticMarker {
             return Unmanaged.passUnretained(event)
+        }
+        if event.getIntegerValueField(.eventSourceUserData) == 0x6361_7063_0001 {
+            return Unmanaged.passUnretained(event) // AutoScroller
+        }
+        if type == .keyUp { return input.keyUp(event) ? nil : Unmanaged.passUnretained(event) }
+        if type != .keyDown && type != .flagsChanged && !Self.routeMirror.isRecording {
+            if input.route(type, event) { return nil }
+            if event.type != type { return Unmanaged.passUnretained(event) }
+        }
+        if type == .otherMouseDown || type == .otherMouseUp || type == .otherMouseDragged {
+            return middleButton.consume(type, event, recording: Self.routeMirror.isRecording)
+                ? nil : Unmanaged.passUnretained(event)
         }
         // 录制快捷键时放行所有键。
         if Self.routeMirror.isRecording {
@@ -520,16 +586,14 @@ final class HotkeyManager {
                 && Self.routeMirror.switcherCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
             let layoutMatch = Self.routeMirror.layoutEnabled
                 && Self.routeMirror.layoutCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
-            let captureMatch = Self.routeMirror.captureEnabled
-                && Self.routeMirror.captureCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
+            let captureMatch = Self.routeMirror.captureCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
             let permittedSwitcherMatch = switcherMatch && Self.routeMirror.switcherPermissionsReady
             let permittedLayoutMatch = layoutMatch && Self.routeMirror.layoutPermissionReady
-            let permittedCaptureMatch = captureMatch && Self.routeMirror.capturePermissionsReady
-            if clipMatch || permittedSwitcherMatch || permittedLayoutMatch || permittedCaptureMatch {
+            if clipMatch || permittedSwitcherMatch || permittedLayoutMatch || captureMatch {
                 // Mark the switcher session in-flight before returning from the
                 // tap. Otherwise a very fast modifier release can arrive before
                 // the main actor handles this keyDown and would be missed.
-                if permittedSwitcherMatch && !clipMatch && !permittedLayoutMatch && permittedCaptureMatch == false
+                if permittedSwitcherMatch && !clipMatch && !permittedLayoutMatch && captureMatch == false
                     && !payload.isAutorepeat {
                     Self.routeMirror.beginSpeculativeSession(
                         timeoutNanoseconds: Self.speculativeSessionTimeoutNanoseconds
@@ -538,6 +602,7 @@ final class HotkeyManager {
                 enqueueToMain(payload)
                 return nil
             }
+            if !clipMatch && !switcherMatch && !layoutMatch && !captureMatch && input.keyDown(event) { return nil }
             return Unmanaged.passUnretained(event)
         case .flagsChanged:
             // 会话未开时修饰键翻转与快捷键无关，直接放行；会话中才需主线程
@@ -631,14 +696,19 @@ final class HotkeyManager {
             return
         }
 
-        if !isSwitcherOpen,
-           let action = settings?.captureSettings.action(for: keyCode, modifiers: modifiers) {
-            if isAutorepeat { return }
-            if !AccessibilityChecker.missingPermissions.isEmpty {
+        if !isSwitcherOpen, let capture = settings?.captureSettings {
+            let screenRecordingAllowed = AccessibilityChecker.isScreenRecordingTrusted
+            let recordingActive = RecordingController.shared.isActive
+            if let action = CaptureHotkeyAction.allCases.first(where: {
+                let combo = capture.routableShortcut(for: $0,
+                                                     screenRecordingAllowed: screenRecordingAllowed,
+                                                     recordingActive: recordingActive)
+                return combo?.keyCode == keyCode && combo?.modifiers == modifiers
+            }) {
+                if isAutorepeat { return }
+                onEvent?(.capture(action))
                 return
             }
-            onEvent?(.capture(action))
-            return
         }
 
         if isSwitcherOpen {
@@ -737,7 +807,7 @@ final class HotkeyManager {
     }
 
     /// 编辑器「复制到剪贴板」快捷键匹配（OverlayWindowController 键盘链调用）。
-    /// 未设置（keyCode 0）时 matches 恒 false，快捷键停用。
+    /// 已清除的快捷键不匹配事件。
     static func eventMatchesClipboardHotkey(_ event: NSEvent) -> Bool {
         shared.settings?.captureSettings.shortcut(for: .copy).matches(event) ?? false
     }

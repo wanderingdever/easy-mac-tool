@@ -10,9 +10,14 @@ struct MenuBarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var settings: AppSettings
     @ObservedObject private var monitor = SystemMonitor.shared
+    /// 缺失的必需权限数量：>0 时在面板顶部显示授权入口。
+    @State private var missingPermissionCount = AccessibilityChecker.missingPermissions.count
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if missingPermissionCount > 0 {
+                permissionWarningRow
+            }
             if settings.systemMonitorEnabled {
                 SystemMonitorPanel(monitor: monitor,
                                    unit: TemperatureUnit(rawValue: settings.temperatureUnit) ?? .celsius)
@@ -29,8 +34,54 @@ struct MenuBarView: View {
         .frame(width: settings.systemMonitorEnabled ? 300 : 200)
         .animation(reduceMotion ? nil : DesignTokens.Aurora.standard,
                    value: settings.systemMonitorEnabled)
-        .onAppear { monitor.panelDidAppear() }
+        .onAppear {
+            monitor.panelDidAppear()
+            refreshPermissionWarning()
+        }
         .onDisappear { monitor.panelDidDisappear() }
+        // 权限状态变化（启动静默检查 / AX 撤销 / 恢复）时刷新警示行。
+        .onReceive(NotificationCenter.default.publisher(for: .permissionStatusChanged)) { _ in
+            refreshPermissionWarning()
+        }
+    }
+
+    // MARK: - 权限警示行
+
+    /// 缺权限时置顶显示：点击打开设置页并聚焦权限区。
+    /// 替代「每次启动都弹系统框 + 拉系统设置」的打扰式引导（方案 D1）。
+    private var permissionWarningRow: some View {
+        Button(action: openPermissionSettings) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("需要系统权限")
+                        .scaledSystemFont(12, weight: .semibold)
+                        .foregroundStyle(.primary)
+                    Text("点此授权，否则部分功能不可用")
+                        .scaledSystemFont(11, relativeTo: .caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.orange.opacity(0.12))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, 4)
+    }
+
+    private func refreshPermissionWarning() {
+        missingPermissionCount = AccessibilityChecker.missingPermissions.count
     }
 
     // MARK: - 渐变发丝分隔线
@@ -56,6 +107,14 @@ struct MenuBarView: View {
         openWindow(id: "settings")
         DispatchQueue.main.async {
             NSApp.activate()
+        }
+    }
+
+    /// 打开设置窗口并让侧边栏切到「系统设置」区（权限警示行点击入口）。
+    private func openPermissionSettings() {
+        openSettings()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            NotificationCenter.default.post(name: .focusPermissionSection, object: nil)
         }
     }
 }

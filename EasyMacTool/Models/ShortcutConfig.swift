@@ -5,6 +5,10 @@ nonisolated enum SwitcherAppsToShow: String, Codable, CaseIterable, Identifiable
     case all
     case active
     case nonActive
+    /// 仅显示光标所在位置的窗口（对齐 AltTab `appsToShow == .underCursor`）。
+    case underCursor
+    /// 仅显示光标所在位置所属应用的窗口（对齐 AltTab `appsToShow == .appUnderCursor`）。
+    case appUnderCursor
 
     var id: String { rawValue }
 
@@ -13,6 +17,8 @@ nonisolated enum SwitcherAppsToShow: String, Codable, CaseIterable, Identifiable
         case .all: return "全部应用"
         case .active: return "仅活跃应用"
         case .nonActive: return "非活跃应用"
+        case .underCursor: return "光标下窗口"
+        case .appUnderCursor: return "光标下应用"
         }
     }
 }
@@ -20,6 +26,10 @@ nonisolated enum SwitcherAppsToShow: String, Codable, CaseIterable, Identifiable
 nonisolated enum SwitcherWindowOrder: String, Codable, CaseIterable, Identifiable {
     case recentlyFocused
     case alphabetical
+    /// 按窗口创建顺序（用 CGWindowID 递增近似，见方案 D3）。
+    case recentlyCreated
+    /// 按窗口所在 Space 分组，组内保持 MRU（见方案 D4）。
+    case space
 
     var id: String { rawValue }
 
@@ -27,6 +37,8 @@ nonisolated enum SwitcherWindowOrder: String, Codable, CaseIterable, Identifiabl
         switch self {
         case .recentlyFocused: return "最近聚焦"
         case .alphabetical: return "字母顺序"
+        case .recentlyCreated: return "最近创建"
+        case .space: return "按空间"
         }
     }
 }
@@ -59,6 +71,46 @@ nonisolated enum SwitcherTabGrouping: String, Codable, CaseIterable, Identifiabl
     }
 }
 
+/// 空间范围（对齐 AltTab `spacesToShow`），替代原 `currentSpaceOnly: Bool`。
+nonisolated enum SwitcherSpacesToShow: String, Codable, CaseIterable, Identifiable {
+    /// 全部空间（跨桌面）。
+    case all
+    /// 仅当前可见空间（默认）。
+    case visible
+    /// 仅非可见空间（其他桌面）。
+    case nonVisible
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .all: return "全部空间"
+        case .visible: return "仅可见空间"
+        case .nonVisible: return "仅非可见空间"
+        }
+    }
+}
+
+/// 离屏 / 特殊窗口的呈现方式（对齐 AltTab `ShowHowPreference`）。
+nonisolated enum SwitcherShowHow: String, Codable, CaseIterable, Identifiable {
+    /// 正常显示在列表中。
+    case show
+    /// 完全不显示。
+    case hide
+    /// 保留在列表中但排到末尾。
+    case atEnd
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .show: return "显示"
+        case .hide: return "隐藏"
+        case .atEnd: return "排到末尾"
+        }
+    }
+}
+
 /// One configurable global shortcut. Each shortcut has its own key combo,
 /// window filter set, and release behavior.
 struct ShortcutConfig: Codable, Identifiable, Hashable {
@@ -67,13 +119,12 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
     var keyCode: CGKeyCode
     /// Stored as `UInt64` (CGEventFlags.rawValue) for Codable synthesis.
     var modifiersRaw: UInt64
-    var showMinimized: Bool
-    var showHidden: Bool
-    var showFullscreen: Bool
+    var minimizedWindows: SwitcherShowHow
+    var hiddenWindows: SwitcherShowHow
+    var fullscreenWindows: SwitcherShowHow
     var showWindowless: Bool
-    /// 仅显示当前桌面（Space）的窗口。默认 true：切换器只列当前桌面可见窗口，
-    /// 剔除其他桌面上的窗口。关闭后 `onScreenWindowsOnly=false`，可跨桌面切换。
-    var currentSpaceOnly: Bool
+    /// 空间范围。默认 `.visible`：切换器只列当前桌面可见窗口；`.all` 可跨桌面切换。
+    var spacesToShow: SwitcherSpacesToShow
     /// 每个应用只显示一个主窗口（优先当前聚焦窗口）。
     var showMainWindowOnly: Bool
     var screensToShow: SwitcherScreensToShow
@@ -83,10 +134,15 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
     /// different sizes — e.g. a primary shortcut uses small previews while
     /// a secondary shortcut uses large ones.
     var previewSize: AppSettings.PreviewSize
+    /// 展示模式覆盖。`nil` = 跟随全局 `AppSettings.switcherStyle`。
+    var styleOverride: AppSettings.SwitcherStyle?
     var appsToShow: SwitcherAppsToShow
     var windowOrder: SwitcherWindowOrder
+    /// 本快捷键不参与切换器的应用 bundleID 名单。
+    var excludedBundleIDs: [String]
     /// Default shortcuts cannot be renamed or deleted.
     var isDefault: Bool
+    var isSecondaryPreset: Bool
 
     /// What to do when the hold-modifier is released while the switcher is open.
     enum ReleaseBehavior: String, Codable, CaseIterable, Identifiable {
@@ -105,36 +161,42 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
          name: String,
          keyCode: CGKeyCode,
          modifiers: CGEventFlags,
-         showMinimized: Bool = false,
-         showHidden: Bool = false,
-         showFullscreen: Bool = true,
+         minimizedWindows: SwitcherShowHow = .hide,
+         hiddenWindows: SwitcherShowHow = .hide,
+         fullscreenWindows: SwitcherShowHow = .show,
          showWindowless: Bool = true,
-         currentSpaceOnly: Bool = true,
+         spacesToShow: SwitcherSpacesToShow = .visible,
          showMainWindowOnly: Bool = false,
          screensToShow: SwitcherScreensToShow = .all,
          tabGrouping: SwitcherTabGrouping = .singleWindow,
          releaseBehavior: ReleaseBehavior = .focus,
          previewSize: AppSettings.PreviewSize = .small,
+         styleOverride: AppSettings.SwitcherStyle? = nil,
          appsToShow: SwitcherAppsToShow = .all,
          windowOrder: SwitcherWindowOrder = .recentlyFocused,
-         isDefault: Bool = false) {
+         excludedBundleIDs: [String] = [],
+         isDefault: Bool = false,
+         isSecondaryPreset: Bool = false) {
         self.id = id
         self.name = name
         self.keyCode = keyCode
         self.modifiersRaw = modifiers.rawValue
-        self.showMinimized = showMinimized
-        self.showHidden = showHidden
-        self.showFullscreen = showFullscreen
+        self.minimizedWindows = minimizedWindows
+        self.hiddenWindows = hiddenWindows
+        self.fullscreenWindows = fullscreenWindows
         self.showWindowless = showWindowless
-        self.currentSpaceOnly = currentSpaceOnly
+        self.spacesToShow = spacesToShow
         self.showMainWindowOnly = showMainWindowOnly
         self.screensToShow = screensToShow
         self.tabGrouping = tabGrouping
         self.releaseBehavior = releaseBehavior
         self.previewSize = previewSize
+        self.styleOverride = styleOverride
         self.appsToShow = appsToShow
         self.windowOrder = windowOrder
+        self.excludedBundleIDs = excludedBundleIDs
         self.isDefault = isDefault
+        self.isSecondaryPreset = isSecondaryPreset
     }
 
     var modifiers: CGEventFlags {
@@ -142,8 +204,21 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
         set { modifiersRaw = newValue.rawValue }
     }
 
-    /// 未设置：keyCode 为 0 时该快捷键不参与全局拦截。
-    var isUnset: Bool { keyCode == 0 }
+    var isUnset: Bool { keyCode == KeyComboFormatter.unboundKeyCode }
+
+    var keyCombo: CaptureShortcut {
+        get { CaptureShortcut(keyCode: keyCode, modifiers: modifiers) }
+        set {
+            keyCode = newValue.keyCode
+            modifiersRaw = newValue.modifiersRaw
+        }
+    }
+
+    var defaultKeyCombo: CaptureShortcut {
+        if isDefault { return Self.defaults[0].keyCombo }
+        if isSecondaryPreset { return Self.defaults[1].keyCombo }
+        return CaptureShortcut()
+    }
 
     // MARK: - Codable (backward compatibility)
 
@@ -151,29 +226,63 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
     /// lack the `previewSize` field by falling back to `.small`.
     private enum CodingKeys: String, CodingKey {
         case id, name, keyCode, modifiersRaw
-        case showMinimized, showHidden, showFullscreen, showWindowless, currentSpaceOnly, showMainWindowOnly, screensToShow, tabGrouping
-        case releaseBehavior, previewSize, appsToShow, windowOrder, isDefault
+        case minimizedWindows, hiddenWindows, fullscreenWindows, showWindowless
+        case spacesToShow, showMainWindowOnly, screensToShow, tabGrouping
+        case releaseBehavior, previewSize, styleOverride, appsToShow, windowOrder
+        case excludedBundleIDs, isDefault, isSecondaryPreset
+        // 旧存档键：仅用于解码迁移，encode 不再写出。
+        case showMinimized, showHidden, showFullscreen, currentSpaceOnly
+    }
+
+    /// 旧 Bool（true = 显示 / false = 隐藏）→ 三态。见方案 1.2 迁移规则。
+    private static func migratedShowHow(_ legacy: Bool?,
+                                        default fallback: SwitcherShowHow) -> SwitcherShowHow {
+        guard let legacy else { return fallback }
+        return legacy ? .show : .hide
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
-        name = try c.decode(String.self, forKey: .name)
-        keyCode = try c.decode(CGKeyCode.self, forKey: .keyCode)
-        modifiersRaw = try c.decode(UInt64.self, forKey: .modifiersRaw)
-        showMinimized = try c.decodeIfPresent(Bool.self, forKey: .showMinimized) ?? false
-        showHidden = try c.decodeIfPresent(Bool.self, forKey: .showHidden) ?? false
-        showFullscreen = try c.decodeIfPresent(Bool.self, forKey: .showFullscreen) ?? true
+        let storedName = try c.decode(String.self, forKey: .name)
+        name = storedName
+        let storedKeyCode = try c.decode(CGKeyCode.self, forKey: .keyCode)
+        let storedModifiers = try c.decode(UInt64.self, forKey: .modifiersRaw)
+        modifiersRaw = storedModifiers
+        keyCode = KeyComboFormatter.migratedKeyCode(storedKeyCode, modifiersRaw: storedModifiers)
+        minimizedWindows = try c.decodeIfPresent(SwitcherShowHow.self, forKey: .minimizedWindows)
+            ?? Self.migratedShowHow(try c.decodeIfPresent(Bool.self, forKey: .showMinimized),
+                                    default: .hide)
+        hiddenWindows = try c.decodeIfPresent(SwitcherShowHow.self, forKey: .hiddenWindows)
+            ?? Self.migratedShowHow(try c.decodeIfPresent(Bool.self, forKey: .showHidden),
+                                    default: .hide)
+        fullscreenWindows = try c.decodeIfPresent(SwitcherShowHow.self, forKey: .fullscreenWindows)
+            ?? Self.migratedShowHow(try c.decodeIfPresent(Bool.self, forKey: .showFullscreen),
+                                    default: .show)
         showWindowless = try c.decodeIfPresent(Bool.self, forKey: .showWindowless) ?? true
-        currentSpaceOnly = try c.decodeIfPresent(Bool.self, forKey: .currentSpaceOnly) ?? true
+        if let spaces = try c.decodeIfPresent(SwitcherSpacesToShow.self, forKey: .spacesToShow) {
+            spacesToShow = spaces
+        } else if let legacySpaceOnly = try c.decodeIfPresent(Bool.self, forKey: .currentSpaceOnly) {
+            // 旧 currentSpaceOnly=true 等价于「仅可见空间」，false 等价于「全部空间」。
+            spacesToShow = legacySpaceOnly ? .visible : .all
+        } else {
+            spacesToShow = .visible
+        }
         showMainWindowOnly = try c.decodeIfPresent(Bool.self, forKey: .showMainWindowOnly) ?? false
         screensToShow = try c.decodeIfPresent(SwitcherScreensToShow.self, forKey: .screensToShow) ?? .all
         tabGrouping = try c.decodeIfPresent(SwitcherTabGrouping.self, forKey: .tabGrouping) ?? .singleWindow
         releaseBehavior = try c.decodeIfPresent(ReleaseBehavior.self, forKey: .releaseBehavior) ?? .focus
         previewSize = try c.decodeIfPresent(AppSettings.PreviewSize.self, forKey: .previewSize) ?? .small
+        styleOverride = try c.decodeIfPresent(AppSettings.SwitcherStyle.self, forKey: .styleOverride)
         appsToShow = try c.decodeIfPresent(SwitcherAppsToShow.self, forKey: .appsToShow) ?? .all
         windowOrder = try c.decodeIfPresent(SwitcherWindowOrder.self, forKey: .windowOrder) ?? .recentlyFocused
-        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        excludedBundleIDs = try c.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? []
+        let isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        isDefault = isPrimary
+        let originalModifiers: CGEventFlags = [.maskCommand, .maskShift]
+        let matchesOriginalSecondary = !isPrimary && storedName == "快捷键 2" && storedKeyCode == 0x30 &&
+            storedModifiers == originalModifiers.rawValue
+        isSecondaryPreset = try c.decodeIfPresent(Bool.self, forKey: .isSecondaryPreset) ?? matchesOriginalSecondary
     }
 
     func encode(to encoder: Encoder) throws {
@@ -182,19 +291,22 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
         try c.encode(name, forKey: .name)
         try c.encode(keyCode, forKey: .keyCode)
         try c.encode(modifiersRaw, forKey: .modifiersRaw)
-        try c.encode(showMinimized, forKey: .showMinimized)
-        try c.encode(showHidden, forKey: .showHidden)
-        try c.encode(showFullscreen, forKey: .showFullscreen)
+        try c.encode(minimizedWindows, forKey: .minimizedWindows)
+        try c.encode(hiddenWindows, forKey: .hiddenWindows)
+        try c.encode(fullscreenWindows, forKey: .fullscreenWindows)
         try c.encode(showWindowless, forKey: .showWindowless)
-        try c.encode(currentSpaceOnly, forKey: .currentSpaceOnly)
+        try c.encode(spacesToShow, forKey: .spacesToShow)
         try c.encode(showMainWindowOnly, forKey: .showMainWindowOnly)
         try c.encode(screensToShow, forKey: .screensToShow)
         try c.encode(tabGrouping, forKey: .tabGrouping)
         try c.encode(releaseBehavior, forKey: .releaseBehavior)
         try c.encode(previewSize, forKey: .previewSize)
+        try c.encodeIfPresent(styleOverride, forKey: .styleOverride)
         try c.encode(appsToShow, forKey: .appsToShow)
         try c.encode(windowOrder, forKey: .windowOrder)
+        try c.encode(excludedBundleIDs, forKey: .excludedBundleIDs)
         try c.encode(isDefault, forKey: .isDefault)
+        try c.encode(isSecondaryPreset, forKey: .isSecondaryPreset)
     }
 
     /// `true` for the Cmd+Shift+Tab-style backward variant (Shift is part of the
@@ -213,15 +325,23 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
                        isDefault: true),
         ShortcutConfig(name: "快捷键 2",
                        keyCode: 0x30,         // Tab
-                       modifiers: [.maskCommand, .maskShift])
+                       modifiers: [.maskCommand, .maskShift],
+                       isSecondaryPreset: true)
     ]
 }
 
 /// Renders a (keyCode, modifiers) combo as a macOS-style label, e.g. "⌘⇥".
 nonisolated enum KeyComboFormatter {
+    static let unboundKeyCode = CGKeyCode.max
+
+    /// Older settings used zero for both A and a cleared shortcut. Clear
+    /// always stored empty modifiers. Missing editor overrides use defaults.
+    static func migratedKeyCode(_ keyCode: CGKeyCode, modifiersRaw: UInt64) -> CGKeyCode {
+        keyCode == 0 && modifiersRaw == 0 ? unboundKeyCode : keyCode
+    }
+
     static func format(keyCode: CGKeyCode, modifiers: CGEventFlags) -> String {
-        // keyCode 0 表示未设置（清除后/从未设置）。
-        guard keyCode != 0 else { return "未设置" }
+        guard keyCode != unboundKeyCode else { return "未设置" }
         var s = ""
         if modifiers.contains(.maskControl) { s += "⌃" }
         if modifiers.contains(.maskAlternate) { s += "⌥" }

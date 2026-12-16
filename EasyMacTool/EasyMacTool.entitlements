@@ -4,5 +4,12 @@
 <dict>
 	<key>com.apple.security.app-sandbox</key>
 	<false/>
+	<!-- Hardened Runtime 已开启（ENABLE_HARDENED_RUNTIME = YES）。开启后访问麦克风
+	     必须声明本 entitlement，否则请求会被硬化运行时直接拦下：系统既不弹权限
+	     授权框，也不会在「系统设置 → 隐私与安全性 → 麦克风」中为本应用建立记录
+	     （表现为列表里根本没有 EasyMacTool，且该面板无「+」可手动添加）。
+	     iShot 同样签名方式下即含此项。 -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
 </dict>
 </plist>

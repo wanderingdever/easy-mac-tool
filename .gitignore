@@ -50,6 +50,11 @@ VORSSAINT_*.md
 
 # Other editors' workspace configs
 .zcode/
+.idea/
+
+# 内部文档与临时探针脚本（非源码）
+doc/
+sc-test/
 
 # LLVM coverage artifacts
 *.profraw

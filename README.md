@@ -34,12 +34,12 @@
 
 ### 1.5 截图录屏（移植自 capcap）
 
-直接从 capcap（MIT）移植的截图、录屏与图片工具链。其中**长截图滚动拼接引擎**（`Capture/LongCapture/LongCaptureService.swift`）移植自 [MustangYM/LongScreenShot](https://github.com/MustangYM/LongScreenShot)（Apache-2.0），第三方许可明细见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+直接从 capcap（MIT）移植的截图、录屏与图片工具链，其中**长截图滚动拼接引擎**（`Capture/ScrollCapturer.swift`、`Capture/AutoScroller.swift` 与编辑器内的长截图编排 `Capture/EditWindowController.swift`）同样移植自 capcap（MIT）。第三方许可明细见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 - **区域/窗口截图**：全局快捷键呼出，悬停识别窗口，Retina 原生像素输出
 - **完整标注编辑器**：矩形、椭圆、箭头、画笔、高亮、马赛克、序号、文字、撤销/重做、保存、确认
 - **录屏**：选区录制 MP4，录制 HUD，停止后保存到指定目录
-- **长截图**：选区后手动逐帧或自动滚动拼接，裁剪后进入编辑器
+- **长截图**：编辑器工具栏点「长截图」→ 选「自动滚动 / 手动滚动」→ 沿用当前选区开抓 → 按任意键停止后裁剪 → 回编辑器标注。引擎（`Capture/ScrollCapturer.swift`）与自动滚动驱动（`Capture/AutoScroller.swift`）移植自 capcap（MIT）；自动模式需要辅助功能权限，缺权限时申请授权并中止本次自动滚动
 - **图片合并**：多图合并后进入编辑器继续标注
 - **钉图**：截图或剪贴板图片置顶悬浮，支持拖动、缩放、复制、重新编辑
 - **取色器**：系统取色并复制 `#RRGGBB`
@@ -128,7 +128,6 @@
 | 截图             | 未设置（需录制） |
 | 录屏             | 未设置（需录制） |
 | 停止录屏         | 未设置（需录制） |
-| 长截图           | 未设置（需录制） |
 | 取色器           | 未设置（需录制） |
 | 钉住剪贴板图片   | 未设置（需录制） |
 | 图片合并         | 未设置（需录制） |

@@ -46,9 +46,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: AppCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        // Hosted unit tests must not register global input taps or access real devices.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        #endif
         SystemMonitor.prewarmHardwareCapabilities()
-        // P1-21(1): 清理上次会话遗留的临时录制文件。
-        RecordingController.purgeOrphanedTemporaryRecordings()
         // 直接用 AppSettings.shared 创建 coordinator，无需等用户交互。
         coordinator = AppCoordinator(settings: AppSettings.shared)
         // 替代 macOS 15+ 的 .defaultLaunchBehavior(.suppressed)：
@@ -66,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ClipboardManager.stop() 内部调用 saveToDiskSync()（同步 IO），
         // 确保防抖窗口内（0.3s）的变更和未完成的 IO 在进程终止前落盘。
         // 之前 AppCoordinator 从不调用 stop()，退出时最近 1 秒的复制会丢失。
+        MouseCenter.shared.stop()
         coordinator?.flushClipboardForTermination()
         // 退出时强制 flush AppSettings：debouncePersist 有 0.5s 防抖窗口，
         // 若用户在退出前 0.5s 内改设置，WorkItem 未执行就被终止，设置丢失。
@@ -170,7 +173,16 @@ final class AppCoordinator {
         HotkeyManager.shared.onEvent = { [weak self] event in
             self?.handle(event)
         }
+        MouseCenter.shared.start()
         HotkeyManager.shared.start()
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                HotkeyManager.shared.restart()
+                MouseCenter.shared.wake()
+                self?.syncRadialController(reinstall: true)
+            }
+            .store(in: &cancellables)
         if settings.trackpadSwipeEnabled {
             startTrackpadMonitor()
         }
@@ -202,17 +214,29 @@ final class AppCoordinator {
         // 窗口布局：总开关 + 径向开关/触发键联动 RadialLayoutController，
         // 布局快捷键由 HotkeyManager 的 RouteMirror 同步（见其 bindSettings）。
         syncRadialController()
+        syncSnapController()
         settings.$windowLayoutEnabled
             .dropFirst()
-            .sink { [weak self] _ in self?.syncRadialController() }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncRadialController()
+                self?.syncSnapController()
+            }
             .store(in: &cancellables)
         settings.$windowLayoutRadialEnabled
             .dropFirst()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.syncRadialController() }
             .store(in: &cancellables)
         settings.$windowLayoutRadialKeyTrigger
             .dropFirst()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.syncRadialController() }
+            .store(in: &cancellables)
+        settings.$windowSnapEnabled
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncSnapController() }
             .store(in: &cancellables)
         // Window previews are captured on demand when the switcher opens. Do
         // not keep an app-activation observer alive during idle menu-bar use.
@@ -234,11 +258,16 @@ final class AppCoordinator {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 HotkeyManager.shared.syncRouteMirror()
+                RadialLayoutController.shared.refreshTapStatus()
                 // 辅助功能权限被撤销：CGEventTap 会被系统禁用，快捷键全部失效。
                 // 累计计数，超阈值后重新提示一次，避免静默失效且无反馈。
                 // 未授权时不做 stop/start 抖动（tap 本就建不起来或已失效）。
                 guard AccessibilityChecker.isTrusted else {
                     self.untrustedTickCount += 1
+                    if self.untrustedTickCount == 1 {
+                        // 刚进入未授权状态：通知 UI 显示权限警示（方案 2.4）。
+                        NotificationCenter.default.post(name: .permissionStatusChanged, object: nil)
+                    }
                     if self.untrustedTickCount >= self.untrustedRepromptThreshold {
                         self.untrustedTickCount = 0
                         // 指数退避：每次提示后阈值翻倍，封顶 15min，
@@ -253,6 +282,17 @@ final class AppCoordinator {
                     return
                 }
                 // 权限恢复：重置计数与阈值，下次撤销时从 60s 开始重新退避。
+                if self.untrustedTickCount > 0 {
+                    // 从「未授权」恢复：通知 UI 清除权限警示。
+                    NotificationCenter.default.post(name: .permissionStatusChanged, object: nil)
+                    // 权限恢复后重建全局监听：ad-hoc 签名或启动早期缺权限时
+                    // 监听安装会被系统拒绝，不重建则中键径向/贴边吸附永久失效。
+                    self.syncSnapController()
+                }
+                if self.settings.windowLayoutEnabled && self.settings.windowLayoutRadialEnabled,
+                   self.untrustedTickCount > 0 || !RadialLayoutController.shared.monitorsInstalled {
+                    self.syncRadialController(reinstall: self.untrustedTickCount > 0)
+                }
                 if self.untrustedRepromptThreshold != Self.untrustedRepromptThresholdInitial {
                     Self.logger.info("[AppCoordinator] Accessibility permission restored — reset reprompt threshold")
                 }
@@ -359,7 +399,9 @@ final class AppCoordinator {
     /// 1. 启动后 2s 第一次检查（给 tccd 评估时间）
     /// 2. 若 missing 非空，每 1.5s 重试，最多 3 次（总 6.5s）
     /// 3. 重试期间权限生效（TCC 评估完成）→ 直接返回，不弹设置页
-    /// 4. 重试次数用尽仍 missing → 调用 requestAllMissingPermissions 提示用户
+    /// 4. 重试次数用尽仍 missing → 首次运行弹一次系统原生请求；之后静默
+    ///    （仅 post .permissionStatusChanged，由菜单栏提示），把请求交给
+    ///    用户真正触发依赖该权限的功能时（方案 D1）
     ///
     /// 重试期间主动重新触发 TCC 注册副作用（triggerScreenCaptureRegistration），
     /// 让 TCC 把当前进程 cdhash 重新加入数据库。这对 ad-hoc 签名下的 cdhash
@@ -391,7 +433,16 @@ final class AppCoordinator {
             self.permissionCheckAttempts += 1
             if self.permissionCheckAttempts >= Self.maxPermissionCheckAttempts {
                 // 重试次数用尽：真正的权限缺失（非 TCC 评估延迟）。
-                AccessibilityChecker.requestAllMissingPermissions()
+                // 首次运行仍弹一次系统原生请求（新用户需要知道为什么快捷键
+                // 无效）；之后启动只静默记录，真正的「弹窗 + 跳系统设置」
+                // 交给「用到该功能时」触发（方案 D1，对齐 iShot 的功能触发式请求）。
+                if !TCCDiagnostics.hasPromptedInitialPermissions {
+                    AccessibilityChecker.requestAllMissingPermissions()
+                    TCCDiagnostics.hasPromptedInitialPermissions = true
+                } else {
+                    Self.logger.info("permissions still missing on launch: \(currentMissing.map(\.rawValue), privacy: .public) — staying silent (feature-triggered requests only)")
+                    NotificationCenter.default.post(name: .permissionStatusChanged, object: nil)
+                }
                 self.promptedPermissions.formUnion(currentMissing)
                 return
             }
@@ -419,7 +470,7 @@ final class AppCoordinator {
             // 使用 else if 防御双面板同时打开的极端情况。
             if clipboardPanelController.isPresented {
                 clipboardPanelController.dismiss()
-            } else if panelController.isPresented {
+            } else if panelController.isPresented || openTask != nil {
                 closeSwitcher()
             }
         case .close:
@@ -451,7 +502,7 @@ final class AppCoordinator {
             CaptureCoordinator.shared.handle(action)
         case .layoutAction(let action):
             RadialLayoutController.shared.clearActiveAction()
-            _ = WindowLayoutManager.shared.apply(action)
+            Task { _ = await WindowLayoutManager.shared.apply(action) }
         }
     }
 
@@ -474,12 +525,22 @@ final class AppCoordinator {
 
     /// Enables/disables the radial layout controller based on the current
     /// settings (master switch + radial sub-switch) and trigger configuration.
-    private func syncRadialController() {
+    private func syncRadialController(reinstall: Bool = false) {
+        MouseCenter.shared.publish()
         let enabled = settings.windowLayoutEnabled && settings.windowLayoutRadialEnabled
         if enabled {
-            RadialLayoutController.shared.start(keyTrigger: settings.windowLayoutRadialKeyTrigger)
+            RadialLayoutController.shared.start(keyTrigger: settings.windowLayoutRadialKeyTrigger, reinstall: reinstall)
         } else {
             RadialLayoutController.shared.stop()
+        }
+    }
+
+    /// Enables/disables drag-to-edge snapping (master switch + snapping sub-switch).
+    private func syncSnapController() {
+        if settings.windowLayoutEnabled && settings.windowSnapEnabled {
+            WindowDragSnapController.shared.start()
+        } else {
+            WindowDragSnapController.shared.stop()
         }
     }
 
@@ -566,7 +627,10 @@ final class AppCoordinator {
                                     previewSize: shortcut.previewSize,
                                     displayTarget: settings.displayTarget,
                                     mouseHoverSelects: settings.mouseHoverSelects,
-                                    switcherStyle: settings.switcherStyle)
+                                    switcherStyle: shortcut.styleOverride ?? settings.switcherStyle,
+                                    showStatusBadges: settings.switcherStatusBadgesEnabled,
+                                    titleTruncation: settings.switcherTitleTruncation,
+                                    previewEnabled: settings.switcherLargePreviewEnabled)
             // 竞态防护：present 后再次检查，防止 present 与后续操作之间
             // 切换器被关闭，导致 capture 为已关闭面板运行。
             if Task.isCancelled || openSession != session {

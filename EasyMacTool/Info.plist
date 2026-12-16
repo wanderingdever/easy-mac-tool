@@ -32,5 +32,20 @@
 	<string></string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>EasyMacTool 需要屏幕录制权限，才能在窗口切换器中显示窗口实时预览。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>EasyMacTool 需要麦克风权限，才能在录屏时录制你的声音。</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.easy.easymactool.menu-bar-metric</string>
+			<key>UTTypeDescription</key>
+			<string>EasyMacTool 菜单栏指标</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>
