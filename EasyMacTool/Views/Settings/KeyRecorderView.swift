@@ -8,8 +8,8 @@ import SwiftUI
 /// timeout to cancel. While recording, the global CGEventTap is disabled so
 /// key presses are not intercepted by the switcher.
 struct KeyRecorderView: View {
-    @Binding var keyCode: CGKeyCode
-    @Binding var modifiers: CGEventFlags
+    @Binding var shortcut: CaptureShortcut
+    var defaultShortcut = CaptureShortcut()
     /// Return a user-facing reason to reject a recorded combination.
     var validationMessage: (CGKeyCode, CGEventFlags) -> String? = { _, _ in nil }
     /// Shared mutex so only ONE recorder on screen can be recording at a time.
@@ -36,14 +36,24 @@ struct KeyRecorderView: View {
                 clearButton
                     .opacity(isUnset || isRecording ? 0 : 1)
                     .disabled(isUnset || isRecording)
+                Button {
+                    applyShortcut(defaultShortcut)
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .buttonStyle(.plain)
+                .help("恢复默认快捷键")
+                .accessibilityLabel("恢复默认快捷键")
+                .disabled(isGlobalRecording.wrappedValue || shortcut == defaultShortcut)
             }
-            if let rejectionMessage {
-                Text(rejectionMessage)
+            if let message = rejectionMessage ?? currentConflict {
+                Text(message)
                     .font(.caption)
                     .foregroundStyle(DesignTokens.Colors.error)
             }
         }
         .onDisappear { stopRecording() }
+        .onChange(of: shortcut) { rejectionMessage = nil }
     }
 
     private var button: some View {
@@ -63,7 +73,7 @@ struct KeyRecorderView: View {
                     // kbd: 14pt mono, 0.04em letter-spacing (~0.6 tracking).
                     // 与录制态同字号（DesignTokens.SettingsTypography.kbd），
                     // 避免录制/非录制切换时字号跳变。
-                    Text(KeyComboFormatter.format(keyCode: keyCode, modifiers: modifiers))
+                    Text(shortcut.displayString)
                         .scaledSystemFont(DesignTokens.SettingsTypography.kbd, design: .monospaced)
                         .tracking(0.6)
                         .foregroundStyle(isUnset ? Color.secondary : DesignTokens.Colors.foreground)
@@ -96,7 +106,7 @@ struct KeyRecorderView: View {
         .accessibilityLabel("录制快捷键")
         .accessibilityValue(isRecording
                             ? "正在录制"
-                            : KeyComboFormatter.format(keyCode: keyCode, modifiers: modifiers))
+                            : shortcut.displayString)
         .accessibilityHint(isRecording ? "按下快捷键，或按 Escape 取消" : "按下后开始录制新的快捷键")
         .onHover { hovering in
             if hovering {
@@ -111,8 +121,11 @@ struct KeyRecorderView: View {
         }
     }
 
-    /// 当前是否未设置快捷键（keyCode 0 即表示清除/从未设置）。
-    private var isUnset: Bool { keyCode == 0 }
+    private var isUnset: Bool { shortcut.isUnset }
+
+    private var currentConflict: String? {
+        isUnset ? nil : validationMessage(shortcut.keyCode, shortcut.modifiers)
+    }
 
     /// 清除按钮：已设置快捷键时显示，点击后取消该功能快捷键。
     private var clearButton: some View {
@@ -137,8 +150,18 @@ struct KeyRecorderView: View {
 
     private func clearShortcut() {
         stopRecording()
-        keyCode = 0
-        modifiers = []
+        applyShortcut(CaptureShortcut())
+    }
+
+    private func applyShortcut(_ newValue: CaptureShortcut) {
+        if !newValue.isUnset, let message = validationMessage(newValue.keyCode, newValue.modifiers) {
+            rejectionMessage = message
+            NSSound.beep()
+            return
+        }
+        rejectionMessage = nil
+        shortcut = newValue
+        stopRecording()
     }
 
     private func startRecording() {
@@ -183,14 +206,7 @@ struct KeyRecorderView: View {
             if nsFlags.contains(.option)  { cgFlags.insert(.maskAlternate) }
             if nsFlags.contains(.shift)  { cgFlags.insert(.maskShift) }
             if nsFlags.contains(.control) { cgFlags.insert(.maskControl) }
-            if let message = validationMessage(keyCode, cgFlags) {
-                rejectionMessage = message
-                NSSound.beep()
-                return nil
-            }
-            self.keyCode = keyCode
-            modifiers = cgFlags
-            stopRecording()
+            applyShortcut(CaptureShortcut(keyCode: keyCode, modifiers: cgFlags))
             return nil
         }
         // 10 秒超时自动取消录制。防止设置窗口在录制期间被 Cmd+W 关闭、
