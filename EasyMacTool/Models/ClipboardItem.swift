@@ -4,6 +4,26 @@ import Foundation
 import ImageIO
 import SwiftUI
 
+/// 面板「日期」过滤维度。定义在模型层：条目（ClipboardItem.matchesDateRange）
+/// 与视图（过滤菜单）共用同一份 case，避免两侧枚举漂移。
+enum ClipboardDateRange: String, CaseIterable, Identifiable {
+    case today
+    case yesterday
+    case last7Days
+    case earlier
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .today: return "今天"
+        case .yesterday: return "昨天"
+        case .last7Days: return "最近 7 天"
+        case .earlier: return "更早"
+        }
+    }
+}
+
 /// A single entry in the clipboard history. Captured at the moment the system
 /// pasteboard changes. Stores enough to render a rich preview (Paste-style)
 /// and to restore the original payload when the user re-selects it.
@@ -28,7 +48,8 @@ final class ClipboardItem: Identifiable, Codable {
     /// 富文本 RTF 数据：若文本是从支持富文本的应用（如 VSCode、Pages、
     /// Safari）复制的，保留其 RTF 数据以在卡片中还原颜色/字体样式。
     /// 仅 .text kind 会有值；其他 kind 为 nil。
-    let rtfData: Data?
+    /// `var` 以支持条目编辑：用户在编辑面板改样式后需写回新的 RTF。
+    var rtfData: Data?
 
     /// 图片 TIFF 数据的磁盘文件引用（仅持久化后的 image kind 有值）。
     /// 热数据（≤3天）：imageData 与 thumbnail 在内存中。
@@ -642,6 +663,64 @@ final class ClipboardItem: Identifiable, Codable {
             // text fields that accept hex (most common for designers).
             pasteboard.setString(colorHexString(color), forType: .string)
         }
+    }
+
+    // MARK: - 日期过滤
+
+    /// 条目是否落在指定日期维度内。「最近 7 天」含今天/昨天在内向前 7 天；
+    /// 「更早」为 7 天以前。
+    func matchesDateRange(_ range: ClipboardDateRange) -> Bool {
+        let cal = Calendar.current
+        switch range {
+        case .today:
+            return cal.isDateInToday(createdAt)
+        case .yesterday:
+            return cal.isDateInYesterday(createdAt)
+        case .last7Days:
+            guard let weekAgo = cal.date(byAdding: .day, value: -7, to: Date()) else { return false }
+            return createdAt >= weekAgo
+        case .earlier:
+            guard let weekAgo = cal.date(byAdding: .day, value: -7, to: Date()) else { return false }
+            return createdAt < weekAgo
+        }
+    }
+
+    // MARK: - 编辑（Edit Item）
+
+    /// 应用文本编辑结果：写回 kind 与 RTF，并失效派生的样式/搜索缓存。
+    func applyEditedText(plain: String, rtf: Data?) {
+        kind = .text(plain)
+        rtfData = rtf
+        refreshDerivedCaches()
+    }
+
+    /// 应用链接编辑结果。
+    func applyEditedLink(url: URL, title: String?) {
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        kind = .url(url, title: (trimmed?.isEmpty ?? true) ? nil : trimmed)
+        rtfData = nil
+        refreshDerivedCaches()
+    }
+
+    /// 应用颜色编辑结果（hex 由 NSColor 重新生成）。
+    func applyEditedColor(_ color: NSColor) {
+        kind = .color(color, hex: colorHexString(color))
+        refreshDerivedCaches()
+    }
+
+    /// 应用图片编辑结果（旋转 / 移除背景）：写回 TIFF 与缩略图，同步像素尺寸缓存。
+    func applyEditedImage(tiff: Data, thumbnail: NSImage?) {
+        kind = .image(tiff, thumbnail: thumbnail)
+        imagePixelSize = Self.readPixelSize(from: tiff)
+        refreshDerivedCaches()
+    }
+
+    /// 失效所有由 kind / rtfData 派生的缓存（富文本解析、搜索文本、全屏图片）。
+    /// header 前景色只依赖 sourceAppTint，不受编辑影响，无需清理。
+    private func refreshDerivedCaches() {
+        Self.fullImageCache.removeObject(forKey: id as NSUUID)
+        _cachedAttributedString = nil
+        _cachedSearchableText = nil
     }
 
     private func firstLine(of text: String) -> String? {

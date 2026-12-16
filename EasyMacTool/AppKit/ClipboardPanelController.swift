@@ -163,6 +163,11 @@ final class ClipboardPanelController: ObservableObject {
         clipboardManager = manager
         manager.setActivePolling(true)
 
+        // 屏幕共享/截屏隐藏：「允许出现在屏幕共享」关闭时，把面板设为不参与
+        // 任何窗口捕获（sharingType = .none，含普通截图/录屏）。macOS 无公开
+        // 「是否正在共享」API，故此处为「只要关掉就一律不可见」的保守语义。
+        panel.sharingType = AppSettings.shared.clipboardHideDuringScreenSharing ? .none : .readWrite
+
         panel.orderFrontRegardless()
         // 直接设为 true：present 调用即表示意图显示面板。之前读 panel.isVisible
         // 在 app 未完全激活或系统动画进行时可能返回 false，导致视图状态不重置
@@ -196,6 +201,8 @@ final class ClipboardPanelController: ObservableObject {
         // 只 orderOut 隐藏窗口，不释放 contentViewController——保留视图树
         // 便于下次 present 时快速复用，避免重建掉帧。
         panel.orderOut(nil)
+        // 恢复默认共享类型：面板已隐藏，避免后续切换设置后残留 .none。
+        panel.sharingType = .readWrite
         isPresented = false
         pasteTargetBundleID = nil
         // 面板关闭切回低频轮询：后台捕获延迟 1.5s 检测不影响 UX，

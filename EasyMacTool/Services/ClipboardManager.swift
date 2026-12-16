@@ -62,6 +62,8 @@ final class ClipboardManager: ObservableObject {
         let id: UUID
         let name: String
         let createdAt: Date
+        /// 分组调色板索引。此前漏写导致重启后所有分组颜色都回退成 0 号。
+        let colorIndex: Int
     }
     nonisolated private struct ItemSnapshot: Codable, Sendable {
         let id: UUID
@@ -139,7 +141,9 @@ final class ClipboardManager: ObservableObject {
                 groupID: item.groupID
             )
         }
-        let groupSnapshots = groups.map { GroupSnapshot(id: $0.id, name: $0.name, createdAt: $0.createdAt) }
+        let groupSnapshots = groups.map {
+            GroupSnapshot(id: $0.id, name: $0.name, createdAt: $0.createdAt, colorIndex: $0.colorIndex)
+        }
         return (seeds, groupSnapshots)
     }
 
@@ -212,11 +216,15 @@ final class ClipboardManager: ObservableObject {
     /// - `com.agilebits.onepassword`：1Password 旧版专属标记。
     /// - `com.apple.security.passwords`：Apple 密码管理器 / Safari 密码字段复制
     ///   时设置的标记（macOS 14+）。覆盖 Safari 自动填充密码复制的场景。
-    nonisolated private static let sensitivePasteboardMarkers: [NSPasteboard.PasteboardType] = [
+    /// 受设置项「忽略敏感内容」控制（默认开）。
+    nonisolated private static let confidentialPasteboardMarkers: [NSPasteboard.PasteboardType] = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
-        NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
         NSPasteboard.PasteboardType("com.agilebits.onepassword"),
         NSPasteboard.PasteboardType("com.apple.security.passwords")
+    ]
+    /// 临时内容标记。受设置项「忽略临时内容」控制（默认开）。
+    nonisolated private static let transientPasteboardMarkers: [NSPasteboard.PasteboardType] = [
+        NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     ]
     /// 已知浏览器 bundleID，用于启发式密码检测：浏览器自动填充的密码
     /// 复制时通常不设置 ConcealedType（仅 Safari 在 macOS 14+ 设置
@@ -611,6 +619,7 @@ final class ClipboardManager: ObservableObject {
             // 在 write 之前记录 changeCount，write 后读取实际 changeCount 作为抑制值。
             item.write(to: .general)
             suppressUntilChangeCount = NSPasteboard.general.changeCount
+            self.playSound(Self.pasteSoundName)
             // Move the item to the top so it's most-recently-used.
             if let idx = items.firstIndex(where: { $0.id == item.id }) {
                 let moved = items[idx]
@@ -647,6 +656,7 @@ final class ClipboardManager: ObservableObject {
             pb.clearContents()
             pb.setString(plain, forType: .string)
             suppressUntilChangeCount = NSPasteboard.general.changeCount
+            self.playSound(Self.pasteSoundName)
             // Move the item to the top so it's most-recently-used.
             if let idx = items.firstIndex(where: { $0.id == item.id }) {
                 let moved = items[idx]
@@ -735,6 +745,37 @@ final class ClipboardManager: ObservableObject {
         // 数据代次以失效 filtered 缓存，否则分组归属变化后 UI 不刷新。
         itemsStamp &+= 1
         schedulePersist()
+    }
+
+    // MARK: - 条目编辑
+
+    /// 就地修改一个已有条目（编辑面板保存时调用）。items 数组元素是引用类型、
+    /// 数组本身不变，故需手动递增 itemsStamp 以失效 filtered 缓存，并落盘。
+    @discardableResult
+    func update(_ item: ClipboardItem, mutate: (ClipboardItem) -> Void) -> Bool {
+        guard items.contains(where: { $0.id == item.id }) else { return false }
+        mutate(item)
+        itemsStamp &+= 1
+        schedulePersist()
+        return true
+    }
+
+    /// 图片编辑专用：把新 TIFF 写成**新的磁盘文件**并切换 imageFileURL，
+    /// 旧文件加入删除清单。原因：saveToDisk 只写「文件尚不存在」的图片
+    ///（`where !fileExists`），沿用同名文件不会落盘，编辑结果会丢失。
+    @discardableResult
+    func updateImage(_ item: ClipboardItem, tiff: Data, thumbnail: NSImage?) -> Bool {
+        guard items.contains(where: { $0.id == item.id }) else { return false }
+        let oldPath = item.imageFileURL?.path
+        let newURL = Self.imagesDirectoryURL.appendingPathComponent("\(UUID().uuidString).tiff")
+        item.applyEditedImage(tiff: tiff, thumbnail: thumbnail)
+        item.imageFileURL = newURL
+        if let oldPath, oldPath != newURL.path {
+            pendingImageDeletions.insert(oldPath)
+        }
+        itemsStamp &+= 1
+        schedulePersist()
+        return true
     }
 
     func group(for id: UUID) -> ClipboardGroup? {
@@ -832,6 +873,7 @@ final class ClipboardManager: ObservableObject {
                 if !output.plain.isEmpty { pb.setString(output.plain, forType: .string) }
             }
             suppressUntilChangeCount = NSPasteboard.general.changeCount
+            self.playSound(Self.pasteSoundName)
             // 把选中项移到最前（保持顺序 reversed 以避免索引漂移）。
             for item in selected.reversed() {
                 if let idx = items.firstIndex(where: { $0.id == item.id }) {
@@ -939,9 +981,33 @@ final class ClipboardManager: ObservableObject {
         schedulePersist()
     }
 
+    /// 按「历史保留策略」的时间维度裁剪（与条数上限叠加：先条数、再时间）。
+    /// 在加载完成与每次捕获落库后调用。仅在确有超期条目时才落盘，避免
+    /// 每次复制都触发一次无意义的持久化。
+    private func pruneByRetention() {
+        guard let days = AppSettings.shared.clipboardRetentionPolicy.retentionDays else { return }
+        let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
+        // 分组条目豁免「自动」按时间清理（对齐 Paste「Pinboard 内容不会被删」）；
+        // 设置页的「删除7天前记录」按钮走 removeOlderThan(days:)，是用户显式
+        // 动作，语义仍是删除所有超期记录（含分组）。
+        let victims = items.indices.filter { items[$0].createdAt < cutoff && items[$0].groupID == nil }
+        guard !victims.isEmpty else { return }
+        for index in victims {
+            if let path = items[index].imageFileURL?.path {
+                pendingImageDeletions.insert(path)
+            }
+        }
+        for index in victims.sorted(by: >) {
+            items.remove(at: index)
+        }
+        schedulePersist()
+    }
+
     // MARK: - Polling
 
     private func poll() {
+        let interval = InteractionTrace.begin("ClipboardPoll")
+        defer { InteractionTrace.end("ClipboardPoll", interval) }
         let current = NSPasteboard.general.changeCount
         guard current != lastChangeCount else { return }
         lastChangeCount = current
@@ -972,13 +1038,18 @@ final class ClipboardManager: ObservableObject {
         // Snapshot settings on the main actor before crossing to the read queue.
         // The background closure then captures only Sendable value types.
         let ignoredApps = Set(AppSettings.shared.ignoredClipboardApps)
+        let ignoreConfidential = AppSettings.shared.clipboardIgnoreConfidentialContent
+        let ignoreTransient = AppSettings.shared.clipboardIgnoreTransientContent
         let sourceApp = captureSourceApp()
         readQueue.async { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 self?.scheduleCaptureTimeout(generation: generation,
                                              changeCount: requestedChangeCount)
             }
-            let content = Self.readContent(ignoredApps: ignoredApps, sourceApp: sourceApp)
+            let content = Self.readContent(ignoredApps: ignoredApps,
+                                           sourceApp: sourceApp,
+                                           ignoreConfidential: ignoreConfidential,
+                                           ignoreTransient: ignoreTransient)
             DispatchQueue.main.async {
                 guard let self, self.captureGeneration == generation else { return }
                 self.captureTimeoutTimer?.invalidate()
@@ -1027,11 +1098,18 @@ final class ClipboardManager: ObservableObject {
     /// 疑似密码/敏感来源）。只做 pasteboard 读取与轻量分类，不构造 @MainActor
     /// 的 ClipboardItem——pasteboard server 阻塞时不会冻结主线程。
     nonisolated private static func readContent(ignoredApps: Set<String>,
-                                                sourceApp: CapturedSourceApp) -> CapturedContent? {
+                                               sourceApp: CapturedSourceApp,
+                                               ignoreConfidential: Bool,
+                                               ignoreTransient: Bool) -> CapturedContent? {
         let pb = NSPasteboard.general
         guard let types = pb.types, !types.isEmpty else { return nil }
         // 遵守 concealed/transient 约定：密码管理器等写入剪贴板时附带的标记。
-        if types.contains(where: { Self.sensitivePasteboardMarkers.contains($0) }) { return nil }
+        // 两组标记分别由「忽略敏感内容」「忽略临时内容」开关控制（默认均开，
+        // 与既有行为一致）。
+        if ignoreConfidential,
+           types.contains(where: { Self.confidentialPasteboardMarkers.contains($0) }) { return nil }
+        if ignoreTransient,
+           types.contains(where: { Self.transientPasteboardMarkers.contains($0) }) { return nil }
         let hasURL = types.contains(.URL)
         let hasString = types.contains(.string)
         let hasTIFF = types.contains(.tiff)
@@ -1043,15 +1121,16 @@ final class ClipboardManager: ObservableObject {
 
         // 浏览器密码启发式检测：Chrome/Firefox/Edge 等从自动填充字段复制密码
         // 时不设置标记。误报代价低于漏报（密码被明文持久化）。
-        if hasString && !hasURL && !hasTIFF && !hasFileURL,
+        if ignoreConfidential,
+           hasString && !hasURL && !hasTIFF && !hasFileURL,
            let sourceBundleID = bundleID,
            Self.browserBundleIDs.contains(sourceBundleID) {
             let candidate = pb.string(forType: .string) ?? ""
             if Self.looksLikePassword(candidate) { return nil }
         }
-        // 敏感来源 bundleID 黑名单。
-        if Self.isSensitiveSource(bundleID: bundleID) { return nil }
-        // 用户配置的「忽略来源 app」列表。
+        // 敏感来源 bundleID 黑名单（归入「敏感内容」档）。
+        if ignoreConfidential, Self.isSensitiveSource(bundleID: bundleID) { return nil }
+        // 用户配置的「忽略来源 app」列表（与上面开关无关，始终生效）。
         if let bundleID = bundleID, ignoredApps.contains(bundleID) { return nil }
 
         // 读取各类型原始内容，主线程按 文件>图片>URL>文本 优先级构建 item。
@@ -1107,6 +1186,8 @@ final class ClipboardManager: ObservableObject {
     /// 主线程根据后台读取的 CapturedContent 构建 ClipboardItem（优先级：
     /// 文件 > 图片 > URL > 文本（含颜色/URL 启发式））。语义与旧 snapshot() 一致。
     private func makeItem(from content: CapturedContent) -> ClipboardItem? {
+        let interval = InteractionTrace.begin("ClipboardItem")
+        defer { InteractionTrace.end("ClipboardItem", interval) }
         let tint = NSColor(red: CGFloat(content.tintR),
                            green: CGFloat(content.tintG),
                            blue: CGFloat(content.tintB),
@@ -1176,11 +1257,23 @@ final class ClipboardManager: ObservableObject {
             let existing = items[existingIndex]
             moveToFront(existing)
             schedulePersist()
+            playSound(Self.copySoundName)
             return
         }
         items.insert(item, at: 0)
         trimHistoryToLimits()
+        pruneByRetention()
         schedulePersist()
+        playSound(Self.copySoundName)
+    }
+
+    /// 复制 / 粘贴提示音（系统音，不新增音频资源）。受设置开关控制。
+    nonisolated private static let copySoundName = "Tink"
+    nonisolated private static let pasteSoundName = "Pop"
+
+    private func playSound(_ name: String) {
+        guard AppSettings.shared.clipboardSoundEffectsEnabled else { return }
+        NSSound(named: NSSound.Name(name))?.play()
     }
 
     /// 后台读取的剪贴板原始内容（Sendable）：主线程据此构建 ClipboardItem。
@@ -1213,16 +1306,22 @@ final class ClipboardManager: ObservableObject {
     }
 
     private func trimHistoryToLimits() {
-        // 增量维护 totalBytes：之前每次循环迭代都全量 reduce 重算字节数，
-        // 当历史接近 150MB 上限需移除多条时复杂度退化为 O(n²)。
-        // 现在循环外计算一次，每次移除时减去对应字节数，整体 O(n)。
+        // 分组条目豁免自动裁剪（对齐 Paste「Pinboard 内容不会被删」语义）：
+        // 条数上限与字节上限只对未分组条目生效。
+        // items 新序在前 ⇒ 未分组下标升序 = 由新到旧，dropFirst(keepCount)
+        // 拿到的就是该被清掉的最旧未分组条目。
+        let ungrouped = items.indices.filter { items[$0].groupID == nil }
+        guard !ungrouped.isEmpty else { return }
         let keepCount = ClipboardHistoryPolicy.retainedPrefixCount(
-            costs: items.map(\.estimatedMemoryBytes),
+            costs: ungrouped.map { items[$0].estimatedMemoryBytes },
             itemLimit: historyLimit,
             byteLimit: Self.maximumHistoryPayloadBytes
         )
-        while items.count > keepCount {
-            let removed = items.removeLast()
+        let victims = ungrouped.dropFirst(keepCount)
+        guard !victims.isEmpty else { return }
+        // 从最大下标开始删，避免删除过程中下标漂移。
+        for index in victims.sorted(by: >) {
+            let removed = items.remove(at: index)
             // 收集被裁剪 image 条目的磁盘文件路径
             if let path = removed.imageFileURL?.path {
                 pendingImageDeletions.insert(path)
@@ -1597,6 +1696,13 @@ final class ClipboardManager: ObservableObject {
     /// 不一致（用户快速切窗、或焦点恢复慢），放弃模拟粘贴——pasteboard 已写入，
     /// 用户可手动 Cmd+V。避免粘贴到错误窗口泄露剪贴板内容。
     fileprivate func simulatePaste(expectedAppBundleID: String?) {
+        // 合成 ⌘V 需要辅助功能权限；缺失时先请求并给出明确反馈，
+        // 避免用户以为「点了没反应」（剪贴板内容已写入，可手动 ⌘V）。
+        guard AccessibilityChecker.isTrusted else {
+            _ = AccessibilityChecker.request([.accessibility])
+            ToastWindow.show(message: "粘贴需要辅助功能权限，已为你打开系统设置", duration: 3)
+            return
+        }
         if let expected = expectedAppBundleID {
             let current = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             if current != expected {

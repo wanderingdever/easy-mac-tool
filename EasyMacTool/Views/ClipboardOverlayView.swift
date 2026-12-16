@@ -37,6 +37,10 @@ struct ClipboardOverlayView: View {
     @State private var query: String = ""
     @State private var hoverID: UUID?
     @State private var activeFilter: ClipboardItem.ContentKind?
+    /// 来源 App 过滤（nil = 全部），维度值取 `ClipboardItem.sourceAppBundleID`。
+    @State private var activeAppBundleID: String?
+    /// 日期过滤（nil = 全部）。
+    @State private var activeDateRange: ClipboardDateRange?
     @State private var showFilterMenu: Bool = false
     /// 当前浏览分组（nil = 全部）。
     @State private var activeGroupID: UUID?
@@ -55,6 +59,24 @@ struct ClipboardOverlayView: View {
     /// 面板后即可用 ←/→ 切换卡片、Enter 复制。需要搜索时主动点击搜索框
     /// 或按 ⌘F。Esc 在搜索态返回卡片，在卡片态关闭面板。
     @FocusState private var focusTarget: FocusTarget?
+
+    /// 搜索框视觉展开态。默认展开（面板每次打开也重置为 true）；与键盘焦点
+    /// **解耦**——展开不要求聚焦，面板打开时焦点仍留在卡片（←/→ 导航、
+    /// Enter 复制不受影响）。Esc 在搜索态收回，⌘F/点击胶囊重新展开。
+    @State private var searchExpanded: Bool = true
+
+    /// 过滤菜单内容的实测高度（由 filterMenu 内部 GeometryReader 回写）。
+    @State private var filterMenuContentHeight: CGFloat = 0
+    /// 整个面板内容的实测高度（由 body 最外层 ZStack 的 background 回写），
+    /// 用于把过滤菜单高度限制在面板可见区内。
+    @State private var panelContentHeight: CGFloat = 0
+
+    /// 过滤菜单可用最大高度：面板高度减去头部（58）、菜单锚点偏移（53）、
+    /// 底部留白（12）等固定占用。实测高度未知（首帧）时回退 240。
+    private var filterMenuMaxHeight: CGFloat {
+        guard panelContentHeight > 0 else { return 240 }
+        return max(120, panelContentHeight - 58 - 53 - 12)
+    }
 
     /// 键盘选中索引：与 focusTarget=.cards 联动，用户可用 ←/→ 切换，
     /// 回车直接复制选中卡片。鼠标 hover 同步更新此索引，使键盘与鼠标
@@ -98,12 +120,16 @@ struct ClipboardOverlayView: View {
     private var filtered: [ClipboardItem] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         if let cache = filterCacheBox.value,
-           cache.query == q, cache.filter == activeFilter, cache.groupID == activeGroupID, cache.stamp == manager.dataStamp {
+           cache.query == q, cache.filter == activeFilter,
+           cache.appBundleID == activeAppBundleID, cache.dateRange == activeDateRange,
+           cache.groupID == activeGroupID, cache.stamp == manager.dataStamp {
             return cache.result
         }
         let result = manager.items.filter { item in
             if let gid = activeGroupID, item.groupID != gid { return false }
             if let f = activeFilter, item.contentKind != f { return false }
+            if let bid = activeAppBundleID, item.sourceAppBundleID != bid { return false }
+            if let range = activeDateRange, !item.matchesDateRange(range) { return false }
             guard !q.isEmpty else { return true }
             // searchableText 已预计算并缓存小写的 title + footerText。
             return item.matchesSearch(q)
@@ -111,10 +137,35 @@ struct ClipboardOverlayView: View {
         // Do not pin a near-history-limit result set while the panel remains
         // open. Large, unfiltered lists are cheap to derive and expensive to retain.
         filterCacheBox.value = result.count <= 300
-            ? FilterCache(query: q, filter: activeFilter, groupID: activeGroupID,
+            ? FilterCache(query: q, filter: activeFilter,
+                          appBundleID: activeAppBundleID, dateRange: activeDateRange,
+                          groupID: activeGroupID,
                           stamp: manager.dataStamp, result: result)
             : nil
         return result
+    }
+
+    /// 三个维度是否任一处于激活态（驱动筛选按钮的高亮样式）。
+    private var hasActiveDimensionFilters: Bool {
+        activeFilter != nil || activeAppBundleID != nil || activeDateRange != nil
+    }
+
+    /// 「来源 App」分区的去重列表：按条数降序。名称优先取 LaunchServices
+    /// 显示名，取不到时回退 bundleID。
+    private var sourceApps: [(bundleID: String, name: String)] {
+        var counts: [String: Int] = [:]
+        for item in manager.items {
+            guard let bid = item.sourceAppBundleID else { continue }
+            counts[bid, default: 0] += 1
+        }
+        return counts.keys
+            .sorted { (counts[$0] ?? 0) > (counts[$1] ?? 0) }
+            .map { (bundleID: $0, name: Self.displayName(forAppBundleID: $0)) }
+    }
+
+    private static func displayName(forAppBundleID bundleID: String) -> String {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?
+            .deletingPathExtension().lastPathComponent ?? bundleID
     }
 
     private var previewIsOpen: Bool { previewItem != nil }
@@ -206,6 +257,16 @@ struct ClipboardOverlayView: View {
                 previewOverlay(item: item)
             }
         }
+        // 实测面板内容高度，供 filterMenu 计算可用最大高度（避免菜单超出屏外）。
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { panelContentHeight = geo.size.height }
+                    .onChange(of: geo.size.height) { _, height in
+                        panelContentHeight = height
+                    }
+            }
+        )
         .alert("清空全部剪切板历史？", isPresented: $showClearAlert) {
             Button("取消", role: .cancel) { }
             Button("清空", role: .destructive) { manager.clearHistory() }
@@ -220,15 +281,17 @@ struct ClipboardOverlayView: View {
             isActive: controller.isPresented,
             onArrowLeft:  { handleArrow(direction: -1) },
             onArrowRight: { handleArrow(direction: +1) },
-            onEnter:      { handleEnter() },
+            onEnter:      { handleEnter(modifiers: $0) },
             onSpace:      { handleSpaceKey() },
             onCmdF: {
+                searchExpanded = true
                 focusTarget = .search
             },
             onEsc: {
                 if focusTarget == .search {
-                    // 搜索态：清空查询 + 焦点回到卡片（不关闭面板）。
+                    // 搜索态：清空查询 + 焦点回到卡片（不关闭面板），并收回搜索框。
                     query = ""
+                    searchExpanded = false
                     focusTarget = .cards
                 } else {
                     // 卡片态：关闭面板。
@@ -248,6 +311,16 @@ struct ClipboardOverlayView: View {
             selectedIndex = 0
             hoverID = nil
             // 切筛选后列表重置为第一张（最左），滚动回起点。
+            scrollToIndex = 0
+        }
+        .onChange(of: activeAppBundleID) { _, _ in
+            selectedIndex = 0
+            hoverID = nil
+            scrollToIndex = 0
+        }
+        .onChange(of: activeDateRange) { _, _ in
+            selectedIndex = 0
+            hoverID = nil
             scrollToIndex = 0
         }
         .onChange(of: activeGroupID) { _, _ in
@@ -289,7 +362,11 @@ struct ClipboardOverlayView: View {
                 selectedIndex = 0
                 hoverID = nil
                 query = ""
+                // 搜索框每次打开面板都回到默认展开态（不聚焦）。
+                searchExpanded = true
                 activeFilter = nil
+                activeAppBundleID = nil
+                activeDateRange = nil
                 // 面板重开时清除上轮键盘滚动请求，避免残留索引在新会话里
                 // 触发一次多余的居中滚动（新列表从最左开始，第一张已可见）。
                 scrollToIndex = nil
@@ -414,18 +491,21 @@ struct ClipboardOverlayView: View {
     }
 
     /// 搜索是否处于展开态：聚焦中或已有查询文本。
-    private var isSearchActive: Bool {
-        focusTarget == .search || !query.isEmpty
+    /// 搜索框视觉展开态：默认展开（`searchExpanded` 默认 true，面板每次打开
+    /// 也重置为 true）；有搜索词时必然展开。与键盘焦点**解耦**——展开不再要求
+    /// 聚焦，面板打开时焦点仍留在卡片（←/→ 导航、Enter 复制不受影响）。
+    private var isSearchExpanded: Bool {
+        searchExpanded || !query.isEmpty
     }
 
-    /// 搜索框：默认只显示放大镜图标，点击/⌘F 聚焦后展开输入框。
+    /// 搜索框：默认展开输入框（不聚焦），点击/⌘F 聚焦后可输入；Esc 收回。
     /// 聚焦时外圈品牌渐变描边（聚焦环），非聚焦发丝描边；筛选菜单锚定在
     /// 展开态胶囊的右上角。
     private var searchGroup: some View {
         // 折叠态 spacing 归 0：图标是唯一可见内容，正好独占可用宽度居中。
         // 展开态恢复 spacing 6。否则折叠态 TextField(宽 0) 仍占一个 spacing，
         // 内容宽度(图标+spacing) 超出胶囊可用区，图标几何偏移。
-        HStack(spacing: isSearchActive ? 6 : 0) {
+        HStack(spacing: isSearchExpanded ? 6 : 0) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(focusTarget == .search
@@ -438,20 +518,20 @@ struct ClipboardOverlayView: View {
             TextField("搜索…", text: $query)
                 .textFieldStyle(.plain)
                 .scaledSystemFont(14)
-                .frame(width: isSearchActive ? 170 : 0)
-                .opacity(isSearchActive ? 1 : 0)
+                .frame(width: isSearchExpanded ? 170 : 0)
+                .opacity(isSearchExpanded ? 1 : 0)
                 .lineLimit(1)
                 // 与卡片共享 @FocusState：仅当用户主动点击此处或按 ⌘F
                 // 时才获得焦点，避免面板出现时自动抢占焦点导致 ←/→ 失效。
                 .focused($focusTarget, equals: .search)
-                .allowsHitTesting(isSearchActive)
-            if isSearchActive {
+                .allowsHitTesting(isSearchExpanded)
+            if isSearchExpanded {
                 filterButton
             }
         }
-        .padding(.horizontal, isSearchActive ? 12 : 8)
+        .padding(.horizontal, isSearchExpanded ? 12 : 8)
         .frame(height: 36)
-        .frame(width: isSearchActive ? nil : 36)
+        .frame(width: isSearchExpanded ? nil : 36)
         .background(
             Capsule()
                 .fill(.ultraThinMaterial)
@@ -467,6 +547,7 @@ struct ClipboardOverlayView: View {
         // 折叠态点击整颗胶囊聚焦展开。
         .contentShape(Rectangle())
         .onTapGesture {
+            searchExpanded = true
             focusTarget = .search
         }
         // 筛选菜单 overlay 锚定在这个搜索框组的右上角，菜单紧贴筛选
@@ -487,31 +568,75 @@ struct ClipboardOverlayView: View {
         Button {
             showFilterMenu.toggle()
         } label: {
-            Image(systemName: activeFilter == nil ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+            Image(systemName: hasActiveDimensionFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(activeFilter == nil
-                                 ? AnyShapeStyle(.secondary)
-                                 : AnyShapeStyle(DesignTokens.Aurora.brandGradient))
+                .foregroundStyle(hasActiveDimensionFilters
+                                 ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                                 : AnyShapeStyle(.secondary))
         }
         .buttonStyle(.borderless)
-        .help("筛选类型")
-        .accessibilityLabel("筛选类型")
+        .help("筛选")
+        .accessibilityLabel("筛选")
         .accessibilityValue(activeFilter?.label ?? "全部")
     }
 
+    /// 过滤菜单：类型 / 来源 App / 日期 三个分区，各自可单选，条件叠加生效。
     private var filterMenu: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            filterRow(nil, label: "全部")
-            Rectangle()
-                .fill(DesignTokens.Aurora.insetSeparator)
-                .frame(height: 1)
-                .padding(.vertical, 3)
-            ForEach(ClipboardItem.ContentKind.allCases) { kind in
-                filterRow(kind, label: kind.label)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                filterMenuSectionTitle("类型")
+                filterRow(nil, label: "全部")
+                ForEach(ClipboardItem.ContentKind.allCases) { kind in
+                    filterRow(kind, label: kind.label)
+                }
+
+                filterMenuSectionTitle("来源 App")
+                filterMenuRow(label: "全部应用", isActive: activeAppBundleID == nil) {
+                    activeAppBundleID = nil
+                    showFilterMenu = false
+                }
+                ForEach(sourceApps, id: \.bundleID) { entry in
+                    filterMenuRow(
+                        label: entry.name,
+                        isActive: activeAppBundleID == entry.bundleID,
+                        leading: AnyView(appIconLeading(bundleID: entry.bundleID))
+                    ) {
+                        activeAppBundleID = entry.bundleID
+                        showFilterMenu = false
+                    }
+                }
+
+                filterMenuSectionTitle("日期")
+                filterMenuRow(label: "全部时间", isActive: activeDateRange == nil) {
+                    activeDateRange = nil
+                    showFilterMenu = false
+                }
+                ForEach(ClipboardDateRange.allCases) { range in
+                    filterMenuRow(label: range.label, isActive: activeDateRange == range) {
+                        activeDateRange = range
+                        showFilterMenu = false
+                    }
+                }
             }
+            .padding(8)
+            // 实测内容高度：ScrollView 没有固有内容尺寸，会被父级提议的高度
+            // 压扁（此前挂在 36pt 高的搜索胶囊 overlay 里被压成 ~36pt，筛选项
+            // 全部不可见）。这里把内层 VStack 的真实高度量出来回写 @State，
+            // 供外层用显式 height 精确控制。
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { filterMenuContentHeight = geo.size.height }
+                        .onChange(of: geo.size.height) { _, height in
+                            filterMenuContentHeight = height
+                        }
+                }
+            )
         }
-        .padding(8)
-        .frame(width: 148)
+        .frame(width: 168)
+        // 高度 = min(实测内容高度, 面板可用高度)：内容少时恰好包住内容，
+        // 内容多时封顶到面板可见区并允许滚动。
+        .frame(height: min(max(filterMenuContentHeight, 1), filterMenuMaxHeight))
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(.ultraThickMaterial)
@@ -525,6 +650,31 @@ struct ClipboardOverlayView: View {
                 )
         )
         .shadow(color: DesignTokens.Aurora.floatShadowColor, radius: 12, y: 4)
+    }
+
+    private func filterMenuSectionTitle(_ title: String) -> some View {
+        Text(title)
+            .scaledSystemFont(10, weight: .semibold)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+    }
+
+    /// 来源 App 分区行前置图标（取不到图标时回退占位符号）。
+    @ViewBuilder
+    private func appIconLeading(bundleID: String) -> some View {
+        if let icon = AppIconCache.icon(for: bundleID) {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 16, height: 16)
+        } else {
+            Image(systemName: "app.dashed")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+        }
     }
 
     // MARK: - 分组（平铺 Tag）
@@ -633,23 +783,37 @@ struct ClipboardOverlayView: View {
         let isActive = (kind == nil && activeFilter == nil) || (kind != nil && activeFilter == kind)
         // 设计稿指定 6 色固定圆点色值（不再依赖 kind.tint 派生色）。
         let dotColor = filterDotColor(for: kind)
-        return Button {
-            activeFilter = kind
-            showFilterMenu = false
-        } label: {
-            HStack(spacing: 8) {
-                // 类型圆点（18×18）：颜色区分种类，选中态全亮 + 微光晕。
+        // 类型圆点（18×18）：颜色区分种类，选中态全亮 + 微光晕。
+        return filterMenuRow(
+            label: label,
+            isActive: isActive,
+            leading: AnyView(
                 Circle()
                     .fill(dotColor.opacity(isActive ? 1.0 : 0.7))
                     .frame(width: 18, height: 18)
                     .shadow(color: dotColor.opacity(isActive ? 0.45 : 0), radius: 3)
+            )
+        ) {
+            activeFilter = kind
+            showFilterMenu = false
+        }
+    }
 
+    /// 过滤菜单通用行：可选前置视图（色点 / App 图标）+ 文案 + 选中勾。
+    private func filterMenuRow(label: String,
+                               isActive: Bool,
+                               leading: AnyView? = nil,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if let leading {
+                    leading
+                }
                 Text(label)
                     .scaledSystemFont(13, weight: isActive ? .semibold : .regular)
                     .foregroundStyle(isActive ? .primary : .secondary)
-
-                Spacer()
-
+                    .lineLimit(1)
+                Spacer(minLength: 0)
                 if isActive {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
@@ -794,6 +958,27 @@ struct ClipboardOverlayView: View {
                                         selectedIndex = index
                                         focusTarget = .cards
                                         reapply(item)
+                                    }
+                                    Button("编辑…") {
+                                        selectedIndex = index
+                                        focusTarget = .cards
+                                        ClipboardItemEditorController.present(item: item, manager: manager)
+                                    }
+                                    Divider()
+                                    Button("粘贴到当前应用") {
+                                        selectedIndex = index
+                                        focusTarget = .cards
+                                        reapply(item, autoPaste: true, plainText: false)
+                                    }
+                                    Button("仅复制到剪贴板") {
+                                        selectedIndex = index
+                                        focusTarget = .cards
+                                        reapply(item, autoPaste: false, plainText: false)
+                                    }
+                                    Button("以纯文本粘贴") {
+                                        selectedIndex = index
+                                        focusTarget = .cards
+                                        reapply(item, autoPaste: true, plainText: true)
                                     }
                                     // 文本卡片附加操作：生成二维码（文本 kind 且未超过
                                     // 二维码 M 级载荷上限时可用）。合并进卡片主菜单——
@@ -979,12 +1164,31 @@ struct ClipboardOverlayView: View {
     }
 
     /// 回车复制当前选中卡片。搜索框聚焦时不拦截（让 TextField 提交）。
-    private func handleEnter() {
+    private func handleEnter(modifiers: NSEvent.ModifierFlags = []) {
         let editingText = controller.isEditingAnyText
         guard !editingText, filtered.indices.contains(selectedIndex) else { return }
         let item = filtered[selectedIndex]
         if previewIsOpen { closePreview() }
-        reapply(item)
+        // ⌘Enter = 仅复制到剪贴板；⇧Enter = 以纯文本粘贴；无修饰 = 跟随全局设置。
+        if modifiers.contains(.command) {
+            reapply(item, autoPaste: false, plainText: false)
+        } else if modifiers.contains(.shift) {
+            reapply(item, autoPaste: true, plainText: true)
+        } else {
+            reapply(item)
+        }
+    }
+
+    /// 显式指定粘贴方式（右键菜单 / 修饰键 Enter）：不走全局
+    /// `clipboardAutoPaste` / `clipboardPlainPaste`，按本次选择执行。
+    private func reapply(_ item: ClipboardItem, autoPaste: Bool, plainText: Bool) {
+        let expectedAppBundleID = controller.pasteTargetBundleID
+        controller.dismiss()
+        if plainText {
+            manager.reapplyPlain(item, autoPaste: autoPaste, expectedAppBundleID: expectedAppBundleID)
+        } else {
+            manager.reapply(item, autoPaste: autoPaste, expectedAppBundleID: expectedAppBundleID)
+        }
     }
 
     /// 搜索/筛选导致列表缩短时，把 selectedIndex 拉回有效范围；
@@ -1004,7 +1208,8 @@ private struct ClipboardKeyObserver: NSViewRepresentable {
     final class Coordinator {
         var onArrowLeft: () -> Void = {}
         var onArrowRight: () -> Void = {}
-        var onEnter: () -> Void = {}
+        /// 传入 Enter 时的修饰键（⌘=仅复制 / ⇧=纯文本粘贴 / 无 = 跟随全局设置）。
+        var onEnter: (NSEvent.ModifierFlags) -> Void = { _ in }
         var onSpace: () -> Void = {}
         var onCmdF: () -> Void = {}
         var onEsc: () -> Void = {}
@@ -1062,7 +1267,7 @@ private struct ClipboardKeyObserver: NSViewRepresentable {
                 // Enter 不检查 isPreviewingTextView：RTFTextView 不可编辑，
                 // Enter 应触发粘贴（handleEnter 中会先 closePreview 再 reapply）。
                 if isEditingText() { return event }
-                onEnter()
+                onEnter(event.modifierFlags)
                 return nil
             case 49:
                 // 空格不检查 isPreviewingTextView：RTFTextView 不可编辑，
@@ -1083,7 +1288,7 @@ private struct ClipboardKeyObserver: NSViewRepresentable {
     var isActive: Bool
     var onArrowLeft: () -> Void
     var onArrowRight: () -> Void
-    var onEnter: () -> Void
+    var onEnter: (NSEvent.ModifierFlags) -> Void
     var onSpace: () -> Void
     var onCmdF: () -> Void
     var onEsc: () -> Void
@@ -1161,6 +1366,8 @@ private final class FilterCacheBox {
 private struct FilterCache {
     let query: String
     let filter: ClipboardItem.ContentKind?
+    let appBundleID: String?
+    let dateRange: ClipboardDateRange?
     let groupID: UUID?
     let stamp: Int
     let result: [ClipboardItem]
@@ -1760,7 +1967,7 @@ private struct ClipboardCard: View {
 
 /// Clips the top corners with the given radius, leaving the bottom corners
 /// square so the header sits flush against the middle content.
-private struct TopRoundedShape: Shape {
+nonisolated private struct TopRoundedShape: Shape {
     let radius: CGFloat
     func path(in rect: CGRect) -> Path {
         var path = Path()
@@ -1779,7 +1986,7 @@ private struct TopRoundedShape: Shape {
 
 /// Clips the bottom corners with the given radius, leaving the top corners
 /// square so the footer's top edge sits flush against the middle content.
-private struct BottomRoundedShape: Shape {
+nonisolated private struct BottomRoundedShape: Shape {
     let radius: CGFloat
     func path(in rect: CGRect) -> Path {
         var path = Path()

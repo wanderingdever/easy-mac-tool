@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -20,6 +21,7 @@ struct ClipboardSettingsView: View {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
                 hotkeySection
                 behaviorSection
+                privacySection
                 historySection
             }
             .padding(DesignTokens.Settings.contentPadding)
@@ -74,8 +76,8 @@ struct ClipboardSettingsView: View {
                         .scaledSystemFont(DesignTokens.SettingsTypography.toggleTitle, weight: .medium)
                         .foregroundStyle(.primary)
                     KeyRecorderView(
-                        keyCode: $settings.clipboardShortcut.keyCode,
-                        modifiers: $settings.clipboardShortcut.modifiers,
+                        shortcut: $settings.clipboardShortcut.keyCombo,
+                        defaultShortcut: AppSettings.defaultClipboardShortcut.keyCombo,
                         validationMessage: { keyCode, modifiers in
                             settings.shortcutConflictMessage(
                                 keyCode: keyCode,
@@ -126,7 +128,55 @@ struct ClipboardSettingsView: View {
                     .pickerStyle(.segmented)
                 }
                 SettingsRowDivider()
+                soundEffectsRow
+                SettingsRowDivider()
                 ignoredAppsEditor
+            }
+        }
+    }
+
+    /// 音效：复制/粘贴系统提示音开关 + 试听。
+    private var soundEffectsRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SettingsToggleRow(
+                title: "音效",
+                description: "复制/粘贴时播放系统提示音。",
+                isOn: $settings.clipboardSoundEffectsEnabled
+            )
+            Button {
+                NSSound(named: NSSound.Name("Pop"))?.play()
+            } label: {
+                Label("试听", systemImage: "speaker.wave.2")
+            }
+            .controlSize(.small)
+            .disabled(!settings.clipboardSoundEffectsEnabled)
+        }
+    }
+
+    // MARK: - Privacy
+
+    /// 隐私：敏感内容 / 临时内容忽略开关 + 屏幕共享时隐藏。
+    private var privacySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsSectionHeader(title: "隐私", systemImage: "lock.shield")
+            SettingsCard {
+                SettingsToggleRow(
+                    title: "忽略敏感内容",
+                    description: "不记录密码管理器（1Password 等）与系统密码字段写入的内容。关闭后这些内容也会被记录。",
+                    isOn: $settings.clipboardIgnoreConfidentialContent
+                )
+                SettingsRowDivider()
+                SettingsToggleRow(
+                    title: "忽略临时内容",
+                    description: "不记录带有 TransientType 标记的临时内容（如 KeePassXC「N 秒后清除」）。",
+                    isOn: $settings.clipboardIgnoreTransientContent
+                )
+                SettingsRowDivider()
+                SettingsToggleRow(
+                    title: "屏幕共享时隐藏面板",
+                    description: "开启后面板不参与屏幕捕获（含普通截图与录屏）。macOS 无公开「是否正在共享」接口，故为「一律不可见」的保守语义。",
+                    isOn: $settings.clipboardHideDuringScreenSharing
+                )
             }
         }
     }
@@ -229,6 +279,25 @@ struct ClipboardSettingsView: View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(title: "历史", systemImage: "tray")
             SettingsCard {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("保留时长")
+                            .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                            .foregroundStyle(.primary)
+                        Text("超过所选时长的记录会自动删除，与「最大保留」条数上限叠加生效。")
+                            .scaledSystemFont(11, relativeTo: .caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Picker("", selection: $settings.clipboardRetentionPolicy) {
+                        ForEach(AppSettings.ClipboardRetentionPolicy.allCases) { policy in
+                            Text(policy.displayName).tag(policy)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
+                SettingsRowDivider()
                 SettingsToggleRow(
                     title: "跨会话保留历史",
                     description: "关闭后历史仅保留在本次运行中，并立即删除磁盘上的剪切板数据。",
