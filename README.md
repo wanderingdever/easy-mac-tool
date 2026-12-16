@@ -1,9 +1,9 @@
 # EasyMacTool
 
-一款 macOS 原生风格的菜单栏效率工具，集成**窗口切换器**（类 Windows Alt+Tab）、**剪切板历史**（类 Paste）、**系统监控**（类 iStat Menus）、**应用卸载器**与**窗口布局**（类 Loop）五大核心功能。纯 Swift + SwiftUI + AppKit 实现，零第三方依赖。
+一款 macOS 原生风格的菜单栏效率工具，集成**窗口切换器**（类 Windows Alt+Tab）、**剪切板历史**（类 Paste）、**系统监控**（类 iStat Menus）、**窗口布局**（类 Loop）、**鼠标与键盘输入增强**与**截图录屏**六大核心功能。纯 Swift + SwiftUI + AppKit 实现，零第三方依赖。
 
 ![platform](https://img.shields.io/badge/platform-macOS%2014.0%2B-blue)
-![language](https://img.shields.io/badge/language-Swift%205-orange)
+![language](https://img.shields.io/badge/language-Swift%206.0-orange)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 ## 功能特性
@@ -21,6 +21,9 @@
 - **触控板滑动切换**：可开启三指左右滑动呼出切换器；已打开时继续滑动切换选中项
 - **窗口控制**：聚焦/悬停缩略图时，在标题行右侧显示 macOS 红绿灯式关闭 / 最小化 / 全屏按钮
 - **展示模式**：缩略图 / 应用图标 / 标题三种样式可切换
+- **大预览面板**：悬停或选中窗口时，在切换器另一侧弹出放大的预览图（不接收鼠标事件，不抢焦点，可关闭）
+- **状态角标**：缩略图可显示 Space 编号、隐藏、全屏、最小化角标（总开关可关闭）
+- **标题省略位置**：长标题的省略号可选放在首 / 中 / 尾
 - **释放行为**：
   - `释放后聚焦`：松开修饰键即激活当前选中窗口（默认）
   - `按住（Enter 确认）`：保持面板，按 Enter 才激活
@@ -32,20 +35,20 @@
 - **应用占位**：最小化/隐藏/无窗口的应用优先显示最后已知预览，无缓存时显示应用图标
 - **Finder 桌面过滤**：始终排除 Finder 桌面窗口
 
-### 1.5 截图录屏（移植自 capcap）
+### 2. 截图录屏（移植自 capcap）
 
 直接从 capcap（MIT）移植的截图、录屏与图片工具链，其中**长截图滚动拼接引擎**（`Capture/ScrollCapturer.swift`、`Capture/AutoScroller.swift` 与编辑器内的长截图编排 `Capture/EditWindowController.swift`）同样移植自 capcap（MIT）。第三方许可明细见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 - **区域/窗口截图**：全局快捷键呼出，悬停识别窗口，Retina 原生像素输出
 - **完整标注编辑器**：矩形、椭圆、箭头、画笔、高亮、马赛克、序号、文字、撤销/重做、保存、确认
-- **录屏**：选区录制 MP4，录制 HUD，停止后保存到指定目录
+- **录屏**：选区录制 MP4，可选麦克风与系统音频，录制 HUD，停止后保存到指定目录
 - **长截图**：编辑器工具栏点「长截图」→ 选「自动滚动 / 手动滚动」→ 沿用当前选区开抓 → 按任意键停止后裁剪 → 回编辑器标注。引擎（`Capture/ScrollCapturer.swift`）与自动滚动驱动（`Capture/AutoScroller.swift`）移植自 capcap（MIT）；自动模式需要辅助功能权限，缺权限时申请授权并中止本次自动滚动
 - **图片合并**：多图合并后进入编辑器继续标注
-- **钉图**：截图或剪贴板图片置顶悬浮，支持拖动、缩放、复制、重新编辑
+- **钉图**：截图或剪贴板图片置顶悬浮，支持拖动、缩放、复制、重新编辑；外围深色描边（窗口阴影）为设置项，默认关闭，切换后已钉住的图片即时生效
 - **取色器**：系统取色并复制 `#RRGGBB`
 - **设置页**：通用、快捷键、工具栏布局配置
 
-### 2. 剪切板历史（类 Paste）
+### 3. 剪切板历史（类 Paste）
 
 底部贴边浮层展示最近复制内容，支持文本、图片、链接、文件、颜色五类。
 
@@ -55,6 +58,7 @@
 - **富文本保留**：从 VSCode/Xcode 复制的代码会保留语法高亮颜色（RTF 渲染）
 - **分组管理**：可创建多个可命名分组（各配标识色），条目归属分组分类管理；删除分组时连带清理组内条目与图片文件
 - **类型筛选**：顶部彩色圆点图标分类，一键筛选某类内容
+- **条目编辑**：对齐 Paste 的 Edit Item，按类型提供不同能力——文本（粗体/斜体/下划线/删除线）、链接（URL + 标题）、颜色（拾色器与 hex 输入双向同步）、图片（左右旋转、基于 Vision 主体分割的移除背景），保存后写回历史并落盘
 - **搜索**：按标题与内容模糊搜索
 - **预览**：
   - 鼠标悬停 1 秒自动弹起放大预览（tooltip 式，无全屏遮罩）
@@ -66,7 +70,7 @@
 - **链接预览**：显示 host / path / 完整 URL，可直接在浏览器打开；预览网络策略可配置（关闭 / 手动 / 自动）
 - **历史容量**：默认保留 100 条，可配置；支持跨启动持久化（可关闭）
 
-### 3. 系统监控（类 iStat Menus）
+### 4. 系统监控（类 iStat Menus）
 
 实时采样系统指标，菜单栏常驻显示 + 下拉面板详情。默认关闭，开启前零开销。
 
@@ -89,21 +93,6 @@
   - GPU / 网络 / 磁盘 / 功耗 / 风扇附加参数行（按需显示）
 - **采样**：间隔 1 / 2 / 5 秒可调（默认 2 秒），后台低优先级队列执行，不占用主线程
 
-### 4. 应用卸载器（类 AppCleaner）
-
-完整卸载应用及其残留文件，删除走废纸篓、可随时恢复。
-
-- **应用扫描**：列出 `/Applications`、`~/Applications` 下的用户安装应用（图标/名称/bundleID/占用大小），支持搜索，也可直接拖拽 `.app` 进入
-- **残留查找**：按 bundleID 扫描 9 类残留——应用本体、Application Support、缓存（Caches/HTTPStorages/WebKit/Cookies）、偏好设置、容器与脚本（Containers/Group Containers）、保存状态、日志、PrivilegedHelperTools、LaunchAgents/LaunchDaemons，并发现 `.appex/.xpc/.plugin` 等嵌套子 bundle 的残留
-- **逐项勾选**：按类别分组展示全部残留，实时统计已选体积
-- **安全机制**：
-  - bundleID 反向 DNS 格式校验，拒绝 `com.apple.*` 等受保护前缀
-  - 系统应用（`/System/`、`/Library/Apple/`）排除
-  - 符号链接穿越防护 + 删除路径白名单 + 文件身份指纹（device/inode）防篡改
-  - 删除前自动请求运行中实例退出
-- **删除策略**：优先移至废纸篓；权限不足时回退 Finder 授权删除；失败项单独列出并附原因
-- **完成报告**：显示释放空间与失败清单，可继续卸载下一个应用
-
 ### 5. 窗口布局（类 Loop）
 
 通过径向菜单或快捷键将前台窗口快速吸附到屏幕区域。默认关闭，开启前零监听。
@@ -114,7 +103,26 @@
   - 菜单出现在鼠标位置：向扇区方向移动即选中对应半屏/四角，移向中心为全屏，松开应用
   - 纯点击不移动鼠标不触发布局，避免误操作
 - **布局快捷键**：左/右/上/下半屏 + 全屏 5 项可独立录制快捷键（默认未绑定，录制后立即生效，自动与系统保留组合及其他功能快捷键做冲突校验）
+- **拖动吸附**：拖动窗口到屏幕边缘/角落时实时显示目标区域预览浮层，松开即吸附；独立开关，关闭时不安装全局鼠标监听（源出 Loop `WindowDragManager` + `PreviewController` 的简化实现）
+- **权限可见化**：缺少辅助功能权限时，触发中键或布局快捷键会弹提示并引导授权；授权完成后自动重建全局监听，无需重启应用
 - **多屏支持**：径向菜单在鼠标所在屏幕生效；坐标系以主显示器为基准，副屏（含负坐标排列）布局不串屏
+
+### 6. 鼠标与键盘（输入增强）
+
+把鼠标按键、滚轮与键盘按键重新映射为任意动作。**默认关闭**，关闭时不安装事件监听、不拦截任何输入。
+
+- **总开关**：启用后才会拦截并改写事件；关闭时保留已保存规则，随时可恢复
+- **按键与手势映射**：
+  - 触发方式：单击 / 长按 / 上滑 / 下滑 / 左滑 / 右滑 / 按住上滚 / 按住下滚 / 键盘按键
+  - 支持组合触发（如「后退侧键 + 中键」）与修饰键（⌘ ⌥ ⌃ ⇧ fn）
+  - 动作覆盖 40+ 项：窗口面板/剪贴板历史、后退/前进、Mission Control、应用窗口一览、上下个桌面、显示桌面、启动台、缩放/全屏/最小化/关闭/隐藏窗口、各类鼠标点击（⌘/⌥/⇧ 变体、双击、三击）、滚动方向、缩放、查询、切换输入法、媒体与音量、亮度与键盘背光、锁屏/息屏/睡眠/注销、发送快捷键、打开应用
+  - 每条规则可单独设定是否允许连发、是否在执行前先激活指针下的应用
+- **滚动与指针**：平滑滚动、加速、垂直/水平反向、水平滚轮模式（水平滚动 / 垂直滚动 / 应用缩放 / 执行动作）、垂直与水平滑条、增益与滤波、惯性/刹车时长、指针速度与加速度、修饰键临时增速
+- **全局手势参数**：手势距离、长按延迟、连发间隔、手势期间固定指针、拖动平移保留惯性 / 反转方向
+- **键盘映射**：把物理按键替换为其他按键或动作，支持「双向替换」（A→B 同时 B→A 互逆）
+- **设备管理**：`IOHIDManager` 枚举鼠标设备，并对支持的设备（如罗技接收器）做配对与按键功能写入
+- **按应用配置**：为单个 app 建立例外配置（暂停增强、指针下应用激活策略、继承或覆盖全局按键/键盘/滚动规则）
+- **诊断与备份**：实时显示事件速率、最后触发动作、冲突检测与恢复次数；配置支持导入 / 导出 / 还原上一版
 
 ## 默认快捷键
 
@@ -163,12 +171,15 @@
 
 ## 系统权限
 
-应用需以下两项系统权限方能正常工作。权限请求**按顺序**触发，避免系统弹窗冲突：
+应用需以下三项系统权限方能完整工作。权限请求**按顺序**触发，避免系统弹窗冲突：
 
-1. **辅助功能（Accessibility）**：`CGEventTap` 拦截全局快捷键与 Accessibility API 操控窗口（切换/布局）必需
+1. **辅助功能（Accessibility）**：`CGEventTap` 拦截全局快捷键与 Accessibility API 操控窗口（切换/布局/拖拽吸附）必需
 2. **屏幕录制（Screen Recording）**：`SCShareableContent` 抓取窗口缩略图必需（macOS 15+ 静默失败，首次调用即便抛错也会注册 app 到 TCC 列表）
+3. **麦克风（Microphone）**：仅在录屏勾选麦克风音轨时需要；Hardened Runtime 下必须由 entitlement 声明，否则系统既不弹窗也不会在设置列表中建立记录
 
-> 注意：App Sandbox 已禁用，否则无法使用 `CGEventTap` 与 Accessibility API。无需「输入监控」权限——辅助功能授权已完整覆盖。
+设置页「权限」一项提供诊断能力：显示签名身份与 cdhash、各项权限的当前状态与转变时间、TCC 记录失配判定，并支持一键重置与重启应用。
+
+> 注意：App Sandbox 已禁用，否则无法使用 `CGEventTap` 与 Accessibility API。无需「输入监控」权限——辅助功能授权已完整覆盖鼠标/键盘改写所需的全局事件监听。
 
 ## 性能与资源
 
@@ -176,16 +187,22 @@
 - 切换器打开期间的实时刷新只补拍缺失预览，不重复抓取已有缩略图
 - 图片与图标缓存均设字节/数量上限，系统内存压力或热状态变化时自动收紧
 - 系统监控与窗口布局默认关闭，关闭状态不采样、不安装全局事件监听
+- 鼠标与键盘模块默认关闭，关闭时不创建 `IOHIDManager`、不拦截事件；窗口拖拽吸附同样是独立开关
 - 网络链接预览有 6s 超时、512KB HTML / 256KB 图标截断，不缓存到磁盘
 
 ## 安装与使用
 
 ### 下载预编译版本
 
-1. 从 [Releases](https://github.com/wanderingdever/easy-mac-tool/releases) 下载 `EasyMacTool.zip`
-2. 解压后将 `EasyMacTool.app` 拖入 `/Applications/` 目录
-3. 首次启动因未签名，需在「系统设置 → 隐私与安全性」中允许打开
-4. 启动后按提示依次授权：辅助功能 → 屏幕录制
+1. 从 [Releases](https://github.com/wanderingdever/easy-mac-tool/releases) 下载 `EasyMacTool.zip` 与 `EasyMacTool.zip.sha256`
+2. 校验后解压，将 `EasyMacTool.app` 拖入 `/Applications/` 目录
+
+   ```sh
+   shasum -a 256 -c EasyMacTool.zip.sha256
+   ```
+
+3. 产物使用 `Apple Development` 开发签名、未做公证，首次启动需在「系统设置 → 隐私与安全性」中允许打开
+4. 启动后按提示依次授权：辅助功能 → 屏幕录制（录屏需要麦克风时再授权麦克风）
 5. 菜单栏出现「E」图标即表示运行中
 
 ### 从源码构建
@@ -212,9 +229,16 @@ xcodebuild \
 ### 打包发布
 
 ```sh
-./script/release.sh          # 构建 + 打包 dist/EasyMacTool.zip + SHA-256
-./script/release.sh --verify # 额外启动验证
+./script/release.sh          # 签名构建 + dist/EasyMacTool.app + zip + SHA-256
+./script/release.sh --verify # 额外启动产物做冒烟验证（要求 app 未在运行）
 ```
+
+脚本要求本机存在 `Apple Development` 签名身份（Team `P6CRPNUN2U`），并会：
+
+- 以现有 `dist/EasyMacTool.app` 的叶子证书指纹锁定本次签名身份，签错身份直接失败
+- 校验 `TeamIdentifier`、hardened runtime、bundle id 与 entitlements
+- zip 往返解压比对、`shasum -c` 校验，旧产物备份到 `dist/backup/<时间戳>/`
+- 任一步失败自动回滚，不会留下半成品发布目录
 
 ## 技术栈
 
@@ -222,6 +246,10 @@ xcodebuild \
 | ------------ | -------------------------------------------------------------------- |
 | UI           | SwiftUI（视图层）+ AppKit（窗口/事件/面板）                          |
 | 全局快捷键   | `CGEventTap` + `.cgSessionEventTap`（捕获虚拟键盘，含健康自愈重建）  |
+| 鼠标/键盘改写 | `CGEventTap` 拦截 + 事件重放；`IOHIDManager` 枚举设备、`IOHIDDeviceSetReport` 写入设备参数 |
+| 窗口布局     | Accessibility API 写入位置/尺寸，写完回读校验并做最小尺寸锚点修正    |
+| 长截图拼接   | 事件驱动抓帧（监听滚轮/滚动条）+ Vision 重叠检测去重                 |
+| 权限诊断     | 签名 cdhash、`AXIsProcessTrusted`、`SCShareableContent`、`AVAuthorizationStatus` 快照 |
 | 窗口枚举     | Accessibility API（`AXUIElement` / `AXObserver`）                    |
 | 窗口捕获     | `ScreenCaptureKit`（`SCShareableContent` / `SCStream`）              |
 | 系统监控     | SMC（`AppleSMC` user client）、IOKit（GPU/磁盘）、`host_statistics`  |
@@ -237,44 +265,54 @@ xcodebuild \
 EasyMacTool/
 ├── EasyMacTool/
 │   ├── AppKit/
-│   │   ├── OverlayPanel.swift              # 切换器透明面板
-│   │   ├── OverlayPanelController.swift    # 面板位置/选择/激活
-│   │   └── ClipboardPanelController.swift  # 剪切板浮层窗口
+│   │   ├── OverlayPanel.swift                  # 切换器透明面板
+│   │   ├── OverlayPanelController.swift        # 面板位置/选择/激活
+│   │   ├── SwitcherPreviewPanel.swift          # 切换器大预览浮层
+│   │   ├── SnapPreviewPanel.swift              # 拖动吸附目标预览浮层
+│   │   ├── ClipboardPanelController.swift      # 剪切板浮层窗口
+│   │   └── ClipboardItemEditorController.swift # 剪切板条目编辑器
 │   ├── Models/
-│   │   ├── AppSettings.swift               # 全局设置（持久化 + 冲突校验）
-│   │   ├── ShortcutConfig.swift            # 单个快捷键配置
-│   │   ├── WindowItem.swift                # 窗口元数据
-│   │   ├── WindowLayoutAction.swift        # 9 个布局动作
-│   │   ├── RadialKeyTrigger.swift          # 径向菜单键盘触发（左右修饰键）
-│   │   ├── ClipboardItem.swift             # 剪切板条目（RTF/图片/链接）
-│   │   └── ClipboardGroup.swift            # 剪切板分组
+│   │   ├── AppSettings.swift                   # 全局设置（持久化 + 冲突校验）
+│   │   ├── ShortcutConfig.swift                # 单个快捷键配置
+│   │   ├── MouseProfile.swift                  # 鼠标/键盘映射配置（全局 + 按应用例外）
+│   │   ├── WindowItem.swift                    # 窗口元数据
+│   │   ├── WindowLayoutAction.swift            # 9 个布局动作
+│   │   ├── RadialKeyTrigger.swift              # 径向菜单键盘触发（左右修饰键）
+│   │   ├── CaptureSettings.swift               # 截图录屏设置
+│   │   ├── ClipboardItem.swift                 # 剪切板条目（RTF/图片/链接）
+│   │   └── ClipboardGroup.swift                # 剪切板分组
 │   ├── Services/
-│   │   ├── HotkeyManager.swift             # CGEventTap 快捷键分发
-│   │   ├── WindowEnumerator.swift          # AX 枚举窗口 + MRU 排序
-│   │   ├── ScreenCaptureManager.swift      # 并行窗口缩略图捕获
-│   │   ├── WindowActivator.swift           # AX 激活目标窗口
-│   │   ├── ClipboardManager.swift          # 剪切板监听 + 历史存储
-│   │   ├── AppUsageTracker.swift           # 应用激活顺序追踪
-│   │   ├── SystemMonitor/                  # 系统监控（SMC/IOKit/采样调度）
-│   │   ├── Uninstaller/                    # 卸载器（扫描/残留/安全删除）
-│   │   └── WindowLayout/                   # 窗口布局（AX 布局 + 径向控制器）
+│   │   ├── HotkeyManager.swift                 # CGEventTap 快捷键分发
+│   │   ├── MouseCenter.swift                   # 鼠标/键盘模块总控与配置持久化
+│   │   ├── MouseRouter.swift                   # 事件路由（规则匹配 → 动作派发）
+│   │   ├── MouseActions.swift                  # 40+ 动作实现
+│   │   ├── MouseScrolling.swift                # 平滑滚动 / 指针加速配置
+│   │   ├── MouseDevices.swift                  # IOHIDManager 设备枚举与参数写入
+│   │   ├── ReceiverPairing.swift               # 无线接收器配对
+│   │   ├── PhysicalKeys.swift                  # 物理按键映射
+│   │   ├── TCCDiagnostics.swift                # 权限快照 / 失配判定 / 重置
+│   │   ├── WindowEnumerator.swift              # AX 枚举窗口 + MRU 排序
+│   │   ├── ScreenCaptureManager.swift          # 并行窗口缩略图捕获
+│   │   ├── ClipboardManager.swift              # 剪切板监听 + 历史存储
+│   │   ├── SystemMonitor/                      # 系统监控（SMC/IOKit/采样调度）
+│   │   └── WindowLayout/                       # 布局（AX 写入 / 径向 / 拖动吸附 / 分区解析）
+│   ├── Capture/                                # 截图录屏（capcap 移植 + 长截图引擎）
 │   ├── Views/
-│   │   ├── SwitcherOverlayView.swift       # 切换器主视图
-│   │   ├── ClipboardOverlayView.swift      # 剪切板主视图
-│   │   ├── MenuBarView.swift               # 菜单栏下拉（监控面板/退出）
-│   │   ├── SystemMonitorMenuBarController.swift # 菜单栏指标块
-│   │   ├── SystemMonitorSettingsView.swift # 系统监控设置页
-│   │   ├── UninstallerSettingsView.swift   # 卸载器设置页
-│   │   ├── WindowLayout/RadialOverlayView.swift  # 径向菜单拨盘
-│   │   └── Settings/                       # 设置窗口各导航页
-│   ├── EasyMacToolApp.swift                # @main 入口 + AppCoordinator
-│   ├── Info.plist                           # 自定义（持久化 CFBundleIcon）
+│   │   ├── SwitcherOverlayView.swift           # 切换器主视图
+│   │   ├── SwitcherPreviewView.swift           # 切换器大预览
+│   │   ├── ClipboardOverlayView.swift          # 剪切板主视图
+│   │   ├── MenuBarView.swift                   # 菜单栏下拉（监控面板 / 退出）
+│   │   ├── WindowLayout/                       # 径向菜单拨盘 + 吸附预览
+│   │   └── Settings/                           # 设置窗口各导航页
+│   ├── EasyMacToolApp.swift                    # @main 入口 + AppCoordinator
+│   ├── Info.plist                              # 自定义（版本号继承 build setting）
 │   └── EasyMacTool.entitlements
-├── EasyMacToolTests/                        # 单元测试（策略/几何/回归）
+├── EasyMacToolTests/                           # 单元测试（策略/几何/输入/回归）
 ├── script/
-│   ├── build_and_run.sh                    # 构建并运行
-│   ├── release.sh                          # 打包 zip + SHA-256
-│   └── generate_app_icon.swift             # 生成 AppIcon.icns
+│   ├── build_and_run.sh                        # 构建并运行
+│   ├── release.sh                              # 签名构建 + zip + SHA-256 + 校验
+│   ├── dump_windows.swift                      # 窗口枚举调试工具
+│   └── generate_app_icon.swift                 # 生成 AppIcon.icns
 └── EasyMacTool.xcodeproj
 ```
 
@@ -282,9 +320,9 @@ EasyMacTool/
 
 - **Windows Alt+Tab 交互逻辑**：hover 仅预瞄、点击才提交、释放即激活，避免误操作
 - **macOS 原生视觉**：毛玻璃材质、圆角、SF Symbols、深浅色自适应
-- **小而美**：零第三方依赖，最终产物约 2 MB
-- **零开销默认**：系统监控与窗口布局默认关闭，关闭时不监听、不采样
-- **安全第一**：卸载仅移废纸篓可恢复；多重路径/身份校验防误删
+- **小而美**：零第三方依赖，最终产物约 5 MB
+- **零开销默认**：系统监控、窗口布局、鼠标与键盘默认关闭，关闭时不监听、不采样
+- **配置安全**：设置解码失败时先把原始 JSON 备份到独立 key 再回落默认值，避免一次异常读取就把用户配置覆盖掉
 
 ## 已知限制
 
@@ -292,6 +330,7 @@ EasyMacTool/
 - 最小化/隐藏窗口无法实时捕获，只显示最后已知预览；无缓存时显示应用图标
 - CPU/GPU 温度依赖 SMC 传感器键，部分机型读数缺失时显示 `--`
 - 暂不支持 iCloud 同步与跨设备剪切板
+- 发布产物为 `Apple Development` 开发签名、未经公证，其他机器首次打开需手动允许；开发签名每次构建会改变 cdhash，若系统设置显示已授权但功能仍不可用，用设置页「权限」的一键重置
 
 ## 许可证
 
