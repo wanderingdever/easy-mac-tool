@@ -76,7 +76,12 @@ nonisolated struct ScrollProfile: Codable, Equatable, Sendable {
 }
 
 private extension CGEventFlags {
-    nonisolated func matches(_ mask: UInt64) -> Bool { mask != 0 && rawValue & mask == mask }
+    nonisolated func matches(_ mask: UInt64) -> Bool {
+        guard mask != 0, rawValue & mask == mask else { return false }
+        return ModifierBits.groups.allSatisfy { group in
+            mask & group.both == 0 || (rawValue ^ mask) & group.both == 0
+        }
+    }
 }
 
 /// Unit-area wheel impulse. The first part has constant speed and the tail
@@ -445,7 +450,9 @@ struct MouseScrollSettingsView: View {
     private var modifierConflict: Bool {
         let active = [profile.horizontalModifier, profile.smooth ? profile.zoomModifier : 0,
                       profile.gainModifier].filter { $0 != 0 }
-        return Set(active).count != active.count
+        return active.indices.contains { i in
+            active.prefix(i).contains { ModifierBits.overlaps($0, active[i]) }
+        }
     }
 
     private func slider(_ label: String, _ value: Binding<Double>,
@@ -462,12 +469,13 @@ struct MouseScrollSettingsView: View {
     private func modifier(_ label: String, _ value: Binding<UInt64>) -> some View {
         Picker(label, selection: value) {
             Text("关闭").tag(UInt64(0))
-            Text("⇧ Shift").tag(CGEventFlags.maskShift.rawValue)
-            Text("⌃ Control").tag(CGEventFlags.maskControl.rawValue)
-            Text("⌥ Option").tag(CGEventFlags.maskAlternate.rawValue)
-            Text("⌘ Command").tag(CGEventFlags.maskCommand.rawValue)
+            ForEach(ModifierBits.groups, id: \.generic) { group in
+                ForEach(group.choices, id: \.1) { label, bits in
+                    Text("\(group.symbol) \(group.name) · \(label)").tag(bits)
+                }
+            }
             Text("Fn").tag(CGEventFlags.maskSecondaryFn.rawValue)
-            if value.wrappedValue.nonzeroBitCount > 1 {
+            if value.wrappedValue.nonzeroBitCount > 1 && !ModifierBits.groups.contains(where: { $0.mask & value.wrappedValue == value.wrappedValue }) {
                 Text("已导入的组合键").tag(value.wrappedValue)
             }
         }

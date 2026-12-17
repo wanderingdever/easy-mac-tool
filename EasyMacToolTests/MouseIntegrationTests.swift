@@ -416,7 +416,7 @@ extension MouseIntegrationTests {
         value.migrateRadialMenu(enabled: true)
         #expect(value.global.rules == [override])
         #expect(!MouseRule(button: 0, trigger: .hold, action: .radialMenu).valid)
-        #expect(!MouseRule(button: 2, trigger: .click, action: .radialMenu).valid)
+        #expect(MouseRule(button: 2, trigger: .click, action: .radialMenu).valid)
         #expect(!MouseRule(trigger: .key, action: .radialMenu).valid)
         #expect(radial.overlaps(MouseRule(button: 2, trigger: .left)))
         #expect(!radial.overlaps(MouseRule(button: 2, modifiers: CGEventFlags.maskCommand.rawValue, trigger: .hold)))
@@ -630,5 +630,302 @@ extension MouseIntegrationTests {
         #expect(opened == [4])
         #expect(released == [up.location])
         #expect(tap.health.stats.matches == 1)
+    }
+}
+
+extension MouseIntegrationTests {
+    @Test @MainActor func radialClickRulesRejectAmbiguousBindingsAndSurviveSaving() throws {
+        let menu = MouseRule.controlMiddleMenu()
+        let sameClick = MouseRule(button: 2, modifiers: CGEventFlags.maskControl.rawValue)
+        var sameHold = menu
+        sameHold.trigger = .hold
+        #expect(menu.valid && menu.radialDelay == 0)
+        #expect(menu.overlaps(sameClick) && sameClick.overlaps(menu))
+        #expect(menu.overlaps(sameHold) && sameHold.overlaps(menu))
+        #expect(!sameHold.overlaps(sameClick))
+        #expect(!menu.overlaps(.radialMenu()))
+        #expect(!MouseRule(button: 2, chord: 2, action: .radialMenu).valid)
+        #expect(!MouseRule(button: 2, chord: 32, action: .radialMenu).valid)
+        #expect(!MouseRule(button: 2, trigger: .up, action: .radialMenu).valid)
+        let profile = MouseConfiguration(enabled: true, global: InputProfile(rules: [menu]))
+        let restored = try MouseConfiguration.decode(JSONEncoder().encode(profile))
+        #expect(restored.resolve("").rules == [menu])
+        #expect(menu.label.contains("Control"))
+    }
+
+    @Test @MainActor func controlClickOpensBeforeMouseUpAndTracksUntilControlRelease() async throws {
+        var shown = 0, released = [CGPoint]()
+        let tap = InputRouter(onRadial: { update in
+            if case .show = update { shown += 1 }
+            if case .release(let point) = update { released.append(point) }
+        }, replay: { _ in Issue.record("Control-click must not reach the page") })
+        defer { tap.detach() }
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.controlMiddleMenu()]))
+        tap.configure(config, profile: config.resolve(""))
+        tap.modifiersChanged(.maskControl, at: .zero)
+        #expect(tap.health.stats.matches == 0)
+        let down = try event(.otherMouseDown, 2), up = try event(.otherMouseUp, 2)
+        let scroll = try event(.scrollWheel, 0)
+        scroll.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 1)
+        #expect(!tap.route(.scrollWheel, scroll))
+        for flags: CGEventFlags in [[], .maskShift, [.maskControl, .maskAlternate]] {
+            down.flags = flags
+            #expect(!tap.route(.otherMouseDown, down))
+            #expect(!tap.route(.otherMouseUp, up))
+        }
+        down.flags = [.maskControl, .maskAlphaShift]
+        up.flags = .maskControl
+        down.location = CGPoint(x: 10, y: 20)
+        up.location = down.location
+        #expect(tap.route(.otherMouseDown, down))
+        #expect(tap.health.stats.matches == 1)
+        #expect(tap.route(.scrollWheel, scroll))
+        #expect(tap.route(.otherMouseUp, up))
+        #expect(tap.route(.scrollWheel, scroll))
+        let motion = try event(.mouseMoved, 0)
+        motion.location = CGPoint(x: 70, y: 20)
+        _ = tap.route(.mouseMoved, motion)
+        tap.modifiersChanged([.maskControl, .maskShift], at: motion.location)
+        for _ in 0..<40 where shown == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(shown == 1 && released.isEmpty)
+        tap.modifiersChanged([], at: motion.location)
+        tap.modifiersChanged([], at: motion.location)
+        for _ in 0..<40 where released.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(released == [motion.location])
+        #expect(!tap.route(.scrollWheel, scroll))
+    }
+
+    @Test @MainActor func controlMiddleDragDeduplicatesHIDAndQuartzAndCommitsOnUp() async throws {
+        var shown = 0, released = [CGPoint]()
+        let tap = InputRouter(onRadial: { update in
+            if case .show = update { shown += 1 }
+            if case .release(let point) = update { released.append(point) }
+        }, replay: { _ in Issue.record("Unexpected middle click") })
+        defer { tap.detach() }
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.controlMiddleMenu()]))
+        tap.configure(config, profile: config.resolve(""))
+        let down = try event(.otherMouseDown, 2), up = try event(.otherMouseUp, 2)
+        down.flags = .maskControl
+        up.flags = .maskControl
+        down.location = .zero
+        up.location = CGPoint(x: 42, y: 0)
+        tap.vendor(2, down: true, point: .zero, flags: .maskControl)
+        #expect(tap.route(.otherMouseDown, down))
+        #expect(tap.health.stats.matches == 1)
+        tap.vendor(2, down: false, point: up.location, flags: .maskControl)
+        #expect(tap.route(.otherMouseUp, up))
+        for _ in 0..<40 where released.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(shown == 1 && released == [up.location])
+        tap.modifiersChanged([], at: .zero)
+        #expect(tap.health.stats.matches == 1)
+    }
+
+    @Test @MainActor func mouseChordAndKeyboardModifiersAreRequiredTogether() throws {
+        let actions = MappedActions()
+        var menu = MouseRule.controlMiddleMenu()
+        menu.chord = 3
+        let back = MouseRule(button: 3, action: .back)
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [menu, back]))
+        let tap = InputRouter(deliver: { actions.record($0) }, onRadial: { _ in }, replay: { _ in Issue.record("Unexpected replay") })
+        defer { tap.detach() }
+        tap.configure(config, profile: config.resolve(""))
+        let down = try event(.otherMouseDown, 2), up = try event(.otherMouseUp, 2)
+        let side = try event(.otherMouseDown, 3), sideUp = try event(.otherMouseUp, 3)
+        down.flags = .maskControl
+        #expect(!tap.route(.otherMouseDown, down))
+        _ = tap.route(.otherMouseUp, up)
+        #expect(tap.route(.otherMouseDown, side))
+        down.flags = []
+        #expect(!tap.route(.otherMouseDown, down))
+        _ = tap.route(.otherMouseUp, up)
+        down.flags = .maskControl
+        #expect(tap.route(.otherMouseDown, down))
+        #expect(tap.health.stats.matches == 1)
+        #expect(tap.route(.otherMouseUp, up))
+        #expect(tap.route(.otherMouseUp, sideUp))
+        #expect(actions.rules.isEmpty)
+        #expect(tap.route(.otherMouseDown, side))
+        #expect(tap.route(.otherMouseUp, sideUp))
+        #expect(actions.rules == [back])
+    }
+
+    @Test @MainActor func controlMenuEscapeAndProfileChangeCancelWithoutCommit() async throws {
+        var cancelled = 0, committed = 0
+        let tap = InputRouter(onRadial: { event in
+            if case .cancel = event { cancelled += 1 }
+            if case .release = event { committed += 1 }
+        }, replay: { _ in Issue.record("Unexpected replay") })
+        defer { tap.detach() }
+        var config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.controlMiddleMenu()]))
+        tap.configure(config, profile: config.resolve(""))
+        for useEscape in [true, false] {
+            tap.vendor(2, down: true, point: .zero, flags: .maskControl)
+            tap.vendor(2, down: false, point: .zero, flags: .maskControl)
+            if useEscape {
+                let esc = try event(.keyDown, 0)
+                esc.setIntegerValueField(.keyboardEventKeycode, value: 53)
+                #expect(tap.keyDown(esc))
+                #expect(tap.keyUp(esc))
+            } else {
+                config.enabled = false
+                tap.configure(config, profile: config.resolve(""))
+            }
+            tap.modifiersChanged([], at: CGPoint(x: 70, y: 35))
+        }
+        for _ in 0..<40 where cancelled < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(cancelled >= 2 && committed == 0)
+    }
+}
+
+extension MouseIntegrationTests {
+    @Test func sideSpecificModifiersMatchExactlyAndLegacyBindingsMatchBoth() {
+        for group in ModifierBits.groups {
+            let left = group.generic | group.left
+            let right = group.generic | group.right
+            #expect(ModifierBits.matches(left, left))
+            #expect(ModifierBits.matches(right, right))
+            #expect(!ModifierBits.matches(left, right))
+            #expect(!ModifierBits.matches(right, left))
+            #expect(!ModifierBits.matches(left, group.mask))
+            #expect(ModifierBits.matches(group.generic, left))
+            #expect(ModifierBits.matches(group.generic, right))
+            #expect(ModifierBits.matches(group.mask, group.mask))
+            #expect(!ModifierBits.overlaps(left, right))
+            #expect(ModifierBits.overlaps(group.generic, right))
+            #expect(ModifierBits.describe(raw: left).hasPrefix("左"))
+            #expect(ModifierBits.describe(raw: right).hasPrefix("右"))
+            let a = CaptureShortcut(keyCode: 12, modifiers: CGEventFlags(rawValue: left))
+            let b = CaptureShortcut(keyCode: 12, modifiers: CGEventFlags(rawValue: right))
+            #expect(!a.overlaps(b))
+            #expect(a.overlaps(CaptureShortcut(keyCode: 12, modifiers: CGEventFlags(rawValue: group.generic))))
+        }
+        let rightCommand = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | ModifierBits.rightCommand)
+        #expect(AppSettings.isReservedSystemCombo(keyCode: 12, modifiers: rightCommand))
+    }
+
+    @Test @MainActor func sideSpecificMouseAndKeyRulesChooseDifferentActions() throws {
+        let l = MouseRule.controlMiddleMenu(side: ModifierBits.leftControl)
+        let r = MouseRule.controlMiddleMenu(side: ModifierBits.rightControl)
+        #expect(!l.overlaps(r))
+        #expect(r.overlaps(.controlMiddleMenu()))
+        let leftKey = MouseRule(modifiers: l.modifiers, trigger: .key, source: 11, action: .back)
+        let rightKey = MouseRule(modifiers: r.modifiers, trigger: .key, source: 11, action: .forward)
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [l, leftKey, rightKey]))
+        let actions = MappedActions()
+        let tap = InputRouter(deliver: { actions.record($0) }, onRadial: { _ in }, replay: { _ in Issue.record("unexpected replay") })
+        tap.configure(config, profile: config.resolve(""))
+        defer { tap.detach() }
+        let down = try event(.otherMouseDown, 2)
+        let up = try event(.otherMouseUp, 2)
+        for rule in [r,l] {
+            tap.modifiersChanged(CGEventFlags(rawValue: rule.modifiers), at: .zero)
+            down.flags = .maskControl // HID has omitted the side. Use the tracked modifier state.
+            let accept = tap.route(.otherMouseDown, down)
+            #expect(accept == (rule == l))
+            _ = tap.route(.otherMouseUp, up)
+            let key = try event(.keyDown, 0)
+            key.setIntegerValueField(.keyboardEventKeycode, value: 11)
+            key.flags = CGEventFlags(rawValue: rule.modifiers)
+            #expect(tap.keyDown(key))
+            #expect(tap.keyUp(key))
+        }
+        #expect(actions.rules == [rightKey, leftKey])
+        #expect(tap.health.stats.matches == 3)
+    }
+
+    @Test @MainActor func radialSingleKeyConsumesOnlyItsOwnPairAndIgnoresRepeats() async throws {
+        var updates = [String]()
+        let tap = InputRouter(onRadial: { event in
+            switch event {
+            case .keyboardShow: updates.append("open")
+            case .keyboardRelease: updates.append("commit")
+            case .cancel: updates.append("cancel")
+            default: break
+            }
+        })
+        defer { tap.detach() }
+        let original = RadialKeyTrigger(modifiersRaw: 0, keyCode: 0)
+        let trigger = try JSONDecoder().decode(RadialKeyTrigger.self, from: JSONEncoder().encode(original))
+        #expect(!trigger.isNone && trigger.keyCode == 0)
+        tap.setKeyboardTrigger(trigger)
+        let key = try event(.keyDown, 0)
+        key.setIntegerValueField(.keyboardEventKeycode, value: 0)
+        #expect(!tap.routeKeyboardMenu(.keyDown, key, allowStart: false))
+        #expect(tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        key.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        #expect(tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        #expect(tap.routeKeyboardMenu(.keyUp, key, allowStart: true))
+        #expect(!tap.routeKeyboardMenu(.keyUp, key, allowStart: true))
+        key.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+        #expect(tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        tap.setKeyboardTrigger(.none)
+        #expect(tap.routeKeyboardMenu(.keyUp, key, allowStart: false))
+        #expect(!tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        for _ in 0..<40 where updates.count < 4 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(updates == ["open", "commit", "open", "cancel"])
+    }
+
+    @Test @MainActor func radialFunctionKeyAndModifierReleaseEdges() async throws {
+        var updates = [String]()
+        let tap = InputRouter(onRadial: { event in
+            switch event {
+            case .keyboardShow: updates.append("open")
+            case .keyboardRelease: updates.append("release")
+            case .cancel: updates.append("cancel")
+            default: break
+            }
+        })
+        defer { tap.detach() }
+        let command = CGEventFlags.maskCommand.rawValue | ModifierBits.rightCommand
+        let shift = CGEventFlags.maskShift.rawValue | ModifierBits.leftShift
+        tap.setKeyboardTrigger(RadialKeyTrigger(modifiersRaw: command))
+        let flags = try event(.flagsChanged, 0)
+        func change(_ bits: UInt64) {
+            flags.flags = CGEventFlags(rawValue: bits)
+            _ = tap.routeKeyboardMenu(.flagsChanged, flags, allowStart: true)
+        }
+        change(command)
+        change(command | shift)
+        let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 111, keyDown: true))
+        key.flags = flags.flags
+        #expect(!tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        change(command)
+        change(0)
+        tap.setKeyboardTrigger(RadialKeyTrigger(modifiersRaw: 0, keyCode: 111))
+        key.flags = .maskSecondaryFn
+        #expect(tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        let up = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 111, keyDown: false))
+        #expect(tap.routeKeyboardMenu(.keyUp, up, allowStart: true))
+        await withCheckedContinuation { end in DispatchQueue.main.async { end.resume() } }
+        #expect(updates == ["open", "cancel", "open", "release"])
+    }
+
+    @Test @MainActor func legacyRightCommandAndRightControlKeyChord() async throws {
+        let legacy = try JSONDecoder().decode(RadialKeyTrigger.self, from: Data(#"{"modifiersRaw":1048592}"#.utf8))
+        #expect(legacy.keyCode == nil && legacy.displayString == "右⌘")
+        var opens = 0, releases = 0
+        let tap = InputRouter(onRadial: { event in
+            if case .keyboardShow = event { opens += 1 }
+            if case .keyboardRelease = event { releases += 1 }
+        })
+        defer { tap.detach() }
+        tap.setKeyboardTrigger(legacy)
+        let flags = try event(.flagsChanged, 0)
+        for bits in [CGEventFlags.maskCommand.rawValue | ModifierBits.leftCommand, 0, legacy.modifiersRaw, 0] {
+            flags.flags = CGEventFlags(rawValue: bits)
+            #expect(!tap.routeKeyboardMenu(.flagsChanged, flags, allowStart: true))
+        }
+        let right = MouseRule.controlMiddleMenu(side: ModifierBits.rightControl)
+        tap.setKeyboardTrigger(RadialKeyTrigger(modifiersRaw: right.modifiers, keyCode: 11))
+        let key = try event(.keyDown, 0)
+        key.setIntegerValueField(.keyboardEventKeycode, value: 11)
+        key.flags = CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | ModifierBits.leftControl)
+        #expect(!tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        key.flags = CGEventFlags(rawValue: right.modifiers)
+        #expect(tap.routeKeyboardMenu(.keyDown, key, allowStart: true))
+        #expect(!tap.routeKeyboardMenu(.flagsChanged, flags, allowStart: true))
+        #expect(tap.routeKeyboardMenu(.keyUp, key, allowStart: true))
+        for _ in 0..<40 where releases < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(opens == 2 && releases == 2)
     }
 }

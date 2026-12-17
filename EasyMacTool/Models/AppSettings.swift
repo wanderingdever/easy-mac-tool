@@ -99,7 +99,7 @@ final class AppSettings: ObservableObject {
     @Published var windowLayoutEnabled: Bool = false { didSet { debouncePersist() } }
     /// 键盘径向菜单开关。仅在迁移旧配置时决定是否创建中键映射。
     @Published var windowLayoutRadialEnabled: Bool = true { didSet { debouncePersist() } }
-    /// 径向菜单的修饰键长按触发（区分左右）。modifiersRaw==0 表示未启用键盘触发。
+    /// 允许直接按住一个键，也支持区分左右的修饰键。
     @Published var windowLayoutRadialKeyTrigger: RadialKeyTrigger = .none { didSet { debouncePersist() } }
     /// 每个布局动作的自定义快捷键。
     @Published var windowLayoutShortcuts: [LayoutShortcut] = WindowLayoutAction.defaultShortcuts { didSet { debouncePersist() } }
@@ -146,7 +146,12 @@ final class AppSettings: ObservableObject {
         excludingLayoutAction: WindowLayoutAction? = nil,
         excludingCaptureAction: CaptureHotkeyAction? = nil
     ) -> String? {
-        Self.globalShortcutConflictDescription(
+        if windowLayoutEnabled && windowLayoutRadialEnabled,
+           windowLayoutRadialKeyTrigger.keyCode == keyCode,
+           ModifierBits.overlaps(windowLayoutRadialKeyTrigger.modifiersRaw, modifiers.rawValue) {
+            return "已被键盘径向菜单使用"
+        }
+        return Self.globalShortcutConflictDescription(
             keyCode: keyCode,
             modifiers: modifiers,
             switcherShortcuts: shortcuts,
@@ -176,11 +181,11 @@ final class AppSettings: ObservableObject {
             return "系统保留快捷键，不可使用"
         }
         if let existing = switcherShortcuts.first(where: {
-            $0.id != excludingWindowShortcutID && !$0.isUnset && $0.keyCombo == combo
+            $0.id != excludingWindowShortcutID && !$0.isUnset && $0.keyCombo.overlaps(combo)
         }) {
             return "已被窗口切换快捷键「\(existing.name)」使用"
         }
-        if let clipboardShortcut, !clipboardShortcut.isUnset, clipboardShortcut.keyCombo == combo {
+        if let clipboardShortcut, !clipboardShortcut.isUnset, clipboardShortcut.keyCombo.overlaps(combo) {
             return "已被剪切板快捷键使用"
         }
         if let message = Self.layoutShortcutConflictDescription(
@@ -192,7 +197,7 @@ final class AppSettings: ObservableObject {
             return message
         }
         if let capture, let action = CaptureHotkeyAction.allCases.first(where: {
-            $0 != excludingCaptureAction && capture.shortcut(for: $0) == combo
+            $0 != excludingCaptureAction && capture.shortcut(for: $0).overlaps(combo)
         }) {
             return "已被\(action.displayName)快捷键使用"
         }
@@ -208,7 +213,7 @@ final class AppSettings: ObservableObject {
             return message
         }
         return EditorHotkeyAction.allCases.first {
-            $0 != action && captureSettings.shortcut(for: $0) == combo
+            $0 != action && captureSettings.shortcut(for: $0).overlaps(combo)
         }.map { "已被编辑器「\($0.displayName)」快捷键使用" }
     }
 
@@ -220,7 +225,7 @@ final class AppSettings: ObservableObject {
     ) -> String? {
         let combo = CaptureShortcut(keyCode: keyCode, modifiers: modifiers)
         return shortcuts.first {
-            $0.action != excludingAction && !$0.isUnset && $0.keyCombo == combo
+            $0.action != excludingAction && !$0.isUnset && $0.keyCombo.overlaps(combo)
         }.map { "已被窗口布局「\($0.action.displayName)」使用" }
     }
 
@@ -242,7 +247,7 @@ final class AppSettings: ObservableObject {
     /// 判断给定组合是否为系统保留快捷键。HotkeyManager.matchShortcut 也用
     /// 此做防御性排除：即使旧版本设置中已存留了保留组合，也不匹配不吞键。
     nonisolated static func isReservedSystemCombo(keyCode: CGKeyCode, modifiers: CGEventFlags) -> Bool {
-        reservedSystemCombos.contains { $0.keyCode == keyCode && $0.modifiers == modifiers }
+        reservedSystemCombos.contains { $0.keyCode == keyCode && $0.modifiers.matchesShortcut(modifiers) }
     }
 
     /// Which screen the switcher panel appears on.

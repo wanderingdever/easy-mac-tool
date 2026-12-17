@@ -342,11 +342,7 @@ nonisolated enum KeyComboFormatter {
 
     static func format(keyCode: CGKeyCode, modifiers: CGEventFlags) -> String {
         guard keyCode != unboundKeyCode else { return "未设置" }
-        var s = ""
-        if modifiers.contains(.maskControl) { s += "⌃" }
-        if modifiers.contains(.maskAlternate) { s += "⌥" }
-        if modifiers.contains(.maskShift) { s += "⇧" }
-        if modifiers.contains(.maskCommand) { s += "⌘" }
+        var s = ModifierBits.describe(raw: modifiers.rawValue)
         s += label(for: keyCode)
         return s
     }

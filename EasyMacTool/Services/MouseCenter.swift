@@ -158,8 +158,8 @@ final class MouseCenter: ObservableObject {
         message = "已恢复上一份配置。"
     }
 
-    func radialOpened(button: Int) {
-        lastMouseAction = "\(button) 号键 · 长按 → 径向菜单"
+    func radialOpened(_ rule: MouseRule) {
+        lastMouseAction = "\(rule.label) → 径向菜单"
     }
 
     func perform(_ rule: MouseRule, at point: CGPoint) {

@@ -164,6 +164,7 @@ final class HotkeyManager {
 
     nonisolated let input = InputRouter()
     private nonisolated(unsafe) var extendedMask = false
+    private nonisolated(unsafe) var keyboardMenu = RadialKeyTrigger.none
 
     func setInputEnabled(_ enabled: Bool) {
         let changed = lifecycleLock.withLock {
@@ -223,7 +224,7 @@ final class HotkeyManager {
     nonisolated static let syntheticMarker: Int64 = 0x4541_5354
 
     /// Restrict to the modifier bits we care about (drop non-modifier flags).
-    nonisolated private static let modifierMask: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate]
+    nonisolated private static let modifierMask = CGEventFlags(rawValue: ModifierBits.deviceMask)
     nonisolated private static let speculativeSessionTimeoutNanoseconds: UInt64 = 2_000_000_000
 
     /// Set by `AppCoordinator`. Invoked from the main thread (via handle).
@@ -341,6 +342,16 @@ final class HotkeyManager {
                                 combos: settings.shortcuts.filter { !$0.isUnset }.map { ($0.keyCode, $0.modifiers) })
         Self.routeMirror.setLayout(enabled: settings.windowLayoutEnabled,
                               combos: settings.windowLayoutShortcuts.filter { !$0.isUnset }.map { ($0.keyCode, $0.modifiers, $0.action) })
+        let nextMenu: RadialKeyTrigger = settings.windowLayoutEnabled && settings.windowLayoutRadialEnabled
+            ? settings.windowLayoutRadialKeyTrigger : .none
+        lifecycleLock.withLock {
+            if keyboardMenu != nextMenu {
+                keyboardMenu = nextMenu
+                if let loop = tapRunLoop {
+                    Self.enqueueOnTap(loop) { [input] in input.setKeyboardTrigger(nextMenu) }
+                }
+            }
+        }
         let missing = AccessibilityChecker.missingPermissions
         let recordingActive = RecordingController.shared.isActive
         let screenRecordingAllowed = !missing.contains(.screenRecording)
@@ -366,6 +377,8 @@ final class HotkeyManager {
             settings.$windowSwitcherEnabled.map { _ in () }.eraseToAnyPublisher(),
             settings.$shortcuts.map { _ in () }.eraseToAnyPublisher(),
             settings.$windowLayoutEnabled.map { _ in () }.eraseToAnyPublisher(),
+            settings.$windowLayoutRadialEnabled.map { _ in () }.eraseToAnyPublisher(),
+            settings.$windowLayoutRadialKeyTrigger.map { _ in () }.eraseToAnyPublisher(),
             settings.$windowLayoutShortcuts.map { _ in () }.eraseToAnyPublisher(),
             settings.$captureSettings.map { _ in () }.eraseToAnyPublisher(),
         ])
@@ -449,10 +462,14 @@ final class HotkeyManager {
 
             var mask: CGEventMask =
                 (1 << CGEventType.keyDown.rawValue) |
+                (1 << CGEventType.keyUp.rawValue) |
                 (1 << CGEventType.flagsChanged.rawValue)
-            let extended = lifecycleLock.withLock { extendedMask }
+            let extended = lifecycleLock.withLock {
+                input.setKeyboardTrigger(keyboardMenu)
+                return extendedMask
+            }
             if extended {
-                let extra: [CGEventType] = [.keyUp, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                let extra: [CGEventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
                                             .leftMouseDragged, .rightMouseDragged, .scrollWheel, .mouseMoved,
                                             .otherMouseDown, .otherMouseUp, .otherMouseDragged]
                 for kind in extra { mask |= 1 << kind.rawValue }
@@ -479,7 +496,7 @@ final class HotkeyManager {
             } else {
                 if extended { input.attach() }
                 CFRunLoopRun()
-                if extended { input.detach() }
+                input.detach()
             }
 
             CGEvent.tapEnable(tap: port, enable: false)
@@ -525,6 +542,11 @@ final class HotkeyManager {
         if event.getIntegerValueField(.eventSourceUserData) == 0x6361_7063_0001 {
             return Unmanaged.passUnretained(event) // AutoScroller
         }
+        if type == .keyUp || type == .keyDown || type == .flagsChanged {
+            let allowed = !Self.routeMirror.isRecording && !Self.routeMirror.sessionActive &&
+                Self.routeMirror.layoutPermissionReady
+            if input.routeKeyboardMenu(type, event, allowStart: allowed) { return nil }
+        }
         if type == .keyUp { return input.keyUp(event) ? nil : Unmanaged.passUnretained(event) }
         if type != .keyDown && type != .flagsChanged && !Self.routeMirror.isRecording {
             if input.route(type, event) { return nil }
@@ -535,6 +557,7 @@ final class HotkeyManager {
             return Unmanaged.passUnretained(event)
         }
 
+        if type == .flagsChanged { input.modifiersChanged(event.flags, at: event.location) }
         let sessionActive = Self.routeMirror.sessionActive
         switch type {
         case .keyDown:
@@ -556,7 +579,7 @@ final class HotkeyManager {
                 let isConfiguredShortcut = Self.routeMirror.switcherEnabled
                     && Self.routeMirror.switcherPermissionsReady
                     && Self.routeMirror.switcherCombos.contains {
-                        $0.keyCode == payload.keyCode && $0.mods == modifiers
+                        $0.keyCode == payload.keyCode && $0.mods.matchesShortcut(modifiers)
                     }
                 let hardModifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate]
                 let shouldConsume = isNavigation || isCloseOrMinimize || isConfiguredShortcut
@@ -570,12 +593,12 @@ final class HotkeyManager {
             // 会话未开：只有命中配置快捷键才值得派发主线程（纯数学匹配）。
             let keyCode = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
             let mods = event.flags.intersection(Self.modifierMask)
-            let clipMatch = Self.routeMirror.clipboardCombo.map { $0.keyCode == keyCode && $0.mods == mods } == true
+            let clipMatch = Self.routeMirror.clipboardCombo.map { $0.keyCode == keyCode && $0.mods.matchesShortcut(mods) } == true
             let switcherMatch = Self.routeMirror.switcherEnabled
-                && Self.routeMirror.switcherCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
+                && Self.routeMirror.switcherCombos.contains { $0.keyCode == keyCode && $0.mods.matchesShortcut(mods) }
             let layoutMatch = Self.routeMirror.layoutEnabled
-                && Self.routeMirror.layoutCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
-            let captureMatch = Self.routeMirror.captureCombos.contains { $0.keyCode == keyCode && $0.mods == mods }
+                && Self.routeMirror.layoutCombos.contains { $0.keyCode == keyCode && $0.mods.matchesShortcut(mods) }
+            let captureMatch = Self.routeMirror.captureCombos.contains { $0.keyCode == keyCode && $0.mods.matchesShortcut(mods) }
             let permittedSwitcherMatch = switcherMatch && Self.routeMirror.switcherPermissionsReady
             let permittedLayoutMatch = layoutMatch && Self.routeMirror.layoutPermissionReady
             if clipMatch || permittedSwitcherMatch || permittedLayoutMatch || captureMatch {
@@ -639,7 +662,7 @@ final class HotkeyManager {
         // “需要的修饰键不再被按住”即等于“释放”——无需跨事件跟踪 oldFlags。
         if let shortcut = activeShortcut {
             let required = shortcut.modifiers
-                .intersection([.maskCommand, .maskControl, .maskAlternate])
+                .intersection(CGEventFlags(rawValue: ModifierBits.nonShiftMask))
             if !required.isEmpty {
                 let stillHeld = flags.intersection(required) == required
                 if !stillHeld {
@@ -666,7 +689,7 @@ final class HotkeyManager {
         if settings?.clipboardCapturingEnabled == true,
            let cs = settings?.clipboardShortcut,
            !cs.isUnset,
-           cs.keyCode == keyCode && cs.modifiers == modifiers {
+           cs.keyCode == keyCode && cs.modifiers.matchesShortcut(modifiers) {
             if isAutorepeat { return }
             onEvent?(.clipboard)
             return
@@ -692,7 +715,7 @@ final class HotkeyManager {
                 let combo = capture.routableShortcut(for: $0,
                                                      screenRecordingAllowed: screenRecordingAllowed,
                                                      recordingActive: recordingActive)
-                return combo?.keyCode == keyCode && combo?.modifiers == modifiers
+                return combo?.keyCode == keyCode && combo?.modifiers.matchesShortcut(modifiers) == true
             }) {
                 if isAutorepeat { return }
                 onEvent?(.capture(action))
@@ -761,7 +784,7 @@ final class HotkeyManager {
         if AppSettings.isReservedSystemCombo(keyCode: keyCode, modifiers: modifiers) {
             return nil
         }
-        return shortcuts.first { !$0.isUnset && $0.keyCode == keyCode && $0.modifiers == modifiers }
+        return shortcuts.first { !$0.isUnset && $0.keyCode == keyCode && $0.modifiers.matchesShortcut(modifiers) }
     }
 
     /// Returns the window-layout action whose shortcut matches the event, or nil.
@@ -770,7 +793,7 @@ final class HotkeyManager {
         if AppSettings.isReservedSystemCombo(keyCode: keyCode, modifiers: modifiers) {
             return nil
         }
-        return shortcuts.first { !$0.isUnset && $0.keyCode == keyCode && $0.modifiers == modifiers }?.action
+        return shortcuts.first { !$0.isUnset && $0.keyCode == keyCode && $0.modifiers.matchesShortcut(modifiers) }?.action
     }
 
     // MARK: - Editor panel shortcuts（读 captureSettings，设置页改键即时生效）

@@ -49,17 +49,13 @@ nonisolated struct CaptureShortcut: Codable, Equatable {
         KeyComboFormatter.format(keyCode: keyCode, modifiers: modifiers)
     }
 
-    /// 编辑器内快捷键匹配：NSEvent 的修饰键转换成 CGEventFlags 四位后
-    /// 与本组合精确比对。未设置的快捷键恒不匹配。
     func matches(_ event: NSEvent) -> Bool {
-        guard !isUnset, CGKeyCode(event.keyCode) == keyCode else { return false }
-        let ns = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        var cg: CGEventFlags = []
-        if ns.contains(.command) { cg.insert(.maskCommand) }
-        if ns.contains(.option)  { cg.insert(.maskAlternate) }
-        if ns.contains(.shift)   { cg.insert(.maskShift) }
-        if ns.contains(.control) { cg.insert(.maskControl) }
-        return cg == modifiers
+        !isUnset && event.keyCode == keyCode &&
+            ModifierBits.matches(modifiersRaw, UInt64(event.modifierFlags.rawValue))
+    }
+
+    func overlaps(_ other: CaptureShortcut) -> Bool {
+        !isUnset && !other.isUnset && keyCode == other.keyCode && ModifierBits.overlaps(modifiersRaw, other.modifiersRaw)
     }
 }
 
@@ -355,7 +351,7 @@ struct CaptureSettings: Codable, Equatable {
         for action in CaptureHotkeyAction.allCases {
             let shortcut = shortcut(for: action)
             guard !shortcut.isUnset else { continue }
-            if shortcut.keyCode == keyCode && shortcut.modifiers == modifiers {
+            if shortcut.keyCode == keyCode && shortcut.modifiers.matchesShortcut(modifiers) {
                 return action
             }
         }

@@ -1,10 +1,10 @@
 import AppKit
 import Combine
 import SwiftUI
-import os
 
-/// Both triggers use the same AppKit coordinates, dead zone and sector mapping.
+/// Use the same coordinates for pointer events and intercepted drags.
 struct RadialSelection {
+    nonisolated static let deadZone: CGFloat = 20
     let center: CGPoint
     let drag: RadialDrag?
     private(set) var didMove = false
@@ -24,42 +24,23 @@ struct RadialSelection {
         let point = location ?? drag?.location.map { Self.appKitPoint($0) } ?? NSEvent.mouseLocation
         let dx = point.x - center.x
         let dy = point.y - center.y
-        guard hypot(dx, dy) >= 20 else { return .fullScreen }
+        guard hypot(dx, dy) >= Self.deadZone else { return .fullScreen }
         didMove = true
         return RadialSector.sector(forAngleDegrees: atan2(dy, dx) * 180 / .pi).action
     }
 }
 
-/// Drives the Loop-style radial window-layout interaction. The menu can be
-/// summoned by either:
-///   - holding the configured mouse button (default: middle button), or
-///   - holding a configured modifier-hold shortcut (e.g. right Command).
-/// While held, moving the mouse picks a sector (or the center for full screen);
-/// releasing applies the layout.
-///
-/// The event tap owns mouse gestures. AppKit only observes the modifier shortcut.
+/// Keyboard and mouse sessions share the same panel, selection and commit path.
 @MainActor
 final class RadialLayoutController: ObservableObject {
     static let shared = RadialLayoutController()
-    nonisolated private static let logger = Logger(subsystem: "com.easymactool", category: "RadialLayout")
-
     /// Whether the radial overlay is currently on screen.
     @Published private(set) var isActive = false
     /// The currently highlighted layout action (nil = nothing selected).
     @Published private(set) var activeAction: WindowLayoutAction? = nil
-    @Published private(set) var monitorsInstalled = false
-
-    private enum Trigger {
-        case mouse
-        case keyboard
-    }
-
     private var movementTimer: Timer?
     private var mousePending = false
     private let panelSize = CGSize(width: 150, height: 150)
-    private var keyTrigger: RadialKeyTrigger = .none
-    private var monitors: [Any] = []
-    private var activeTrigger: Trigger?
     private var selection = RadialSelection(center: .zero)
     /// 呼出时鼠标所在屏幕；径向布局作用到此屏幕（与菜单同屏）。
     private var activeScreen: NSScreen?
@@ -68,24 +49,6 @@ final class RadialLayoutController: ObservableObject {
     private var hostingView: NSHostingView<RadialOverlayView>?
 
     private init() {}
-
-    /// Installs the monitors for the current trigger configuration.
-    func start(keyTrigger: RadialKeyTrigger, reinstall: Bool = false) {
-        guard reinstall || !monitorsInstalled || self.keyTrigger != keyTrigger else { return }
-        stop()
-        self.keyTrigger = keyTrigger
-        installMonitors()
-    }
-
-    /// Keyboard configuration changes must not tear down a mapped mouse hold.
-    func stop() {
-        if activeTrigger == .keyboard { tearDown() }
-        for monitor in monitors {
-            NSEvent.removeMonitor(monitor)
-        }
-        monitors = []
-        monitorsInstalled = false
-    }
 
     /// Called by AppCoordinator before a discrete layout shortcut fires, so a
     /// held radial session doesn't also apply a stale sector on release.
@@ -96,46 +59,26 @@ final class RadialLayoutController: ObservableObject {
 
     func receive(_ update: RadialInput) {
         switch update {
+        case .keyboardShow:
+            arm(drag: nil)
+        case .keyboardRelease:
+            guard isActive else { return }
+            handleMouseMove()
+            commit()
         case .began:
             mousePending = true
-        case .show(let button, let drag):
+        case .show(_, let drag):
             guard mousePending else { return }
-            arm(.mouse, drag: drag)
-            if activeTrigger == .mouse { MouseCenter.shared.radialOpened(button: button) }
+            arm(drag: drag)
+            if isActive { MouseCenter.shared.radialOpened(drag.rule) }
         case .release(let location):
             mousePending = false
-            guard activeTrigger == .mouse else { return }
+            guard isActive else { return }
             handleMouseMove(to: RadialSelection.appKitPoint(location))
             commit()
         case .click, .cancel:
             mousePending = false
-            if activeTrigger == .mouse { tearDown() }
-        }
-    }
-
-    private func installMonitors() {
-        guard !keyTrigger.isNone else { monitorsInstalled = true; return }
-        let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            MainActor.assumeIsolated { self?.handle(event) }
-        }
-        let local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.handle(event)
-            return event
-        }
-        monitors = [global, local].compactMap { $0 }
-        monitorsInstalled = monitors.count == 2
-    }
-
-    private func handle(_ event: NSEvent) {
-        let held = UInt64(event.modifierFlags.rawValue) & ModifierBits.deviceMask
-        let target = keyTrigger.modifiersRaw
-        if activeTrigger == .keyboard {
-            if held & target != target {
-                handleMouseMove()
-                commit()
-            }
-        } else if !mousePending, target != 0, held == target {
-            arm(.keyboard)
+            if isActive { tearDown() }
         }
     }
 
@@ -147,13 +90,11 @@ final class RadialLayoutController: ObservableObject {
 
     /// Opens the radial menu in a small panel centered on the current mouse
     /// position, clamped to screen bounds.
-    private func arm(_ trigger: Trigger, drag: RadialDrag? = nil) {
-        guard activeTrigger == nil, !HotkeyManager.shared.isRecording else { return }
+    private func arm(drag: RadialDrag?) {
+        guard !isActive, !HotkeyManager.shared.isRecording else { return }
         guard AccessibilityChecker.isTrusted else {
-            if trigger == .mouse {
-                AccessibilityChecker.request([.accessibility])
-                ToastWindow.show(message: "径向窗口布局需要辅助功能权限", duration: 3)
-            }
+            AccessibilityChecker.request([.accessibility])
+            ToastWindow.show(message: "径向窗口布局需要辅助功能权限", duration: 3)
             return
         }
         selection = RadialSelection(center: NSEvent.mouseLocation, drag: drag)
@@ -161,8 +102,6 @@ final class RadialLayoutController: ObservableObject {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(location) })
             ?? nearestScreen(to: location)
             ?? NSScreen.main else { return }
-        if trigger == .keyboard { HotkeyManager.shared.input.setKeyboardRadialActive(true) }
-        activeTrigger = trigger
         activeAction = .fullScreen
         activeScreen = screen
         // 以鼠标为几何中心，夹紧在屏幕内
@@ -253,8 +192,6 @@ final class RadialLayoutController: ObservableObject {
         movementTimer?.invalidate()
         movementTimer = nil
         selection = RadialSelection(center: .zero)
-        if activeTrigger == .keyboard { HotkeyManager.shared.input.setKeyboardRadialActive(false) }
-        activeTrigger = nil
         activeScreen = nil
         isActive = false
         activeAction = nil

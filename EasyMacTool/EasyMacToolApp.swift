@@ -177,10 +177,9 @@ final class AppCoordinator {
         HotkeyManager.shared.start()
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { _ in
                 HotkeyManager.shared.restart()
                 MouseCenter.shared.wake()
-                self?.syncRadialController(reinstall: true)
             }
             .store(in: &cancellables)
         if settings.trackpadSwipeEnabled {
@@ -211,27 +210,14 @@ final class AppCoordinator {
                 SystemMonitor.shared.setInterval(seconds: interval)
             }
             .store(in: &cancellables)
-        // 窗口布局：总开关 + 径向开关/触发键联动 RadialLayoutController，
-        // 布局快捷键由 HotkeyManager 的 RouteMirror 同步（见其 bindSettings）。
-        syncRadialController()
+        // 布局快捷键由 HotkeyManager 同步。
         syncSnapController()
         settings.$windowLayoutEnabled
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.syncRadialController()
                 self?.syncSnapController()
             }
-            .store(in: &cancellables)
-        settings.$windowLayoutRadialEnabled
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.syncRadialController() }
-            .store(in: &cancellables)
-        settings.$windowLayoutRadialKeyTrigger
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.syncRadialController() }
             .store(in: &cancellables)
         settings.$windowSnapEnabled
             .dropFirst()
@@ -288,10 +274,6 @@ final class AppCoordinator {
                     // 权限恢复后重建全局监听：ad-hoc 签名或启动早期缺权限时
                     // 监听安装会被系统拒绝，不重建则中键径向/贴边吸附永久失效。
                     self.syncSnapController()
-                }
-                if self.settings.windowLayoutEnabled && self.settings.windowLayoutRadialEnabled,
-                   self.untrustedTickCount > 0 || !RadialLayoutController.shared.monitorsInstalled {
-                    self.syncRadialController(reinstall: self.untrustedTickCount > 0)
                 }
                 if self.untrustedRepromptThreshold != Self.untrustedRepromptThresholdInitial {
                     Self.logger.info("[AppCoordinator] Accessibility permission restored — reset reprompt threshold")
@@ -520,16 +502,6 @@ final class AppCoordinator {
             }
         } else if let shortcut = settings.shortcuts.first {
             handle(.open(shortcut))
-        }
-    }
-
-    /// Only the keyboard trigger belongs to window-layout preferences.
-    private func syncRadialController(reinstall: Bool = false) {
-        let enabled = settings.windowLayoutEnabled && settings.windowLayoutRadialEnabled
-        if enabled {
-            RadialLayoutController.shared.start(keyTrigger: settings.windowLayoutRadialKeyTrigger, reinstall: reinstall)
-        } else {
-            RadialLayoutController.shared.stop()
         }
     }
 

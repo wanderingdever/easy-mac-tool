@@ -38,9 +38,6 @@ struct InteractionRegressionTests {
         #expect(!tap.route(.otherMouseDown, down))
         enableRadial(tap)
         defer { tap.detach() }
-        tap.setKeyboardRadialActive(true)
-        #expect(!tap.route(.otherMouseDown, down))
-        tap.setKeyboardRadialActive(false)
         #expect(tap.route(.otherMouseDown, down))
         let interceptedClick = tap.route(.otherMouseUp, up)
         #expect(interceptedClick)

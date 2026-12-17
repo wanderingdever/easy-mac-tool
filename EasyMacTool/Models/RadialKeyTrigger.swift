@@ -1,68 +1,82 @@
 import CoreGraphics
 import Foundation
 
-/// A modifier-hold trigger for summoning the radial layout menu. It stores the
-/// set of modifiers (including left/right device bits) that the user holds —
-/// no key required — matching Loop's "hold Right Control" interaction.
-struct RadialKeyTrigger: Codable, Hashable {
-    /// Full modifier bit mask, including device-independent left/right bits
-    /// (e.g. left command 0x8, right command 0x10).
+/// Older settings contain only modifiersRaw. An optional key also supports
+/// bare keys, including A (key code zero), without changing those bindings.
+nonisolated struct RadialKeyTrigger: Codable, Hashable, Sendable {
     var modifiersRaw: UInt64
+    var keyCode: CGKeyCode?
 
-    var modifiers: CGEventFlags {
-        get { CGEventFlags(rawValue: modifiersRaw) }
-        set { modifiersRaw = newValue.rawValue }
-    }
-
-    /// True when no trigger is configured.
-    var isNone: Bool { modifiersRaw == 0 }
-
-    /// A human-readable label such as "右⌘" or "⌃⌥".
+    var isNone: Bool { keyCode == nil && modifiersRaw == 0 }
     var displayString: String {
-        ModifierBits.describe(raw: modifiersRaw)
+        if let keyCode { return KeyComboFormatter.format(keyCode: keyCode, modifiers: CGEventFlags(rawValue: modifiersRaw)) }
+        return isNone ? "未设置" : ModifierBits.describe(raw: modifiersRaw)
     }
-
     static let none = RadialKeyTrigger(modifiersRaw: 0)
 }
 
-/// Bit-level helpers for modifier flags, including the left/right device bits.
-/// `NSEvent.ModifierFlags` and `CGEventFlags` share the same bit values for the
-/// generic and left/right modifiers, so a single mask works for both.
-enum ModifierBits {
-    // Generic modifier bits.
-    static let shift: UInt64 = 0x20000
-    static let control: UInt64 = 0x40000
-    static let alternate: UInt64 = 0x80000
-    static let command: UInt64 = 0x100000
-    // Left/right device bits.
-    static let leftControl: UInt64 = 0x1
-    static let leftShift: UInt64 = 0x2
-    static let leftCommand: UInt64 = 0x8
-    static let rightControl: UInt64 = 0x2000
-    static let leftAlternate: UInt64 = 0x20
-    static let rightAlternate: UInt64 = 0x40
-    static let rightCommand: UInt64 = 0x10
-    static let rightShift: UInt64 = 0x4
+/// Device flags from IOKit's ev_keymap.h, shared by NSEvent and CGEvent.
+/// A generic flag without device bits is an existing either-side binding.
+nonisolated enum ModifierBits {
+    struct Group: Sendable {
+        let name: String
+        let symbol: String
+        let generic: UInt64
+        let left: UInt64
+        let right: UInt64
+        var both: UInt64 { left | right }
+        var mask: UInt64 { generic | both }
+        var choices: [(String, UInt64)] {
+            [("不限左右", generic), ("左", generic | left), ("右", generic | right), ("左右同时", mask)]
+        }
+    }
+    static let leftControl: UInt64 = 0x1, rightControl: UInt64 = 0x2000
+    static let leftShift: UInt64 = 0x2, rightShift: UInt64 = 0x4
+    static let leftCommand: UInt64 = 0x8, rightCommand: UInt64 = 0x10
+    static let leftAlternate: UInt64 = 0x20, rightAlternate: UInt64 = 0x40
+    static let groups = [
+        Group(name: "Control", symbol: "⌃", generic: CGEventFlags.maskControl.rawValue, left: leftControl, right: rightControl),
+        Group(name: "Option", symbol: "⌥", generic: CGEventFlags.maskAlternate.rawValue, left: leftAlternate, right: rightAlternate),
+        Group(name: "Shift", symbol: "⇧", generic: CGEventFlags.maskShift.rawValue, left: leftShift, right: rightShift),
+        Group(name: "Command", symbol: "⌘", generic: CGEventFlags.maskCommand.rawValue, left: leftCommand, right: rightCommand)
+    ]
+    static let genericMask = groups.reduce(UInt64(0)) { $0 | $1.generic }
+    static let deviceMask = groups.reduce(UInt64(0)) { $0 | $1.mask }
+    static let fn = CGEventFlags.maskSecondaryFn.rawValue
+    static let nonShiftMask = groups.filter { $0.generic != CGEventFlags.maskShift.rawValue }.reduce(UInt64(0)) { $0 | $1.mask }
 
-    /// Union of all generic + left/right modifier bits. Used to extract only the
-    /// modifier state from a raw flags value.
-    static let deviceMask: UInt64 =
-        shift | control | alternate | command
-        | leftControl | leftShift | leftCommand
-        | rightControl | rightCommand | rightShift
-        | leftAlternate | rightAlternate
+    static func matches(_ required: UInt64, _ actual: UInt64, includeFn: Bool = false) -> Bool {
+        let mask = genericMask | (includeFn ? fn : 0)
+        guard (required ^ actual) & mask == 0 else { return false }
+        if required & (deviceMask & ~genericMask) == 0 { return true }
+        return groups.allSatisfy { group in
+            required & group.both == 0 || (required ^ actual) & group.both == 0
+        }
+    }
 
-    /// Renders a raw modifier mask as a compact label, distinguishing left/right.
-    static func describe(raw: UInt64) -> String {
-        var s = ""
-        if raw & rightControl != 0 { s += "右⌃" }
-        if raw & leftControl != 0 { s += "⌃" }
-        if raw & rightAlternate != 0 { s += "右⌥" }
-        if raw & leftAlternate != 0 { s += "⌥" }
-        if raw & rightShift != 0 { s += "右⇧" }
-        if raw & leftShift != 0 { s += "⇧" }
-        if raw & rightCommand != 0 { s += "右⌘" }
-        if raw & leftCommand != 0 { s += "⌘" }
-        return s.isEmpty ? "未设置" : s
+    /// Used for conflict checks. A generic Control overlaps either specific
+    /// Control, but a left-only and a right-only shortcut can coexist.
+    static func overlaps(_ a: UInt64, _ b: UInt64) -> Bool {
+        guard (a ^ b) & (genericMask | fn) == 0 else { return false }
+        return groups.allSatisfy { group in
+            a & group.both == 0 || b & group.both == 0 || (a ^ b) & group.both == 0
+        }
+    }
+
+    static func describe(raw: UInt64, full: Bool = false) -> String {
+        var labels = [String]()
+        for group in groups where raw & group.mask != 0 {
+            let side = raw & group.both
+            let prefix = side == group.left ? "左" : side == group.right ? "右" : side == group.both ? "左右" : ""
+            labels.append(prefix + (full ? group.name : group.symbol))
+        }
+        if raw & fn != 0 { labels.append("fn") }
+        return labels.joined(separator: full ? " + " : "")
+    }
+}
+
+nonisolated extension CGEventFlags {
+    func matchesShortcut(_ flags: CGEventFlags) -> Bool {
+        ModifierBits.matches(rawValue, flags.rawValue)
     }
 }

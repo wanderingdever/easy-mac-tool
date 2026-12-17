@@ -7,7 +7,7 @@ nonisolated enum MouseTrigger: String, Codable, CaseIterable, Sendable {
 }
 
 nonisolated struct MouseRule: Identifiable, Codable, Equatable, Sendable {
-    static let mask: CGEventFlags = [.maskCommand,.maskShift,.maskAlternate,.maskControl,.maskSecondaryFn]
+    static let mask = CGEventFlags(rawValue: ModifierBits.deviceMask | ModifierBits.fn)
     var id = UUID()
     var button = 3
     var chord: Int?
@@ -23,7 +23,11 @@ nonisolated struct MouseRule: Identifiable, Codable, Equatable, Sendable {
     var enabled = true
     var bidirectional = false
     var radialDelayMS: Int?
-    var radialDelay: Int { min(1500, max(100, radialDelayMS ?? 180)) }
+    var radialDelay: Int { trigger == .click ? 0 : min(1500, max(100, radialDelayMS ?? 180)) }
+
+    static func controlMiddleMenu(side: UInt64 = 0) -> Self {
+        MouseRule(button: 2, modifiers: CGEventFlags.maskControl.rawValue | side, trigger: .click, action: .radialMenu)
+    }
 
     static func radialMenu() -> Self {
         MouseRule(button: 2, trigger: .hold, action: .radialMenu)
@@ -45,28 +49,29 @@ nonisolated struct MouseRule: Identifiable, Codable, Equatable, Sendable {
 
     var isPan: Bool { action == .pan || action == .twoFingerScroll }
     func overlaps(_ other: Self) -> Bool {
-        guard modifiers == other.modifiers else { return false }
+        guard ModifierBits.overlaps(modifiers, other.modifiers) else { return false }
         if trigger == .key || other.trigger == .key {
             return trigger == other.trigger && source == other.source
         }
         guard button == other.button && chord == other.chord else { return false }
         if isPan || other.isPan { return true }
-        // The menu owns movement until release. An independent click can
-        // still replace the normal short press.
+        // Only a delayed menu leaves room for a separate short click.
         if action == .radialMenu || other.action == .radialMenu {
-            return trigger != .click && other.trigger != .click
+            let (menu, peer) = action == .radialMenu ? (self, other) : (other, self)
+            return !(menu.trigger == .hold && peer.trigger == .click && peer.action != .radialMenu)
         }
         return trigger == other.trigger
     }
     var valid: Bool {
+        if let chord, chord == button || !(0...31).contains(chord) { return false }
         if action == .radialMenu {
-            return trigger == .hold && (1...31).contains(button) && chord != button
+            return (trigger == .click || trigger == .hold) && (1...31).contains(button)
         }
         if action == .launch && app.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         if action == .shortcut && key > 127 { return false }
         if trigger == .key { return source <= 127 && !isPan }
         if isPan && trigger != .click { return false }
-        if chord == button || !(0...31).contains(button) { return false }
+        if !(0...31).contains(button) { return false }
         if button == 0 && chord == nil && ![.wheelUp,.wheelDown].contains(trigger) { return false }
         return true
     }
