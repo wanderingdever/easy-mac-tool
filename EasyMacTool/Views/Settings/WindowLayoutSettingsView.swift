@@ -53,8 +53,8 @@ struct WindowLayoutSettingsView: View {
             SettingsSectionHeader(title: "键盘径向菜单", systemImage: "circle.grid.cross")
             SettingsCard(spacing: 10) {
                 SettingsToggleRow(
-                    title: "按住修饰键呼出径向菜单",
-                    description: "移动指针选择布局，松开按键应用。鼠标长按请在「鼠标与键盘 → 自定义映射」中设置。",
+                    title: "启用键盘触发",
+                    description: "按住录制的键，移动指针选择布局，松开确认。鼠标组合在「鼠标与键盘」中设置。",
                     isOn: $settings.windowLayoutRadialEnabled
                 )
                 SettingsRowDivider()
@@ -67,7 +67,7 @@ struct WindowLayoutSettingsView: View {
                                            isGlobalRecording: $globalRecording)
                     Spacer(minLength: 0)
                 }
-                caption("中心为全屏，四周为上下左右半屏与四角。纯点击（不移动鼠标）不会触发布局。")
+                caption("可录制单个按键、组合键或左右修饰键。单键会在所有应用中占用，建议选用不常用的功能键。")
             }
         }
     }
@@ -171,9 +171,7 @@ struct WindowLayoutSettingsView: View {
 
 }
 
-/// Records a modifier-hold trigger (with left/right awareness) for summoning
-/// the radial menu. Click to arm, hold the desired modifier(s), then release;
-/// the held modifier set is captured.
+/// Record a single key, a shortcut or a modifier-only chord.
 private struct KeyTriggerRecorderView: View {
     @Binding var trigger: RadialKeyTrigger
     @Binding var isGlobalRecording: Bool
@@ -181,12 +179,14 @@ private struct KeyTriggerRecorderView: View {
     @State private var isRecording = false
     @State private var monitor: Any?
     @State private var currentMods: UInt64 = 0
+    @State private var rejection: String?
     @State private var recordingTimeout: Timer?
 
     var body: some View {
         HStack(spacing: 6) {
             recorderButton
             Button {
+                rejection = nil
                 trigger = .none
             } label: {
                 Image(systemName: "arrow.counterclockwise")
@@ -195,6 +195,7 @@ private struct KeyTriggerRecorderView: View {
             .help("恢复默认键盘触发")
             .accessibilityLabel("恢复默认键盘触发")
             .disabled(isGlobalRecording || trigger.isNone)
+            if let rejection { Text(rejection).font(.caption).foregroundStyle(.orange) }
         }
     }
 
@@ -206,7 +207,7 @@ private struct KeyTriggerRecorderView: View {
                 startRecording()
             }
         } label: {
-            Text(isRecording ? "按住修饰键…" : trigger.displayString)
+            Text(isRecording ? "按下任意键…" : trigger.displayString)
                 .scaledSystemFont(DesignTokens.SettingsTypography.kbd, design: .monospaced)
                 .tracking(0.6)
                 .foregroundStyle(isRecording ? DesignTokens.Aurora.tint : DesignTokens.Colors.foreground)
@@ -230,7 +231,7 @@ private struct KeyTriggerRecorderView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("录制径向菜单触发键")
         .accessibilityValue(isRecording ? "正在录制" : trigger.displayString)
-        .accessibilityHint(isRecording ? "按住修饰键后松开以确认" : "按下后开始录制修饰键")
+        .accessibilityHint(isRecording ? "按下键位或按住修饰键后松开以确认" : "按下后录制键位，Esc 取消")
         .onDisappear { stopRecording() }
     }
 
@@ -241,14 +242,37 @@ private struct KeyTriggerRecorderView: View {
         isGlobalRecording = true
         currentMods = 0
         HotkeyManager.shared.beginRecording()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { event in
+        rejection = nil
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
             let held = UInt64(event.modifierFlags.rawValue) & ModifierBits.deviceMask
+            if event.type == .keyDown {
+                defer { stopRecording() }
+                guard event.keyCode != 53 else { return nil }
+                let settings = AppSettings.shared
+                let flags = CGEventFlags(rawValue: held)
+                if let reason = AppSettings.globalShortcutConflictDescription(
+                    keyCode: event.keyCode, modifiers: flags, switcherShortcuts: settings.shortcuts,
+                    clipboardShortcut: settings.clipboardShortcut, layoutShortcuts: settings.windowLayoutShortcuts,
+                    excludingWindowShortcutID: nil, capture: settings.captureSettings) {
+                    rejection = reason
+                    return nil
+                }
+                let key = MouseRule(modifiers: held, trigger: .key, source: event.keyCode)
+                let config = MouseCenter.shared.config
+                if ([config.global] + config.exceptions).contains(where: { profile in
+                    profile.resolvedRules.contains { $0.overlaps(key) }
+                }) {
+                    rejection = "已被键盘映射使用"
+                    return nil
+                }
+                trigger = RadialKeyTrigger(modifiersRaw: held, keyCode: event.keyCode)
+                return nil
+            }
             if held != 0 {
-                currentMods = held
+                // Keep the largest chord when keys are released one by one.
+                if held.nonzeroBitCount >= currentMods.nonzeroBitCount { currentMods = held }
             } else if currentMods != 0 {
-                // All modifiers released: confirm the captured set.
-                trigger.modifiersRaw = currentMods
-                currentMods = 0
+                trigger = RadialKeyTrigger(modifiersRaw: currentMods)
                 stopRecording()
             }
             return event

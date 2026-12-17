@@ -200,12 +200,7 @@ struct KeyRecorderView: View {
                 NSSound.beep()
                 return nil
             }
-            // Convert NSEvent.ModifierFlags → CGEventFlags.
-            var cgFlags: CGEventFlags = []
-            if nsFlags.contains(.command) { cgFlags.insert(.maskCommand) }
-            if nsFlags.contains(.option)  { cgFlags.insert(.maskAlternate) }
-            if nsFlags.contains(.shift)  { cgFlags.insert(.maskShift) }
-            if nsFlags.contains(.control) { cgFlags.insert(.maskControl) }
+            let cgFlags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue) & ModifierBits.deviceMask)
             applyShortcut(CaptureShortcut(keyCode: keyCode, modifiers: cgFlags))
             return nil
         }

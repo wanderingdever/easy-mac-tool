@@ -30,21 +30,29 @@ private struct InputValueStyle: LabeledContentStyle {
     }
 }
 
-private extension MouseRule {
-    static func buttonName(_ number: Int) -> String {
-        let names = ["左键", "右键", "中键", "后退侧键", "前进侧键", "拇指键"]
-        return names.indices.contains(number) ? "\(names[number]) (\(number))" : "\(number) 号键"
+extension MouseRule {
+    static func buttonName(_ number: Int, devices: [MouseHardware] = []) -> String {
+        let names = ["左键", "右键", "中键 · 滚轮下压", "后退侧键", "前进侧键", "拇指键"]
+        if names.indices.contains(number) { return "\(names[number]) (\(number))" }
+        let assignments = devices.compactMap { device -> String? in
+            guard let cid = device.assignments.first(where: { $0.value == number })?.key else { return nil }
+            return "\(device.name) · \(String(format: "CID %04X", cid))"
+        }
+        let name = "扩展键 \(number)"
+        return assignments.isEmpty ? name : name + " · " + assignments.joined(separator: "、")
     }
 
     var label: String {
-        let prefix = (modifiers & CGEventFlags.maskSecondaryFn.rawValue != 0 ? "fn " : "") +
-            KeyComboFormatter.format(keyCode: 48, modifiers: CGEventFlags(rawValue: modifiers)).dropLast()
         if trigger == .key { return KeyComboFormatter.format(keyCode: source, modifiers: CGEventFlags(rawValue: modifiers)) }
-        let other = chord.map { "\(Self.buttonName($0)) + " } ?? ""
-        return "\(prefix)\(other)\(Self.buttonName(button)) · \(trigger.rawValue)"
+        var inputs = [String]()
+        if modifiers != 0 { inputs.append(ModifierBits.describe(raw: modifiers, full: true)) }
+        if let chord { inputs.append(Self.buttonName(chord)) }
+        inputs.append(Self.buttonName(button))
+        let method = action == .radialMenu && trigger == .click ? "按下即呼出" : trigger.rawValue
+        return inputs.joined(separator: " + ") + " · " + method
     }
     var targetTitle: String {
-        if action == .radialMenu { return "径向菜单 · \(radialDelay) ms" }
+        if action == .radialMenu && trigger == .hold { return "径向菜单 · \(radialDelay) ms" }
         if switchesApplications { return "切换应用（系统 ⌘Tab）" }
         if action == .shortcut { return KeyComboFormatter.format(keyCode: key, modifiers: CGEventFlags(rawValue: flags)) }
         if action == .launch { return app }
@@ -180,21 +188,27 @@ struct MouseSettingsView: View {
                 Button(keyboard ? "添加键盘映射" : "添加按键或手势", systemImage: "plus") {
                     editing = keyboard ? MouseRule(trigger: .key, source: UInt16.max, action: .shortcut) : MouseRule()
                 }
-                if !keyboard && !rules.contains(where: { $0.overlaps(.radialMenu()) }) {
-                    Button("长按中键呼出径向菜单", systemImage: "circle.grid.cross") {
-                        editing = .radialMenu()
-                    }
+                if !keyboard {
+                    Menu("径向菜单", systemImage: "circle.grid.cross") {
+                        ForEach([ModifierBits.leftControl, ModifierBits.rightControl, 0], id: \.self) { side in
+                            let preset = MouseRule.controlMiddleMenu(side: side)
+                            Button(preset.label) { editing = preset }
+                                .disabled(rules.contains { $0.overlaps(preset) })
+                        }
+                        Button("中键 · 长按呼出") { editing = .radialMenu() }
+                            .disabled(rules.contains { $0.overlaps(.radialMenu()) })
+                    }.fixedSize()
                 }
                 Spacer()
                 if !keyboard, center.config.enabled, let b = center.stats.lastButton {
-                    Text("最近按下 · \(MouseRule.buttonName(b))").font(.caption).foregroundStyle(.secondary)
+                    Text("最近按下 · \(MouseRule.buttonName(b, devices: manager.devices))").font(.caption).foregroundStyle(.secondary)
                 }
             }
             if keyboard {
                 Text("按物理键码匹配。双向替换仅适用于两个无修饰键的普通按键。已有全局快捷键优先。")
                     .font(.caption).foregroundStyle(.secondary)
             } else if rules.contains(where: { $0.enabled && $0.action == .radialMenu }) {
-                Text("按住呼出菜单，移动选择布局后松开。短按保留单击功能。呼出延迟可在映射中单独设置。")
+                Text("移动选择布局，松开应用。长按模式保留短按功能，按下即呼出模式无需等待。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -203,7 +217,7 @@ struct MouseSettingsView: View {
     private func mappingRow(_ rule: MouseRule) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
-                Text(rule.label).fontWeight(.medium)
+                Text(rule.label).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
                 Image(systemName: "arrow.right").foregroundStyle(DesignTokens.Aurora.tint).accessibilityHidden(true)
                 Text(rule.targetTitle).foregroundStyle(.secondary).lineLimit(2).help(rule.targetTitle)
             }.opacity(rule.enabled ? 1 : 0.45)
@@ -304,7 +318,9 @@ struct MouseSettingsView: View {
     }
 }
 
-private struct MouseRuleEditor: View {
+struct MouseRuleEditor: View {
+    @ObservedObject private var manager = DeviceManager.shared
+    @State private var showExtended = false
     @State var rule: MouseRule
     let keyboard: Bool
     let existing: [MouseRule]
@@ -313,8 +329,9 @@ private struct MouseRuleEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     private var conflict: String? {
-        if rule.action == .radialMenu && (rule.trigger != .hold || rule.button == 0) {
-            return "径向菜单需要长按触发，请选择左键以外的按键。"
+        if rule.chord == rule.button { return "组合鼠标键不能与主按键相同。" }
+        if rule.action == .radialMenu && rule.button == 0 {
+            return "请选择左键以外的鼠标按键呼出径向菜单。"
         }
         if !rule.valid { return "请检查按键、触发方式和动作。左键单独使用时只允许按住滚动。" }
         if keyboard, let reason = AppSettings.shared.shortcutConflictMessage(keyCode: rule.source, modifiers: CGEventFlags(rawValue: rule.modifiers)) { return reason }
@@ -331,7 +348,7 @@ private struct MouseRuleEditor: View {
     }
 
     var body: some View {
-        VStack {
+        VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
                     InputSettingsSection(title: "触发条件", icon: "cursorarrow.click") {
@@ -339,26 +356,7 @@ private struct MouseRuleEditor: View {
                         if keyboard {
                             LabeledContent("按下") { recorder(true) }
                         } else {
-                            Picker("鼠标按键", selection: $rule.button) {
-                                ForEach(0...31, id: \.self) { i in Text(MouseRule.buttonName(i)).tag(i) }
-                            }
-                            Picker("触发方式", selection: $rule.trigger) {
-                                ForEach(MouseTrigger.allCases.filter { $0 != .key },id:\.self) { Text($0.rawValue) }
-                            }
-                            Picker("同时按住", selection: $rule.chord) {
-                                Text("不需要其他按键").tag(nil as Int?)
-                                ForEach(0...31,id:\.self) { i in Text(MouseRule.buttonName(i)).tag(Optional(i)) }
-                            }
-                            HStack {
-                                Text("修饰键")
-                                Spacer()
-                                ForEach(["⌃","⌥","⇧","⌘","fn"],id:\.self) { label in
-                                    let bit = modifier(label)
-                                    Toggle(label, isOn: Binding(get: { rule.modifiers & bit != 0 }, set: {
-                                        if $0 { rule.modifiers |= bit } else { rule.modifiers &= ~bit }
-                                    })).toggleStyle(.button)
-                                }
-                            }
+                            mouseConditions
                         }
                     }
                     InputSettingsSection(title: "执行动作", icon: "bolt") {
@@ -367,19 +365,23 @@ private struct MouseRuleEditor: View {
                         }
                         .onChange(of: rule.action) { _, action in
                             if action == .radialMenu {
-                                rule.trigger = .hold
+                                if rule.trigger != .hold { rule.trigger = .click }
                                 rule.repeating = false
                                 rule.focus = false
                             }
                         }
                         if rule.action == .radialMenu {
-                            LabeledContent("呼出延迟") {
-                                Stepper("\(rule.radialDelay) ms", value: Binding(
-                                    get: { rule.radialDelay }, set: { rule.radialDelayMS = $0 }
-                                ), in: 100...1500, step: 10)
+                            if rule.trigger == .hold {
+                                LabeledContent("呼出延迟") {
+                                    Stepper("\(rule.radialDelay) ms", value: Binding(
+                                        get: { rule.radialDelay }, set: { rule.radialDelayMS = $0 }
+                                    ), in: 100...1500, step: 10)
+                                }
                             }
-                            Text("按住并移动选择布局，松开应用。未移动直接松开会关闭菜单。")
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(rule.trigger == .click && rule.modifiers != 0
+                                ? "先按住修饰键，再按鼠标键立即呼出。可拖动后松开鼠标确认，也可点一下鼠标、移动选择后松开修饰键确认。"
+                                : "移动选择布局后松开鼠标键。未移动直接松开会关闭菜单。")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         if rule.action == .shortcut || rule.action == .switcher {
                             if !rule.switchesApplications {
@@ -410,12 +412,59 @@ private struct MouseRuleEditor: View {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("保存") { save(rule); dismiss() }.keyboardShortcut(.defaultAction).disabled(conflict != nil || recording)
-            }.padding()
-        }.frame(width: 500, height: 530)
+            }.padding().background(DesignTokens.Aurora.pageBackground)
+        }.frame(width: 560, height: 610)
     }
 
-    private func modifier(_ name: String) -> UInt64 {
-        let map: [String:CGEventFlags] = ["⌃":.maskControl,"⌥":.maskAlternate,"⇧":.maskShift,"⌘":.maskCommand,"fn":.maskSecondaryFn]
-        return map[name]?.rawValue ?? 0
+    private var visibleButtons: [Int] {
+        let assigned = Set(manager.devices.flatMap { $0.assignments.values })
+        return (0...31).filter { $0 <= 5 || showExtended || assigned.contains($0) || $0 == rule.button || $0 == rule.chord }
+    }
+
+    @ViewBuilder private var mouseConditions: some View {
+        Picker("鼠标按键", selection: $rule.button) {
+            ForEach(visibleButtons, id: \.self) { i in
+                Text(MouseRule.buttonName(i, devices: manager.devices)).tag(i)
+            }
+        }
+        Picker("触发方式", selection: $rule.trigger) {
+            if rule.action == .radialMenu {
+                Text("按下即呼出").tag(MouseTrigger.click)
+                Text("长按呼出").tag(MouseTrigger.hold)
+            } else {
+                ForEach(MouseTrigger.allCases.filter { $0 != .key }, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+        }
+        Picker("先按住的鼠标键", selection: $rule.chord) {
+            Text("无").tag(nil as Int?)
+            ForEach(visibleButtons, id: \.self) { i in
+                Text(MouseRule.buttonName(i, devices: manager.devices)).tag(Optional(i)).disabled(i == rule.button)
+            }
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            Text("键盘修饰键")
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 6) {
+                ForEach(ModifierBits.groups, id: \.generic) { group in
+                    Picker("\(group.symbol) \(group.name)", selection: Binding(
+                        get: { rule.modifiers & group.mask },
+                        set: { rule.modifiers = (rule.modifiers & ~group.mask) | $0 }
+                    )) {
+                        Text("无").tag(UInt64(0))
+                        ForEach(group.choices, id: \.1) { label, bits in
+                            Text(label).tag(bits)
+                        }
+                    }
+                }
+                Toggle("fn", isOn: Binding(get: { rule.modifiers & ModifierBits.fn != 0 }, set: {
+                    if $0 { rule.modifiers |= ModifierBits.fn } else { rule.modifiers &= ~ModifierBits.fn }
+                })).toggleStyle(.checkbox)
+            }
+            Text("先按住选中的鼠标键和修饰键，再按主按键。多选时需同时按住。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        DisclosureGroup("扩展键 6–31", isExpanded: $showExtended) {
+            Text("这些编号用于额外鼠标键或自定义分配。展开后可在上方选择。罗技设备可在「设备 → 可编程按键」分配，具体按键因设备而异。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
