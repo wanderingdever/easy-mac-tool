@@ -247,7 +247,7 @@ final class ToolbarSettingsPane: NSView {
         button.translatesAutoresizingMaskIntoConstraints = false
         button.setContentHuggingPriority(.required, for: .horizontal)
         if prominent {
-            button.bezelColor = NSColor.controlAccentColor
+            button.bezelColor = WarmPalette.accent
         }
     }
 }

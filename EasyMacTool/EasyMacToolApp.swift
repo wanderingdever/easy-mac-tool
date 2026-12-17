@@ -28,6 +28,8 @@ struct EasyMacToolApp: App {
                 .environmentObject(settings)
                 .frame(minWidth: 760, minHeight: 520)
         }
+        .defaultSize(width: 1120, height: 760)
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") {

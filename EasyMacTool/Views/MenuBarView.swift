@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// 菜单栏下拉弹窗（Aurora v2 改版）。
-///
-/// 结构：可选监控面板（开启系统监控时显示）→ 渐变发丝分隔线 → 底部并排的
-/// 「设置」「退出」纯图标按钮。
 struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -23,15 +19,18 @@ struct MenuBarView: View {
                                    unit: TemperatureUnit(rawValue: settings.temperatureUnit) ?? .celsius)
                     .padding(.top, 8)
             }
-            gradientDivider
-                .padding(.vertical, 6)
+            if settings.systemMonitorEnabled || missingPermissionCount > 0 {
+                SettingsRowDivider().padding(.vertical, 8)
+            }
             HStack(spacing: 8) {
                 IconButton(icon: "gearshape", label: "设置", action: openSettings)
                 IconButton(icon: "power", label: "退出", action: { NSApp.terminate(nil) })
             }
         }
-        .padding(8)
-        .frame(width: settings.systemMonitorEnabled ? 300 : 200)
+        .padding(12)
+        .frame(width: settings.systemMonitorEnabled ? 320 : 216)
+        .foregroundStyle(DesignTokens.Colors.foreground)
+        .background(DesignTokens.Aurora.cardSurface)
         .animation(reduceMotion ? nil : DesignTokens.Aurora.standard,
                    value: settings.systemMonitorEnabled)
         .onAppear {
@@ -60,12 +59,12 @@ struct MenuBarView: View {
                         .foregroundStyle(.primary)
                     Text("点此授权，否则部分功能不可用")
                         .scaledSystemFont(11, relativeTo: .caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -84,22 +83,6 @@ struct MenuBarView: View {
         missingPermissionCount = AccessibilityChecker.missingPermissions.count
     }
 
-    // MARK: - 渐变发丝分隔线
-
-    /// 渐变发丝分隔线：品牌渐变白中心向两端渐隐，替代生硬的 Divider。
-    private var gradientDivider: some View {
-        DesignTokens.Aurora.brandHorizontal
-            .opacity(0.35)
-            .frame(height: 1)
-            .mask(
-                LinearGradient(
-                    colors: [.clear, .black, .black, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-            )
-            .padding(.horizontal, 10)
-    }
 
     /// 直接调用 openWindow 打开设置窗口，不再发送 .openSettings 通知——
     /// 通知会被 BlackEMenuBarIcon 接收再次调 openWindow，形成递归。
@@ -119,7 +102,6 @@ struct MenuBarView: View {
     }
 }
 
-/// 纯图标按钮：圆角方块 + 品牌渐变字形，hover 反白填充。用于设置/退出。
 private struct IconButton: View {
     let icon: String
     let label: String
@@ -129,31 +111,18 @@ private struct IconButton: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isHovered
-                          ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
-                          : AnyShapeStyle(DesignTokens.Aurora.brandGradient.opacity(0.14)))
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(isHovered
-                                     ? AnyShapeStyle(.white)
-                                     : AnyShapeStyle(DesignTokens.Aurora.brandGradient))
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 34)
+            Label(label, systemImage: icon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(isHovered ? DesignTokens.Aurora.tint : DesignTokens.Colors.foreground)
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(isHovered ? DesignTokens.Aurora.selected : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(label)
-        .accessibilityLabel(label)
-        .shadow(color: isHovered ? DesignTokens.Aurora.brandGlow : .clear,
-                radius: 6, y: 2)
         .auroraHover($isHovered)
     }
 }
 
-/// 菜单栏下拉中的系统监控面板：上层三张放大卡片（CPU 温度、CPU 占用、内存占用），
-/// 下层为其余可用参数（GPU、网络、磁盘、功耗、风扇）。数值随快照每 tick 刷新。
 private struct SystemMonitorPanel: View {
     @ObservedObject var monitor: SystemMonitor
     let unit: TemperatureUnit
@@ -161,27 +130,19 @@ private struct SystemMonitorPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                MetricCard(icon: metricIcon("thermometer.medium"),
-                           label: "CPU 温度",
-                           value: temperatureText(monitor.snapshot.cpuTemperature))
-                MetricCard(icon: metricIcon("cpu"),
-                           label: "CPU 占用",
-                           value: usageText(monitor.snapshot.cpuUsage))
-                MetricCard(icon: metricIcon("memorychip"),
-                           label: "内存占用",
-                           value: memoryText)
-            }
-
+            MonitorSummary(snapshot: monitor.snapshot)
+            valueRow(icon: "thermometer.medium", label: "CPU 温度", value: temperatureText(monitor.snapshot.cpuTemperature))
+            valueRow(icon: "memorychip", label: "内存", value: memoryText)
+            SettingsRowDivider()
             // 活动应用内存（超出高度可滚动）
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Image(systemName: "memorychip")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                        .foregroundStyle(DesignTokens.Aurora.tint)
                     Text("活动应用内存")
                         .scaledSystemFont(10, weight: .semibold, relativeTo: .caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -205,12 +166,6 @@ private struct SystemMonitorPanel: View {
                     valueRow(icon: "rectangle.connected.to.line.below",
                              label: "GPU",
                              value: gpuCombinedText)
-                }
-                if let down = monitor.snapshot.netDownBytesPerSec,
-                   let up = monitor.snapshot.netUpBytesPerSec {
-                    valueRow(icon: "network",
-                             label: "网络",
-                             value: "↓\(MetricFormat.bytesPerSecCompact(down)) ↑\(MetricFormat.bytesPerSecCompact(up))")
                 }
                 if let disk = primaryDisk(from: monitor.snapshot.disk) {
                     valueRow(icon: "internaldrive",
@@ -250,11 +205,11 @@ private struct SystemMonitorPanel: View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                .foregroundStyle(DesignTokens.Aurora.tint)
                 .frame(width: 16)
             Text(label)
                 .scaledSystemFont(11, weight: .medium, relativeTo: .caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
             Spacer(minLength: 0)
             Text(value)
                 .scaledSystemFont(11, weight: .semibold, design: .monospaced,
@@ -272,13 +227,6 @@ private struct SystemMonitorPanel: View {
     private func usageText(_ value: Double?) -> String {
         guard let value else { return "--" }
         return MetricFormat.percent(value)
-    }
-
-    /// 单个指标图标：品牌渐变、统一尺寸。
-    private func metricIcon(_ name: String) -> some View {
-        Image(systemName: name)
-            .font(.system(size: 26, weight: .semibold))
-            .foregroundStyle(DesignTokens.Aurora.brandGradient)
     }
 
     private var gpuCombinedText: String {
@@ -305,41 +253,44 @@ private struct SystemMonitorPanel: View {
     }
 }
 
-/// 上层放大卡片：徽章内放大图标 + 小数值纵向排布（不重叠），徽章下方为标签。
-private struct MetricCard<Icon: View>: View {
-    let icon: Icon
-    let label: String
-    let value: String
+/// All three trends are backed by the monitor's existing bounded history.
+struct MonitorSummary: View {
+    let snapshot: SystemSnapshot
 
     var body: some View {
-        VStack(spacing: 5) {
-            VStack(spacing: 4) {
-                icon
-                Text(value)
-                    .scaledSystemFont(11, weight: .semibold, design: .rounded,
-                                      relativeTo: .caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.5)
-                    .padding(.horizontal, 3)
+        VStack(spacing: 12) {
+            metric("cpu", "CPU", snapshot.cpuUsage.map(MetricFormat.percent) ?? "—", snapshot.cpuHistory)
+            let used = Double(snapshot.memoryUsed ?? 0)
+            let total = Double(snapshot.memoryTotal ?? 0)
+            metric("memorychip", "内存", total > 0 ? MetricFormat.percent(used / total) : "—", snapshot.memoryHistory)
+            if let down = snapshot.netDownBytesPerSec, let up = snapshot.netUpBytesPerSec {
+                metric("network", "网络", "↓ \(MetricFormat.bytesPerSecCompact(down))\n↑ \(MetricFormat.bytesPerSecCompact(up))",
+                       snapshot.netDownHistory)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 54)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(DesignTokens.Aurora.brandGradient.opacity(0.10))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(DesignTokens.Aurora.cardBorder, lineWidth: 1)
-                    )
-            )
-            Text(label)
-                .scaledSystemFont(9, weight: .medium, relativeTo: .caption2)
-                .foregroundStyle(.secondary)
+        }.padding(.bottom, 4)
+    }
+
+    private func metric(_ icon: String, _ name: String, _ value: String, _ history: [Double]) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).frame(width: 18)
+            Text(name).fontWeight(.medium)
+            Spacer(minLength: 0)
+            Text(value).font(.system(size: name == "网络" ? 11 : 16, weight: .semibold))
+                .monospacedDigit().multilineTextAlignment(.trailing).fixedSize()
+            Canvas { context, size in
+                let values = history.suffix(36)
+                guard values.count > 1 else { return }
+                let peak = max(values.max() ?? 0, 0.0001)
+                var path = Path()
+                for (i, y) in values.enumerated() {
+                    let pt = CGPoint(x: CGFloat(i) * size.width / CGFloat(values.count - 1),
+                                     y: 2 + (1 - max(0, y) / peak) * (size.height - 4))
+                    if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+                }
+                context.stroke(path, with: .color(DesignTokens.Aurora.accent), lineWidth: 1.6)
+            }
+            .frame(width: 76, height: 26).accessibilityHidden(true)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 10)
     }
 }
 
@@ -360,7 +311,7 @@ private struct ActiveAppRow: View {
             } else {
                 Image(systemName: "app")
                     .frame(width: 16, height: 16)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
             Text(app.name)
                 .scaledSystemFont(11, weight: .medium, relativeTo: .caption)
@@ -372,14 +323,14 @@ private struct ActiveAppRow: View {
                 .scaledSystemFont(11, weight: .semibold, design: .monospaced,
                                   relativeTo: .caption)
                 .monospacedDigit()
-                .foregroundStyle(isHovered ? .primary : .secondary)
+                .foregroundStyle(isHovered ? DesignTokens.Colors.foreground : DesignTokens.Aurora.muted)
             if isHovered {
                 Button {
                     onRequestTermination()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                        .foregroundStyle(DesignTokens.Aurora.tint)
                 }
                 .buttonStyle(.plain)
                 .help("关闭将直接退出应用，请注意保存数据")
@@ -390,7 +341,7 @@ private struct ActiveAppRow: View {
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(isHovered
-                      ? AnyShapeStyle(DesignTokens.Aurora.brandGradient.opacity(0.10))
+                      ? AnyShapeStyle(DesignTokens.Aurora.accent.opacity(0.10))
                       : AnyShapeStyle(.clear))
         )
         .auroraHover($isHovered)

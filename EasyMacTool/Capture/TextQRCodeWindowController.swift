@@ -37,7 +37,7 @@ final class TextQRCodeWindowController: NSWindowController, NSWindowDelegate {
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 4)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
-        panel.backgroundColor = .windowBackgroundColor
+        panel.backgroundColor = WarmPalette.page
 
         super.init(window: panel)
         panel.delegate = self
@@ -112,7 +112,7 @@ final class TextQRCodeWindowController: NSWindowController, NSWindowDelegate {
 
         let originalTitle = NSTextField(labelWithString: L10n.historyPreviewOriginalText)
         originalTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        originalTitle.textColor = .labelColor
+        originalTitle.textColor = WarmPalette.ink
         stack.addArrangedSubview(originalTitle)
 
         let textScrollView = AdaptiveQRCodeScrollView()
@@ -134,7 +134,7 @@ final class TextQRCodeWindowController: NSWindowController, NSWindowDelegate {
         textView.isRichText = false
         textView.drawsBackground = false
         textView.font = NSFont.systemFont(ofSize: 13)
-        textView.textColor = .labelColor
+        textView.textColor = WarmPalette.ink
         textView.textContainerInset = NSSize(width: 10, height: 10)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
@@ -155,7 +155,7 @@ final class TextQRCodeWindowController: NSWindowController, NSWindowDelegate {
 
         let qrTitle = NSTextField(labelWithString: L10n.historyPreviewQRCodeTitle)
         qrTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        qrTitle.textColor = .labelColor
+        qrTitle.textColor = WarmPalette.ink
         stack.addArrangedSubview(qrTitle)
 
         let imageContainer = NSView()

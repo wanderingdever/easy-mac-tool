@@ -63,7 +63,7 @@ final class ImageMergeCanvasView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.windowBackgroundColor.setFill()
+        WarmPalette.page.setFill()
         bounds.fill()
 
         guard let document else { return }
@@ -760,7 +760,7 @@ final class ImageMergeCanvasView: NSView {
 
             switch guide.style {
             case .alignment:
-                NSColor.systemBlue.withAlphaComponent(0.9).setStroke()
+                WarmPalette.accent.withAlphaComponent(0.9).setStroke()
                 path.lineWidth = 1.5
                 path.setLineDash([7, 4], count: 2, phase: 0)
             case .spacing:
@@ -796,7 +796,7 @@ final class ImageMergeCanvasView: NSView {
             height: badgeHeight
         )
 
-        NSColor.windowBackgroundColor.withAlphaComponent(0.92).setFill()
+        WarmPalette.page.withAlphaComponent(0.92).setFill()
         NSBezierPath(roundedRect: badgeRect, xRadius: 5, yRadius: 5).fill()
         NSColor.separatorColor.withAlphaComponent(0.55).setStroke()
         let border = NSBezierPath(roundedRect: badgeRect.insetBy(dx: 0.5, dy: 0.5), xRadius: 5, yRadius: 5)
@@ -1157,9 +1157,9 @@ final class ImageMergeThumbnailListView: NSView {
         defer { cgContext.restoreGState() }
 
         let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8)
-        (selected ? NSColor.controlAccentColor.withAlphaComponent(0.16) : NSColor.controlBackgroundColor).setFill()
+        (selected ? WarmPalette.accent.withAlphaComponent(0.16) : WarmPalette.surface).setFill()
         path.fill()
-        (selected ? NSColor.controlAccentColor.withAlphaComponent(0.8) : NSColor.separatorColor).setStroke()
+        (selected ? WarmPalette.accent.withAlphaComponent(0.8) : NSColor.separatorColor).setStroke()
         path.lineWidth = selected ? 1.5 : 1
         path.stroke()
 
@@ -1213,9 +1213,9 @@ final class ImageMergeThumbnailListView: NSView {
 
     private func drawDropPlaceholder(item: ImageMergeItem, index: Int, in rect: NSRect) {
         let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8)
-        NSColor.controlAccentColor.withAlphaComponent(0.08).setFill()
+        WarmPalette.accent.withAlphaComponent(0.08).setFill()
         path.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.35).setStroke()
+        WarmPalette.accent.withAlphaComponent(0.35).setStroke()
         path.lineWidth = 1.5
         path.setLineDash([6, 4], count: 2, phase: 0)
         path.stroke()
@@ -1258,7 +1258,7 @@ final class ImageMergeThumbnailListView: NSView {
 
     private func drawDragHandle(in rect: NSRect, selected: Bool) {
         let color = selected
-            ? NSColor.controlAccentColor.withAlphaComponent(0.82)
+            ? WarmPalette.accent.withAlphaComponent(0.82)
             : NSColor.labelColor.withAlphaComponent(0.36)
         color.setFill()
 

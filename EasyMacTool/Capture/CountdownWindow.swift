@@ -166,7 +166,7 @@ private final class CountdownPlateView: NSView {
 
         digitLabel.translatesAutoresizingMaskIntoConstraints = false
         digitLabel.alignment = .center
-        digitLabel.textColor = .labelColor
+        digitLabel.textColor = WarmPalette.link
         digitLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 120, weight: .semibold)
         digitLabel.isBezeled = false
         digitLabel.drawsBackground = false
@@ -197,7 +197,7 @@ private final class CountdownPlateView: NSView {
             AdaptiveChrome.border,
             for: effectiveAppearance
         )
-        digitLabel.textColor = .labelColor
+        digitLabel.textColor = WarmPalette.link
     }
 
     func setDigit(_ value: Int, animated: Bool) {

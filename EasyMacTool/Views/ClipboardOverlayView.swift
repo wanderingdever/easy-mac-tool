@@ -182,8 +182,7 @@ struct ClipboardOverlayView: View {
         return ZStack {
             VStack(spacing: 0) {
                 searchBar(filtered: filteredItems)
-                // Aurora v2：渐变发丝分隔线替代生硬 Divider，两端渐隐。
-                DesignTokens.Aurora.brandHorizontal
+                DesignTokens.Aurora.insetSeparator
                     .opacity(0.25)
                     .frame(height: 1)
                     .mask(
@@ -202,34 +201,10 @@ struct ClipboardOverlayView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
-                // Aurora v2：全浮动玻璃卡片（四边留白、圆角 20）。
-                // 层序：ultraThinMaterial 底 → 极光微光 sheen → 白色发丝描边 →
-                // 顶部玻璃反光高光线。阴影由 NSPanel.hasShadow 依内容 alpha 渲染。
-                ZStack(alignment: .top) {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(reduceTransparency
-                              ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
-                              : AnyShapeStyle(.ultraThinMaterial.opacity(0.85)))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(reduceTransparency
-                                      ? AnyShapeStyle(.clear)
-                                      : AnyShapeStyle(DesignTokens.Aurora.glassSheen))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                        )
-                    // 顶部发丝高光线（玻璃上缘反光），两端渐隐。
-                    DesignTokens.Aurora.glassEdgeLight
-                        .frame(height: 1)
-                        .mask(
-                            LinearGradient(colors: [.clear, .black, .black, .clear],
-                                           startPoint: .leading, endPoint: .trailing)
-                        )
-                        .padding(.horizontal, 24)
-                        .padding(.top, 0.5)
-                }
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.panel, style: .continuous)
+                    .fill(DesignTokens.Aurora.cardSurface.opacity(reduceTransparency ? 1 : 0.96))
+                    .overlay(RoundedRectangle(cornerRadius: DesignTokens.Radius.panel)
+                        .strokeBorder(DesignTokens.Aurora.cardBorder, lineWidth: 1))
             )
             .padding(.horizontal, 10)
             .padding(.top, 6)
@@ -464,12 +439,11 @@ struct ClipboardOverlayView: View {
 
     private func searchBar(filtered: [ClipboardItem]) -> some View {
         HStack(spacing: 12) {
-            // 左：统计数量（渐变图标 chip + 计数）。
             HStack(spacing: 8) {
                 AuroraIconChip(systemName: "list.clipboard", size: 26)
                 Text("\(filtered.count) 条")
                     .scaledSystemFont(13, weight: .medium)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                     .monospacedDigit()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -499,7 +473,6 @@ struct ClipboardOverlayView: View {
     }
 
     /// 搜索框：默认展开输入框（不聚焦），点击/⌘F 聚焦后可输入；Esc 收回。
-    /// 聚焦时外圈品牌渐变描边（聚焦环），非聚焦发丝描边；筛选菜单锚定在
     /// 展开态胶囊的右上角。
     private var searchGroup: some View {
         // 折叠态 spacing 归 0：图标是唯一可见内容，正好独占可用宽度居中。
@@ -509,7 +482,7 @@ struct ClipboardOverlayView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(focusTarget == .search
-                                 ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                                 ? AnyShapeStyle(DesignTokens.Aurora.accent)
                                  : AnyShapeStyle(.secondary))
                 .frame(width: 20, height: 20)
             // TextField 始终保留在视图树中（不做条件插入）——否则折叠态下
@@ -534,13 +507,12 @@ struct ClipboardOverlayView: View {
         .frame(width: isSearchExpanded ? nil : 36)
         .background(
             Capsule()
-                .fill(.ultraThinMaterial)
+                .fill(DesignTokens.Aurora.cardSurface)
         )
-        // 单 overlay 描边：聚焦时用品牌渐变 1.5pt，非聚焦时用极淡 primary 0.08。
         .overlay(
             Capsule()
                 .strokeBorder(focusTarget == .search
-                               ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                               ? AnyShapeStyle(DesignTokens.Aurora.accent)
                                : AnyShapeStyle(Color.primary.opacity(0.08)),
                               lineWidth: focusTarget == .search ? 1.5 : 1)
         )
@@ -571,7 +543,7 @@ struct ClipboardOverlayView: View {
             Image(systemName: hasActiveDimensionFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(hasActiveDimensionFilters
-                                 ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                                 ? AnyShapeStyle(DesignTokens.Aurora.accent)
                                  : AnyShapeStyle(.secondary))
         }
         .buttonStyle(.borderless)
@@ -639,7 +611,7 @@ struct ClipboardOverlayView: View {
         .frame(height: min(max(filterMenuContentHeight, 1), filterMenuMaxHeight))
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(.ultraThickMaterial)
+                .fill(DesignTokens.Aurora.cardSurface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(DesignTokens.Aurora.glassSheen)
@@ -672,7 +644,7 @@ struct ClipboardOverlayView: View {
         } else {
             Image(systemName: "app.dashed")
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .frame(width: 16, height: 16)
         }
     }
@@ -716,9 +688,9 @@ struct ClipboardOverlayView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                         .frame(width: 26, height: 26)
-                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(.ultraThinMaterial))
+                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(DesignTokens.Aurora.cardSurface))
                         .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
@@ -750,7 +722,7 @@ struct ClipboardOverlayView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(isActive
-                             ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                             ? AnyShapeStyle(DesignTokens.Aurora.accent)
                              : AnyShapeStyle(Color.primary.opacity(0.95)))
             .padding(.horizontal, 10)
             .frame(height: 26)
@@ -765,7 +737,7 @@ struct ClipboardOverlayView: View {
                       : Color.primary.opacity(0.16)))
             .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(isActive
-                              ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                              ? AnyShapeStyle(DesignTokens.Aurora.accent)
                               : AnyShapeStyle(Color.primary.opacity(0.12)),
                               lineWidth: isActive ? 1.2 : 1))
         }
@@ -781,8 +753,7 @@ struct ClipboardOverlayView: View {
 
     private func filterRow(_ kind: ClipboardItem.ContentKind?, label: String) -> some View {
         let isActive = (kind == nil && activeFilter == nil) || (kind != nil && activeFilter == kind)
-        // 设计稿指定 6 色固定圆点色值（不再依赖 kind.tint 派生色）。
-        let dotColor = filterDotColor(for: kind)
+            let dotColor = filterDotColor(for: kind)
         // 类型圆点（18×18）：颜色区分种类，选中态全亮 + 微光晕。
         return filterMenuRow(
             label: label,
@@ -811,13 +782,13 @@ struct ClipboardOverlayView: View {
                 }
                 Text(label)
                     .scaledSystemFont(13, weight: isActive ? .semibold : .regular)
-                    .foregroundStyle(isActive ? .primary : .secondary)
+                    .foregroundStyle(isActive ? DesignTokens.Colors.foreground : DesignTokens.Aurora.muted)
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if isActive {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                        .foregroundStyle(DesignTokens.Aurora.tint)
                 }
             }
             .padding(.horizontal, 8)
@@ -825,7 +796,7 @@ struct ClipboardOverlayView: View {
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(isActive
-                          ? AnyShapeStyle(DesignTokens.Aurora.brandGradient.opacity(0.12))
+                          ? AnyShapeStyle(DesignTokens.Aurora.accent.opacity(0.12))
                           : AnyShapeStyle(.clear))
             )
             .contentShape(Rectangle())
@@ -865,14 +836,14 @@ struct ClipboardOverlayView: View {
                 VStack(spacing: 12) {
                     ZStack {
                         Circle()
-                            .fill(DesignTokens.Aurora.brandGradient.opacity(0.10))
+                            .fill(DesignTokens.Aurora.accent.opacity(0.10))
                         ProgressView()
                             .controlSize(.small)
                     }
                     .frame(width: 56, height: 56)
                     Text("正在加载剪切板历史…")
                         .scaledSystemFont(13, weight: .medium)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 Spacer()
             }
@@ -881,18 +852,17 @@ struct ClipboardOverlayView: View {
             VStack {
                 Spacer()
                 VStack(spacing: 10) {
-                    // Aurora v2 空状态：渐变淡底圆形托底 + 渐变图标。
                     ZStack {
                         Circle()
-                            .fill(DesignTokens.Aurora.brandGradient.opacity(0.10))
+                            .fill(DesignTokens.Aurora.accent.opacity(0.10))
                         Image(systemName: query.isEmpty ? "tray" : "magnifyingglass")
                             .font(.system(size: 24, weight: .medium))
-                            .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                            .foregroundStyle(DesignTokens.Aurora.tint)
                     }
                     .frame(width: 56, height: 56)
                     Text(query.isEmpty ? "剪切板为空" : "无匹配项")
                         .scaledSystemFont(13, weight: .medium)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                     if query.isEmpty {
                         Text("复制的内容会自动出现在这里")
                             .scaledSystemFont(11, relativeTo: .caption)
@@ -1109,7 +1079,7 @@ struct ClipboardOverlayView: View {
             HStack(spacing: 12) {
                 Text("已选 \(manager.batchSelectionIDs.count) 项")
                     .scaledSystemFont(12, weight: .medium, relativeTo: .caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                 Spacer(minLength: 0)
                 Button("清除") { manager.clearBatchSelection() }
                 Button("复制全部") { copyBatch() }
@@ -1321,7 +1291,6 @@ private struct ClipboardKeyObserver: NSViewRepresentable {
     }
 }
 
-/// 清空历史按钮（Aurora v2）：圆形图标按钮，hover 时红色淡底 + 红图标，
 /// 与设置页破坏按钮的语义色一致。
 private struct ClearHistoryButton: View {
     let action: () -> Void
@@ -1331,7 +1300,7 @@ private struct ClearHistoryButton: View {
         Button(action: action) {
             Image(systemName: "trash")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isHovered ? DesignTokens.Colors.error : Color.secondary)
+                .foregroundStyle(isHovered ? DesignTokens.Colors.error : DesignTokens.Aurora.muted)
                 .frame(width: 28, height: 28)
                 .background(
                     Circle()
@@ -1394,8 +1363,7 @@ private struct ClipboardPreviewCard: View {
     @ScaledMetric(relativeTo: .body) private var previewTextSize: CGFloat = 12
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    // 直接复用 ClipboardItem 缓存的 headerForeground，避免每次 body 重算 luminance。
-    private var headerForeground: Color { item.headerForeground }
+    private var headerForeground: Color { DesignTokens.Colors.foreground }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1409,13 +1377,11 @@ private struct ClipboardPreviewCard: View {
                 .fill(DesignTokens.Aurora.cardSurface)
         )
         .overlay(
-            // Aurora v2：品牌渐变描边替代单色 accent 描边。
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(DesignTokens.Aurora.brandGradient.opacity(0.6), lineWidth: 1.5)
+                .strokeBorder(DesignTokens.Aurora.accent.opacity(0.6), lineWidth: 1.5)
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: reduceTransparency ? .clear : DesignTokens.Aurora.floatShadowColor, radius: 12, y: 4)
-        .shadow(color: reduceTransparency ? .clear : DesignTokens.Aurora.brandGlow.opacity(0.4), radius: 10, y: 0)
         .task(id: item.id) {
             // 预览 A 开启时切到 B：视图 identity 不变原 .task 不会重跑，旧图/
             // 旧链接元数据残留。绑定 item.id 强制重启，先清空再按新条目加载。
@@ -1476,11 +1442,11 @@ private struct ClipboardPreviewCard: View {
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(DesignTokens.Aurora.tint)
                     .frame(width: 22, height: 22)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.white.opacity(0.2))
+                            .fill(DesignTokens.Aurora.selected)
                     )
             }
             .buttonStyle(.borderless)
@@ -1491,11 +1457,7 @@ private struct ClipboardPreviewCard: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
-            LinearGradient(
-                colors: [Color(nsColor: item.sourceAppTint),
-                         Color(nsColor: item.sourceAppTint).opacity(0.72)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
+            DesignTokens.Aurora.sidebarBackground
         )
         .clipShape(TopRoundedShape(radius: 16))
     }
@@ -1531,7 +1493,7 @@ private struct ClipboardPreviewCard: View {
                 } else {
                     Image(systemName: "link.circle")
                         .font(.system(size: 44))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(DesignTokens.Aurora.tint)
                 }
                 // 网页标题（预加载到则作为主标题显示）。
                 if let title = linkMeta?.title {
@@ -1546,12 +1508,12 @@ private struct ClipboardPreviewCard: View {
                         .scaledSystemFont(linkMeta?.title != nil ? 12 : 15,
                                           weight: .semibold,
                                           relativeTo: linkMeta?.title != nil ? .caption : .headline)
-                        .foregroundStyle(linkMeta?.title != nil ? .secondary : .primary)
+                        .foregroundStyle(linkMeta?.title != nil ? DesignTokens.Aurora.muted : DesignTokens.Colors.foreground)
                         .lineLimit(1)
                     if !url.path.isEmpty, url.path != "/" {
                         Text(url.path)
                             .scaledSystemFont(12, relativeTo: .caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
                             .lineLimit(2)
                             .multilineTextAlignment(.center)
                     }
@@ -1598,12 +1560,12 @@ private struct ClipboardPreviewCard: View {
                 VStack(spacing: 10) {
                     Image(systemName: urls.count == 1 ? "doc" : "doc.on.doc")
                         .font(.system(size: 44))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                     if let first = urls.first {
                         Text(first.lastPathComponent)
                             .scaledSystemFont(12, relativeTo: .caption)
                             .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
                             .padding(.horizontal, 16)
                     }
                 }
@@ -1617,7 +1579,7 @@ private struct ClipboardPreviewCard: View {
                     .padding(12)
                 Text(hex.uppercased())
                     .scaledSystemFont(13, design: .monospaced)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                     .padding(.bottom, 8)
             }
         }
@@ -1638,10 +1600,9 @@ private struct ClipboardPreviewCard: View {
         HStack {
             Text(item.footerText)
                 .scaledSystemFont(11, relativeTo: .caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .lineLimit(1)
             Spacer()
-            // Aurora v2：品牌渐变主按钮，替代原生 borderedProminent。
             Button(action: onApply) {
                 Label("复制", systemImage: "doc.on.doc")
             }
@@ -1659,7 +1620,7 @@ private struct ClipboardPreviewCard: View {
 ///   ago (right).
 /// - Middle: content preview (text / image / URL / file / color).
 /// - Bottom footer: transparent floating strip, centered single-line stat.
-private struct ClipboardCard: View {
+struct ClipboardCard: View {
     let item: ClipboardItem
     let isHover: Bool
     /// 预览开启时其他卡片被淡化以突出预览中的卡片。
@@ -1680,10 +1641,7 @@ private struct ClipboardCard: View {
     /// Card width stays modest so many cards fit horizontally.
     private let cardWidth = DesignTokens.ClipboardLayout.cardWidth
 
-    /// Decide whether the header text should be light or dark based on the
-    /// tint's luminance — keeps the type/time legible on any app color.
-    // 直接复用 ClipboardItem 缓存的 headerForeground，避免每次 body 重算 luminance。
-    private var headerForeground: Color { item.headerForeground }
+    private var headerForeground: Color { DesignTokens.Colors.foreground }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1693,22 +1651,15 @@ private struct ClipboardCard: View {
         }
         .frame(width: cardWidth, height: height)
         .background(
-            // Aurora v2：卡片用自适应 cardSurface（light 纯白 / dark #242429），
             // 与玻璃面板拉开层次；hover 不改变背景填充。
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(DesignTokens.Aurora.cardSurface)
         )
         .overlay {
-            // 描边二选一（条件挂载，非 opacity 切换）：
-            // 之前渐变描边对所有卡片常驻（lineWidth 0 / opacity 0 仍每帧
-            // 求值渐变着色器），快速滚动时 5-10 张可见卡片的渐变求值
-            // 是掉帧主因之一。现在非 hover 卡片只画纯色发丝描边，
-            // hover 的那一张才挂载渐变描边。
             if isHover {
-                // 选中/hover 态：品牌渐变描边 2.5pt——键盘选中与鼠标 hover
                 // 合并为同一视觉（isHover 已合并两态），选中反馈清晰明确。
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(DesignTokens.Aurora.brandGradient, lineWidth: 2.5)
+                    .strokeBorder(DesignTokens.Aurora.accent, lineWidth: 2.5)
             } else {
                 // 常驻发丝描边，让卡片在玻璃上边缘清晰。
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1716,14 +1667,10 @@ private struct ClipboardCard: View {
             }
         }
         // 性能：非 hover 卡片不渲染阴影（radius 0 不触发离屏模糊）。
-        // hover 态用品牌色外发光 + 轻微上浮，突出当前操作目标。
-        .shadow(color: isHover && !reduceTransparency ? DesignTokens.Aurora.brandGlow : .clear,
-                radius: isHover ? 10 : 0, y: isHover ? 4 : 0)
         .scaleEffect(isHover && !reduceMotion ? 1.03 : 1.0)
         .offset(y: isHover && !reduceMotion ? -2 : 0)
         .opacity(isDimmed ? 0.4 : 1.0)
         // hover 视觉即时切换（不加动画）：快速滚动时鼠标掠过会连续触发
-        // hover 变化，若带动画则品牌外发光（离屏模糊）会每帧重渲染，
         // 是滚动掉帧的来源之一。列表增删动画仍由父容器 transaction nil 抑制。
         .transaction { $0.animation = nil }
         .task {
@@ -1790,12 +1737,7 @@ private struct ClipboardCard: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(
-            // Aurora v2：应用色调对角渐变，比垂直渐变更有层次。
-            LinearGradient(
-                colors: [Color(nsColor: item.sourceAppTint),
-                         Color(nsColor: item.sourceAppTint).opacity(0.72)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
+            DesignTokens.Aurora.sidebarBackground
         )
         .clipShape(TopRoundedShape(radius: 14))
     }
@@ -1805,7 +1747,7 @@ private struct ClipboardCard: View {
     private var middle: some View {
         previewContent
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.5))
+            .background(DesignTokens.Aurora.cardSurface)
     }
 
     @ViewBuilder
@@ -1845,7 +1787,7 @@ private struct ClipboardCard: View {
                 } else {
                     Image(systemName: "link.circle")
                         .font(.system(size: 30))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 // 网页标题（预加载到则显示），下方仍保留 host 便于辨认来源。
                 if let title = linkMeta?.title {
@@ -1860,7 +1802,7 @@ private struct ClipboardCard: View {
                     .scaledSystemFont(11, relativeTo: .caption)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                     .padding(.horizontal, 8)
                 if settings.clipboardLinkPreviewMode == .manual, linkMeta == nil {
                     Button {
@@ -1894,13 +1836,13 @@ private struct ClipboardCard: View {
                 VStack(spacing: 8) {
                     Image(systemName: urls.count == 1 ? "doc" : "doc.on.doc")
                         .font(.system(size: 30))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                     if let first = urls.first {
                         Text(first.lastPathComponent)
                             .scaledSystemFont(11, relativeTo: .caption)
                             .lineLimit(2)
                             .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
                             .padding(.horizontal, 8)
                     }
                 }
@@ -1913,7 +1855,7 @@ private struct ClipboardCard: View {
                     .padding(8)
                 Text(hex.uppercased())
                     .scaledSystemFont(11, design: .monospaced, relativeTo: .caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
         }
     }
@@ -1943,7 +1885,6 @@ private struct ClipboardCard: View {
     }
 
     private var footer: some View {
-        // Aurora v2：左 = 类型圆点 + 类型名（彩色），右 = 统计信息。
         // 替代原来的居中单行统计，信息层级更清晰。
         HStack(spacing: 5) {
             Circle()
@@ -1951,16 +1892,16 @@ private struct ClipboardCard: View {
                 .frame(width: 6, height: 6)
             Text(item.typeLabel)
                 .scaledSystemFont(10, weight: .semibold, relativeTo: .caption2)
-                .foregroundStyle(kindDotColor)
+                .foregroundStyle(DesignTokens.Colors.foreground)
             Spacer(minLength: 0)
             Text(item.footerText)
                 .scaledSystemFont(10, relativeTo: .caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.8))
+        .background(DesignTokens.Aurora.cardSurface.opacity(0.8))
         .clipShape(BottomRoundedShape(radius: 14))
     }
 }

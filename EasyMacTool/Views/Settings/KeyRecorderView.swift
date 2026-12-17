@@ -76,7 +76,7 @@ struct KeyRecorderView: View {
                     Text(shortcut.displayString)
                         .scaledSystemFont(DesignTokens.SettingsTypography.kbd, design: .monospaced)
                         .tracking(0.6)
-                        .foregroundStyle(isUnset ? Color.secondary : DesignTokens.Colors.foreground)
+                        .foregroundStyle(isUnset ? DesignTokens.Aurora.muted : DesignTokens.Colors.foreground)
                 }
             }
             // 固定宽度：所有行等宽居中，消除因内容长短（"⌘⇧A"/"未设置"/
@@ -89,17 +89,14 @@ struct KeyRecorderView: View {
                     .fill(DesignTokens.Aurora.cardSurface)
             )
             .overlay(
-                // Aurora v2：常态发丝描边；录制中品牌渐变描边 + 外发光。
                 RoundedRectangle(cornerRadius: DesignTokens.Settings.navItemRadius + 2, style: .continuous)
                     .strokeBorder(
                         isRecording
-                        ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                        ? AnyShapeStyle(DesignTokens.Aurora.accent)
                         : AnyShapeStyle(DesignTokens.Aurora.cardBorder),
                         lineWidth: isRecording ? 1.5 : 1
                     )
             )
-            .shadow(color: isRecording ? DesignTokens.Aurora.brandGlow : .clear,
-                    radius: 5, y: 2)
             .animation(DesignTokens.Aurora.standard, value: isRecording)
         }
         .buttonStyle(.plain)

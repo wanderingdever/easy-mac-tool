@@ -182,8 +182,8 @@ extension ToolbarItemID {
     var normalColor: NSColor {
         switch self {
         case .close:   return toolbarDangerRed
-        case .confirm: return accentGreen
-        default:       return .labelColor
+        case .confirm: return WarmPalette.link
+        default:       return WarmPalette.ink
         }
     }
 
@@ -192,7 +192,7 @@ extension ToolbarItemID {
     var selectedColor: NSColor {
         switch kind {
         case .toggleTool, .toggleAction:
-            return accentGreen
+            return WarmPalette.link
         case .momentary, .dragHandle:
             return normalColor
         }

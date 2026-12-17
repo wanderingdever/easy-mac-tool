@@ -25,14 +25,14 @@ struct RadialOverlayView: View {
 
 /// Draws the compact radial dial: 8 directional wedges around a center circle
 /// that shows the app logo.
-private struct RadialDial: View {
+struct RadialDial: View {
     let center: CGPoint
     let activeAction: WindowLayoutAction?
 
     private let outerRadius: CGFloat = 56
     private let innerRadius: CGFloat = 20
     private let wedgeHalfSpan: Double = 22.5
-    private static let appIcon = NSImage(named: "AppIcon")
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// 拨盘直径（外圈直径）。
     private var dialDiameter: CGFloat { outerRadius * 2 }
@@ -58,13 +58,16 @@ private struct RadialDial: View {
         let path = wedgePath(center: c, centerAngle: centerAngle)
         return ZStack {
             path
-            .fill(isActive ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
-                           : AnyShapeStyle(Color.primary.opacity(0.10)))
+            .fill(isActive ? AnyShapeStyle(DesignTokens.Aurora.accent)
+                           : AnyShapeStyle(DesignTokens.Aurora.cardSurface))
             .overlay(
                 path.stroke(DesignTokens.Aurora.cardBorder, lineWidth: 1)
             )
-            .shadow(color: isActive ? DesignTokens.Aurora.brandGlow : .clear, radius: 8)
-            .animation(DesignTokens.Aurora.standard, value: isActive)
+            .animation(reduceMotion ? nil : DesignTokens.Aurora.standard, value: isActive)
+            LayoutGlyph(action: action)
+                .foregroundStyle(isActive ? DesignTokens.Aurora.onAction : DesignTokens.Colors.foreground)
+                .frame(width: 15, height: 11)
+                .position(x: c.x + 38 * cos(radians(centerAngle)), y: c.y + 38 * sin(radians(centerAngle)))
         }
     }
 
@@ -92,25 +95,16 @@ private struct RadialDial: View {
         let isActive = activeAction == .fullScreen
         return ZStack {
             Circle()
-                .fill(isActive ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
-                               : AnyShapeStyle(Color.primary.opacity(0.12)))
+                .fill(isActive ? AnyShapeStyle(DesignTokens.Aurora.accent)
+                               : AnyShapeStyle(DesignTokens.Aurora.cardSurface))
                 .overlay(
                     Circle().strokeBorder(DesignTokens.Aurora.cardBorder, lineWidth: 1)
                 )
                 .frame(width: innerRadius * 2, height: innerRadius * 2)
-                .shadow(color: isActive ? DesignTokens.Aurora.brandGlow : .clear, radius: 8)
-                .animation(DesignTokens.Aurora.standard, value: isActive)
-            if let logo = Self.appIcon {
-                Image(nsImage: logo)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: innerRadius * 1.4, height: innerRadius * 1.4)
-                    .clipShape(Circle())
-            } else {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isActive ? .white : Color.primary.opacity(0.6))
-            }
+                    .animation(reduceMotion ? nil : DesignTokens.Aurora.standard, value: isActive)
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(isActive ? DesignTokens.Aurora.onAction : DesignTokens.Aurora.tint)
         }
     }
 
@@ -130,5 +124,22 @@ private struct RadialDial: View {
 
     private func radians(_ degrees: Double) -> CGFloat {
         CGFloat(degrees * .pi / 180)
+    }
+}
+
+/// Render the actual window fraction, converting from AppKit bottom-left coordinates.
+struct LayoutGlyph: View {
+    let action: WindowLayoutAction
+    var body: some View {
+        GeometryReader { geo in
+            let rect = action.multiplyValues ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 2).strokeBorder(lineWidth: 1.2)
+                Rectangle()
+                    .frame(width: geo.size.width * rect.width, height: geo.size.height * rect.height)
+                    .offset(x: rect.minX * geo.size.width, y: (1 - rect.maxY) * geo.size.height)
+            }.clipShape(RoundedRectangle(cornerRadius: 2))
+        }
+        .accessibilityLabel(action.displayName)
     }
 }

@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// 关于页（Aurora v2）：品牌渐变图标 + 名称 + 版本胶囊 + 描述 +
-/// 三个功能 chip。图标使用全应用统一的 Aurora 品牌渐变，
 /// 与侧栏头部、菜单栏弹窗的品牌头部一致。
 struct AboutView: View {
     @State private var crashEntry: CrashLogReader.Entry?
@@ -11,38 +9,33 @@ struct AboutView: View {
         VStack(spacing: 0) {
             Spacer()
 
-            // 品牌图标：Aurora 渐变实底圆角方块 + 白色闪电字形 + 外发光。
-            ZStack {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(DesignTokens.Aurora.brandGradient)
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 44, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: 96, height: 96)
-            .shadow(color: DesignTokens.Aurora.brandGlow, radius: 18, y: 8)
-            .padding(.bottom, 18)
+            Image(nsImage: NSApp.applicationIconImage).resizable()
+                .frame(width: 84, height: 84)
+                .padding(.bottom, 18)
 
             Text("EasyMacTool")
                 .scaledSystemFont(22, weight: .bold, relativeTo: .title2)
 
-            // 版本胶囊：品牌渐变淡底 + 渐变文字。
             Text("版本 \(appVersion)")
                 .scaledSystemFont(11, weight: .medium, relativeTo: .caption)
                 .monospacedDigit()
-                .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                .foregroundStyle(DesignTokens.Aurora.tint)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 3)
                 .background(
                     Capsule()
-                        .fill(DesignTokens.Aurora.brandGradient.opacity(0.12))
+                        .fill(DesignTokens.Aurora.accent.opacity(0.12))
                 )
                 .padding(.top, 8)
 
-            Text("让您轻松使用 Mac")
+            Text("窗口管理、鼠标与键盘、剪切板、截图录屏和系统监控")
                 .scaledSystemFont(14)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .padding(.top, 14)
+
+            if let url = URL(string: "https://github.com/wanderingdever/easy-mac-tool/releases") {
+                Link("查看版本发布记录", destination: url).foregroundStyle(DesignTokens.Aurora.tint).padding(.top, 12)
+            }
 
             crashLogSection
                 .padding(.top, 28)
@@ -72,7 +65,7 @@ struct AboutView: View {
                             .foregroundStyle(.primary)
                         Text(crashEntry.date.formatted(date: .abbreviated, time: .shortened))
                             .scaledSystemFont(11, relativeTo: .caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
                             .monospacedDigit()
                     }
                     Spacer(minLength: 0)
@@ -87,7 +80,7 @@ struct AboutView: View {
             } else {
                 Text("暂无崩溃记录")
                     .scaledSystemFont(12)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
         }
         .padding(.horizontal, 14)
@@ -135,7 +128,7 @@ struct AboutView: View {
         HStack(spacing: 6) {
             Image(systemName: icon)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                .foregroundStyle(DesignTokens.Aurora.tint)
             Text(title)
                 .scaledSystemFont(12, weight: .medium, relativeTo: .caption)
                 .foregroundStyle(.primary)
@@ -150,7 +143,6 @@ struct AboutView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(DesignTokens.Aurora.cardBorder, lineWidth: 1)
         )
-        .shadow(color: DesignTokens.Aurora.cardShadowColor, radius: 6, y: 2)
     }
 
     private var appVersion: String {

@@ -3,9 +3,7 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Window-switcher settings (Aurora v2)：分组卡片布局。
 /// 顶部「多屏幕」全局卡片 + 下方「快捷键」master-detail 卡片。
-/// 每个 section = 渐变图标 chip 标题 + 浮起卡片（cardSurface / 发丝描边 /
 /// 柔和阴影），与剪切板、权限页保持一致的视觉语言。
 struct WindowSwitcherSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
@@ -14,11 +12,13 @@ struct WindowSwitcherSettingsView: View {
     /// "Publishing changes from within view updates" 警告，改由 onChange 写回。
     @State private var displayTarget: AppSettings.DisplayTarget = .active
     @State private var globalRecording = false
+    @State private var stacked = false
     @State private var presetConflict: String?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
+                SwitcherSample(size: settings.shortcuts.first { $0.id == selectedShortcutID }?.previewSize ?? .medium)
                 globalToggleSection
                 switcherDisplaySection
                 displayTargetSection
@@ -39,6 +39,7 @@ struct WindowSwitcherSettingsView: View {
                 }
             }
         }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 720 } action: { stacked = $0 }
         .scrollIndicators(.hidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(DesignTokens.Aurora.pageBackground)
@@ -49,13 +50,8 @@ struct WindowSwitcherSettingsView: View {
     /// 窗口切换功能全局开关：关闭后所有窗口切换快捷键恢复系统原生行为。
     private var globalToggleSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(title: "通用", systemImage: "gear")
+            SettingsSectionHeader(title: "切换行为", systemImage: "rectangle.on.rectangle")
             SettingsCard(spacing: 10) {
-                SettingsToggleRow(
-                    title: "启用窗口切换",
-                    description: "关闭后所有窗口切换快捷键将恢复系统默认行为（原生 Cmd+Tab）。",
-                    isOn: $settings.windowSwitcherEnabled
-                )
                 SettingsToggleRow(
                     title: "悬停自动选中",
                     description: "鼠标悬停到缩略图上时直接移动键盘选中项，点击仍然立即激活。",
@@ -125,7 +121,7 @@ struct WindowSwitcherSettingsView: View {
                 .frame(maxWidth: 480, alignment: .leading)
                 Text("切换窗口面板在哪个屏幕弹出。当前：\(settings.displayTarget.displayName)")
                     .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
         }
     }
@@ -138,14 +134,13 @@ struct WindowSwitcherSettingsView: View {
 
             // 快捷键详情直接展开：右侧不再内嵌滚动视图，整页由外层
             // ScrollView 承接，避免卡片高度被压死并出现内部滚动条。
-            HStack(spacing: 0) {
-                shortcutListColumn
-                    .frame(width: 220)
+            let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            layout {
+                shortcutListColumn.frame(width: stacked ? nil : 220)
                 Rectangle()
                     .fill(DesignTokens.Aurora.insetSeparator)
-                    .frame(width: 1)
-                shortcutDetail
-                    .frame(maxWidth: .infinity)
+                    .frame(width: stacked ? nil : 1, height: stacked ? 1 : nil)
+                shortcutDetail.frame(maxWidth: .infinity)
             }
             .frame(minHeight: 360)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -154,7 +149,6 @@ struct WindowSwitcherSettingsView: View {
     }
 
     /// Left column: the shortcut list on top, add/delete buttons at the bottom
-    /// (matching macOS System Settings layout). Aurora v2：列表区用比卡片
     /// 略深的表面，与右侧详情形成层次。
     private var shortcutListColumn: some View {
         VStack(spacing: 0) {
@@ -295,15 +289,14 @@ struct WindowSwitcherSettingsView: View {
     }
 }
 
-/// A single shortcut item in the left-column list (Aurora v2)。
 /// 两行布局：名称 + 徽标在上，按键组合在下。
-/// 选中 = 品牌渐变实底 + 白字 + 外发光；hover = 极淡填充。
 private struct ShortcutItemView: View {
     let shortcut: ShortcutConfig
     let isSelected: Bool
     let action: () -> Void
 
     @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -323,7 +316,7 @@ private struct ShortcutItemView: View {
                 }
                 Text(shortcut.displayString)
                     .scaledSystemFont(12, design: .monospaced, relativeTo: .caption)
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                    .foregroundStyle(isSelected ? DesignTokens.Aurora.tint : DesignTokens.Aurora.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(EdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10))
@@ -331,20 +324,18 @@ private struct ShortcutItemView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(backgroundFill)
             )
-            .shadow(color: isSelected ? DesignTokens.Aurora.brandGlow : .clear,
-                    radius: 5, y: 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .animation(DesignTokens.Aurora.standard, value: isSelected)
-        .animation(DesignTokens.Aurora.standard, value: isHovered)
+        .animation(reduceMotion ? nil : DesignTokens.Aurora.standard, value: isSelected)
+        .animation(reduceMotion ? nil : DesignTokens.Aurora.standard, value: isHovered)
         .auroraHover($isHovered, animated: false)
     }
 
     private var backgroundFill: AnyShapeStyle {
         if isSelected {
-            return AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+            return AnyShapeStyle(DesignTokens.Aurora.selected)
         } else if isHovered {
             return AnyShapeStyle(Color.primary.opacity(0.05))
         } else {
@@ -357,7 +348,7 @@ private struct ShortcutItemView: View {
     }
 
     private var badgeFg: Color {
-        isSelected ? Color.white.opacity(0.95) : DesignTokens.Aurora.tint
+        DesignTokens.Aurora.tint
     }
 }
 
@@ -379,7 +370,7 @@ private struct ShortcutToolbarButton: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(hoverBackground)
                 )
-                .foregroundStyle(disabled ? Color.secondary : Color.primary)
+                .foregroundStyle(disabled ? DesignTokens.Aurora.muted : Color.primary)
                 .opacity(disabled ? 0.4 : 1.0)
         }
         .buttonStyle(.plain)
@@ -398,7 +389,6 @@ private struct ShortcutToolbarButton: View {
     }
 }
 
-/// The right-hand detail editor for a single shortcut (Aurora v2)。
 /// 分组卡片：cardSurface 浮起卡 + 渐变 chip 组标题，
 /// Toggle 统一品牌 tint，与全设置页一致。
 struct ShortcutDetailView: View {
@@ -415,7 +405,7 @@ struct ShortcutDetailView: View {
                     row("名称") {
                         if shortcut.isDefault {
                             Text(shortcut.name)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DesignTokens.Aurora.muted)
                         } else {
                             TextField("名称", text: $shortcut.name)
                                 .textFieldStyle(.plain)
@@ -445,7 +435,7 @@ struct ShortcutDetailView: View {
                     .labelsHidden()
                     Text("此快捷键切换窗口时的缩略图大小。当前：\(shortcut.previewSize.displayName)")
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                         .padding(.top, 2)
                     SettingsRowDivider()
                     Picker("展示模式", selection: Binding(
@@ -462,7 +452,7 @@ struct ShortcutDetailView: View {
                     .frame(maxWidth: 420, alignment: .leading)
                     Text("覆盖全局展示模式。当前：\(shortcut.styleOverride?.displayName ?? "跟随全局")")
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                         .padding(.top, 2)
                 }
                 groupCard("显示窗口", systemImage: "macwindow") {
@@ -476,7 +466,7 @@ struct ShortcutDetailView: View {
                     .frame(maxWidth: 360, alignment: .leading)
                     Text("控制切换器列出哪些桌面（Space）的窗口。默认仅当前桌面可见窗口。")
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                         .padding(.top, 2)
                     SettingsRowDivider()
                     Picker("应用范围", selection: $shortcut.appsToShow) {
@@ -542,14 +532,14 @@ struct ShortcutDetailView: View {
                     }
                     Text("「隐藏」= 不出现在列表；「排到末尾」= 保留但排在普通窗口之后。最小化和隐藏的窗口无法实时捕获，将显示最后已知预览或应用图标和窗口标题。")
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                         .padding(.top, 2)
                 }
                 groupCard("排除应用", systemImage: "nosign") {
                     if shortcut.excludedBundleIDs.isEmpty {
                         Text("未排除任何应用。切换器将显示所有应用（受上方范围与排序约束）。")
                             .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
                     } else {
                         ForEach(shortcut.excludedBundleIDs, id: \.self) { bundleID in
                             excludedAppRow(bundleID)
@@ -585,7 +575,6 @@ struct ShortcutDetailView: View {
             }
     }
 
-    /// Group card（Aurora v2）：渐变 chip 标题 + 浮起卡片。
     private func groupCard(_ title: String, systemImage: String, @ViewBuilder _ content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -649,14 +638,14 @@ struct ShortcutDetailView: View {
             } else {
                 Image(systemName: "app.dashed")
                     .frame(width: 20, height: 20)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text(info.name)
                     .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
                 Text(bundleID)
                     .scaledSystemFont(11, relativeTo: .caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
             Spacer(minLength: 0)
             Button {
@@ -698,5 +687,39 @@ struct ShortcutDetailView: View {
 
     private func refreshAccessibilityStatus() {
         axGranted = AccessibilityChecker.isTrusted
+    }
+}
+
+/// Use the real cell and a local window icon. Never capture another app for a settings preview.
+private struct SwitcherSample: View {
+    @EnvironmentObject var settings: AppSettings
+    let size: AppSettings.PreviewSize
+    @Environment(\.colorScheme) private var scheme
+    @State private var item = WindowItem(id: 0, pid: 0, appName: "EasyMacTool",
+        appIcon: NSApp.applicationIconImage, title: "EasyMacTool · 窗口布局",
+        frame: CGRect(x: 0, y: 0, width: 1120, height: 760), scWindow: nil)
+
+    var body: some View {
+        HStack(spacing: 22) {
+            WindowThumbnailCell(item: item, isSelected: true, isHover: false, size: size,
+                                style: settings.switcherStyle, showStatusBadges: settings.switcherStatusBadgesEnabled)
+                .task(id: scheme) {
+                    let example = VStack(alignment: .leading, spacing: 20) {
+                        Text("窗口布局").font(.largeTitle.bold())
+                        LayoutGuide()
+                    }
+                    .padding(24).frame(width: 560, height: 380)
+                    .background(DesignTokens.Aurora.pageBackground)
+                    .environment(\.colorScheme, scheme)
+                    item.latestImage = ImageRenderer(content: example).cgImage
+                }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("切换器预览").font(.headline)
+                Text("随展示模式与当前快捷键的预览图大小更新。")
+                    .foregroundStyle(DesignTokens.Aurora.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
     }
 }

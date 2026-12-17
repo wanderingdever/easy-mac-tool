@@ -1,9 +1,7 @@
 import AppKit
 
 /// Recording control HUD: elapsed time + pause/resume, cancel and a prominent
-/// red stop button. Renders fully transparent — no panel background or
-/// material (an NSVisualEffectView backdrop is drawn outside the corner
-/// radius and leaves an ugly square behind it), only the colored buttons.
+/// red stop button on a rounded, appearance-aware plate.
 @MainActor
 final class RecordingHUDPanel {
     private let panel = NSPanel(
@@ -15,7 +13,7 @@ final class RecordingHUDPanel {
     private let timeLabel = NSTextField(labelWithString: "00:00")
     private let pauseButton = HUDColorButton(
         symbolName: "pause.fill",
-        fillColor: .systemBlue,
+        fillColor: WarmPalette.action,
         toolTip: "暂停"
     )
     private let cancelButton = HUDColorButton(
@@ -44,9 +42,7 @@ final class RecordingHUDPanel {
 
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        // 透明面板不加 hasShadow——面板级阴影会按整个 frame 形成矩形，
-        // 与"无背景、只留按钮"的诉求冲突。按钮自带轻阴影保持悬浮感。
-        panel.hasShadow = false
+        panel.hasShadow = true
         panel.level = .floating
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces]
@@ -56,12 +52,11 @@ final class RecordingHUDPanel {
     }
 
     private func buildContent() {
-        // 全透明容器：不绘制任何背景/材质，只承载时间与操作按钮。
-        let container = NSView()
+        let container = AdaptiveChromeSurfaceView(style: .floating, cornerRadius: 16, borderWidth: 1)
         container.translatesAutoresizingMaskIntoConstraints = false
 
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
-        timeLabel.textColor = .labelColor
+        timeLabel.textColor = WarmPalette.ink
         timeLabel.alignment = .center
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
 
@@ -93,6 +88,7 @@ final class RecordingHUDPanel {
         ])
 
         panel.contentView = container
+        panel.setContentSize(container.fittingSize)
     }
 
     /// HUD 面板的 windowNumber，供 RecordingController 传入 SCContentFilter
@@ -167,7 +163,7 @@ private final class HUDColorButton: NSButton {
         setButtonType(.momentaryPushIn)
         imagePosition = .imageOnly
         setSymbol(symbolName)
-        contentTintColor = fillColor == nil ? .labelColor : .white
+        contentTintColor = fillColor == nil ? WarmPalette.ink : .white
         self.toolTip = toolTip
         wantsLayer = true
         // 透明面板上按钮自带轻阴影，保证悬浮感与可读性。

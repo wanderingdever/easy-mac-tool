@@ -2,8 +2,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Clipboard-history settings (Aurora v2)：分组卡片布局。
-/// 呼出快捷键 / 行为 / 历史 三个 section，每个 = 渐变图标 chip 标题 +
 /// 浮起卡片（cardSurface + 发丝描边 + 柔和阴影）。
 /// Toggle / Slider 统一品牌 tint；破坏操作保持语义红。
 struct ClipboardSettingsView: View {
@@ -19,6 +17,7 @@ struct ClipboardSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
+                ClipboardSample()
                 hotkeySection
                 behaviorSection
                 privacySection
@@ -54,23 +53,8 @@ struct ClipboardSettingsView: View {
 
     private var hotkeySection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(title: "通用", systemImage: "gear")
+            SettingsSectionHeader(title: "呼出与预览", systemImage: "list.clipboard")
             SettingsCard {
-                SettingsToggleRow(
-                    title: "启用剪切板",
-                    description: "关闭后不再记录剪切板内容，剪切板快捷键也将失效。密码管理器始终自动排除。",
-                    isOn: Binding(
-                        get: { settings.clipboardCapturingEnabled },
-                        set: { newValue in
-                            if settings.clipboardCapturingEnabled != newValue {
-                                settings.clipboardCapturingEnabled = newValue
-                                ClipboardManager.shared.setCapturing(newValue)
-                            }
-                        }
-                    )
-                )
-                SettingsRowDivider()
-                
                 HStack(spacing: DesignTokens.Settings.formRowGap) {
                     Text("快捷键")
                         .scaledSystemFont(DesignTokens.SettingsTypography.toggleTitle, weight: .medium)
@@ -91,7 +75,7 @@ struct ClipboardSettingsView: View {
                 }
                 Text("按下此组合键可在屏幕底部呼出剪切板历史。再次按下或按 Esc 关闭。")
                     .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
         }
     }
@@ -119,7 +103,7 @@ struct ClipboardSettingsView: View {
                         .font(.headline)
                     Text("仅访问公网 http/https 地址；手动模式只在你点击卡片时联网。")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                     Picker("链接预览请求方式", selection: $settings.clipboardLinkPreviewMode) {
                         ForEach(AppSettings.LinkPreviewMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
@@ -189,7 +173,7 @@ struct ClipboardSettingsView: View {
                 .foregroundStyle(.primary)
             Text("这些应用复制的剪贴板内容将不被记录。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
             Button {
                 presentIgnoreAppPicker()
             } label: {
@@ -208,7 +192,7 @@ struct ClipboardSettingsView: View {
                             settings.ignoredClipboardApps.removeAll { $0 == bundleID }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DesignTokens.Aurora.muted)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("移除忽略应用")
@@ -286,7 +270,7 @@ struct ClipboardSettingsView: View {
                             .foregroundStyle(.primary)
                         Text("超过所选时长的记录会自动删除，与「最大保留」条数上限叠加生效。")
                             .scaledSystemFont(11, relativeTo: .caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
                     }
                     Spacer(minLength: 0)
                     Picker("", selection: $settings.clipboardRetentionPolicy) {
@@ -333,7 +317,7 @@ struct ClipboardSettingsView: View {
                             .frame(width: 48, alignment: .trailing)
                     }
                     .scaledSystemFont(DesignTokens.SettingsTypography.sliderRange)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 HStack(spacing: DesignTokens.Spacing.sm) {
                     DestructiveOutlineButton {
@@ -367,7 +351,6 @@ struct ClipboardSettingsView: View {
     }
 }
 
-/// 破坏操作按钮（Aurora v2）：透明背景 + 红色发丝描边 + 红色文字/图标，
 /// hover/按下时填充浅红 surface，圆角 8 与全应用控件圆角一致。
 /// ButtonStyle 无法持有 hover 状态，用 View 包装实现 hover fill。
 private struct DestructiveOutlineButton<Label: View>: View {
@@ -415,6 +398,36 @@ private struct AppIconView: View {
         } else {
             Image(systemName: "app")
                 .frame(width: 22, height: 22)
+        }
+    }
+}
+
+/// Local examples only. No clipboard history or remote link fetches in Settings.
+struct ClipboardSample: View {
+    @State private var category = "全部"
+    @State private var examples = [
+        ClipboardItem(kind: .text("项目备忘\n整理窗口布局与快捷键"), sourceAppName: "备忘录"),
+        ClipboardItem(kind: .image(nil, thumbnail: NSApp.applicationIconImage), sourceAppName: "EasyMacTool"),
+        ClipboardItem(kind: .color(WarmPalette.rgb(0xE94B0A), hex: "#E94B0A"), sourceAppName: "取色器")
+    ]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("卡片预览").font(.headline)
+                Spacer()
+                Picker("预览分类", selection: $category) {
+                    Text("全部").tag("全部")
+                    ForEach(examples) { item in Text(item.typeLabel).tag(item.typeLabel) }
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 246)
+            }
+            ScrollView(.horizontal) {
+                HStack(spacing: 12) {
+                    ForEach(examples.filter { category == "全部" || $0.typeLabel == category }) { item in
+                        ClipboardCard(item: item, isHover: item.typeLabel == category, height: 142)
+                            .allowsHitTesting(false)
+                    }
+                }.padding(6)
+            }
         }
     }
 }

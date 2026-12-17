@@ -24,7 +24,7 @@ final class ScrollCropView: NSView {
 
     private var activeEdge: Edge?
 
-    private let accent = NSColor(red: 0, green: 212.0 / 255.0, blue: 106.0 / 255.0, alpha: 1.0)
+    private let accent = WarmPalette.accent
     private let outerMargin: CGFloat = 80
     private let minimumImageInset: CGFloat = 24
     private let minimumCropHeight: CGFloat = 12
@@ -164,7 +164,7 @@ final class ScrollCropView: NSView {
     // MARK: - Drawing
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(white: 0.08, alpha: 1).setFill()
+        AdaptiveChrome.panelBackground.setFill()
         bounds.fill()
 
         guard imageFrame.width > 0 else { return }
@@ -242,7 +242,7 @@ final class ScrollCropView: NSView {
         let bandY = clamp(centerPx - bandH / 2, 0, max(0, CGFloat(cg.height) - bandH))
         let band = CGRect(x: 0, y: bandY, width: CGFloat(cg.width), height: bandH)
 
-        NSColor(white: 0.1, alpha: 0.96).setFill()
+        AdaptiveChrome.floatingBackground.setFill()
         NSBezierPath(
             roundedRect: previewRect.insetBy(dx: -10, dy: -10),
             xRadius: 12, yRadius: 12

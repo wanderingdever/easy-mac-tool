@@ -10,7 +10,6 @@ final class SnapPreviewModel: ObservableObject {
     @Published var isShown: Bool = false
 }
 
-/// 拖动吸附的目标区域预览浮层内容：仅绘制一个品牌渐变描边的玻璃矩形。
 struct SnapPreviewView: View {
     @ObservedObject var model: SnapPreviewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -21,11 +20,11 @@ struct SnapPreviewView: View {
             Color.clear
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(reduceTransparency
-                      ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor).opacity(0.35))
-                      : AnyShapeStyle(DesignTokens.Aurora.glassSheen))
+                      ? AnyShapeStyle(DesignTokens.Aurora.selected)
+                      : AnyShapeStyle(DesignTokens.Aurora.accent.opacity(0.18)))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(DesignTokens.Aurora.brandGradient, lineWidth: 2)
+                        .strokeBorder(DesignTokens.Aurora.accent, lineWidth: 2)
                 )
                 .shadow(color: DesignTokens.Aurora.floatShadowColor, radius: 10, y: 4)
                 .frame(width: model.rect.width, height: model.rect.height)

@@ -2644,9 +2644,9 @@ private class PinToolbarIconButton: NSButton {
     private func updateAppearance() {
         switch style {
         case .standard:
-            contentTintColor = isActive ? .white : .labelColor
+            contentTintColor = isActive ? WarmPalette.onAction : WarmPalette.ink
             layer?.backgroundColor = AdaptiveChrome.resolvedCGColor(
-                isActive ? accentGreen.withAlphaComponent(0.86) : .clear,
+                isActive ? WarmPalette.action : .clear,
                 for: effectiveAppearance
             )
         case .destructive:

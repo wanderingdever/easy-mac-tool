@@ -59,7 +59,7 @@ final class ClipboardItemEditorController: NSWindowController, NSWindowDelegate 
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 4)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
-        panel.backgroundColor = .windowBackgroundColor
+        panel.backgroundColor = WarmPalette.page
         super.init(window: panel)
         panel.delegate = self
         buildContent(in: panel)

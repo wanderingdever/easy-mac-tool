@@ -933,7 +933,7 @@ private final class PanelPinButton: NSButton {
     private func updateAppearance() {
         contentTintColor = pinned ? .white : .labelColor
         let background = pinned
-            ? accentGreen.withAlphaComponent(0.96)
+            ? WarmPalette.accent.withAlphaComponent(0.96)
             : AdaptiveChrome.floatingBackground
         layer?.backgroundColor = AdaptiveChrome.resolvedCGColor(background, for: effectiveAppearance)
         layer?.borderColor = AdaptiveChrome.resolvedCGColor(

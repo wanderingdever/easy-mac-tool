@@ -14,10 +14,9 @@ import SwiftUI
 /// thumbnail grid → footer (keyboard hint bar). The panel grows vertically
 /// to fit all rows (see OverlayPanelController.positionPanel).
 ///
-/// Aurora v2：毛玻璃底 + 极光微光 + 顶部反光高线，选中态品牌渐变描边 +
-/// 外发光。header/footer 的固定高度必须与
 /// OverlayPanelController.positionPanel 的 headerBlock/footerBlock 一致。
 struct SwitcherOverlayView: View {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
     @ObservedObject var controller: OverlayPanelController
     /// Called on click to select + activate the clicked window.
     var onActivate: (Int) -> Void
@@ -59,31 +58,11 @@ struct SwitcherOverlayView: View {
         .padding(DesignTokens.Spacing.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
-            // Aurora v2 玻璃面板：ultraThinMaterial 底 + 极光微光 sheen +
-            // 白色发丝描边 + 顶部反光高线。背景撑满 hosting.view，
-            // 四角圆角由 hosting.view.layer cornerRadius=24 裁剪，完全一致。
-            ZStack(alignment: .top) {
-                RoundedRectangle(cornerRadius: DesignTokens.Radius.panel, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DesignTokens.Radius.panel, style: .continuous)
-                            .fill(DesignTokens.Aurora.glassSheen)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DesignTokens.Radius.panel, style: .continuous)
-                            .strokeBorder(DesignTokens.Aurora.cardBorder, lineWidth: 1)
-                    )
-                // 顶部发丝高光线（玻璃上缘反光），两端渐隐。
-                DesignTokens.Aurora.glassEdgeLight
-                    .frame(height: 1)
-                    .mask(
-                        LinearGradient(colors: [.clear, .black, .black, .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                    )
-                    .padding(.horizontal, 32)
-                    .padding(.top, 0.5)
-            }
-        )	
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.panel, style: .continuous)
+                .fill(DesignTokens.Aurora.cardSurface.opacity(opaque ? 1 : 0.96))
+                .overlay(RoundedRectangle(cornerRadius: DesignTokens.Radius.panel)
+                    .strokeBorder(DesignTokens.Aurora.cardBorder, lineWidth: 1))
+        )
         // 外阴影由 NSPanel.hasShadow 提供——SwiftUI .shadow 会被
         // masksToBounds 裁掉，所以不在这里加。
         // Disable ALL animations — switcher appears instantly and selection
@@ -112,7 +91,7 @@ struct SwitcherOverlayView: View {
             AuroraKbd(text: keys)
             Text(action)
                 .scaledSystemFont(11, relativeTo: .caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
         }
     }
 }

@@ -74,11 +74,10 @@ struct WindowThumbnailCell: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
-                    // 当前活跃窗口标记：品牌渐变描边（Aurora v2），
                     // 与选中态的单色层级区分。
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(item.isActiveWindow
-                                      ? AnyShapeStyle(DesignTokens.Aurora.brandGradient.opacity(0.65))
+                                      ? AnyShapeStyle(DesignTokens.Aurora.accent.opacity(0.65))
                                       : AnyShapeStyle(.clear),
                                       lineWidth: 2)
                 )
@@ -88,30 +87,25 @@ struct WindowThumbnailCell: View {
         // (design spec: .is-selected padding 10→9). This prevents layout shift.
         .padding(isSelected ? 9 : 10)
         .background(
-            // Aurora v2：选中态（键盘 Tab）= 品牌渐变淡填充；
-            // 悬停态（鼠标预瞄）= 更浅的渐变填充，仅作视觉标记。
+            // 悬停态（鼠标预瞄）= 更浅的橙色填充，仅作视觉标记。
             RoundedRectangle(cornerRadius: DesignTokens.Radius.cell, style: .continuous)
                 .fill(isSelected
-                      ? AnyShapeStyle(DesignTokens.Aurora.brandGradient.opacity(0.18))
+                      ? AnyShapeStyle(DesignTokens.Aurora.selected)
                       : (isHover
-                         ? AnyShapeStyle(DesignTokens.Aurora.brandGradient.opacity(0.07))
+                         ? AnyShapeStyle(DesignTokens.Aurora.accent.opacity(0.07))
                          : AnyShapeStyle(.clear)))
         )
         .overlay(
-            // 边框优先级：选中（品牌渐变 2pt，强）> 悬停（渐变 55% 1.5pt，浅）> 无。
             RoundedRectangle(cornerRadius: DesignTokens.Radius.cell, style: .continuous)
                 .strokeBorder(
                     isSelected
-                    ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                    ? AnyShapeStyle(DesignTokens.Aurora.accent)
                     : (isHover
-                       ? AnyShapeStyle(DesignTokens.Aurora.brandGradient.opacity(0.55))
+                       ? AnyShapeStyle(DesignTokens.Aurora.accent.opacity(0.55))
                        : AnyShapeStyle(.clear)),
                     lineWidth: isSelected ? 2 : 1.5
                 )
         )
-        // 选中态品牌色外发光，让释放快捷键将激活的目标一目了然。
-        .shadow(color: isSelected ? DesignTokens.Aurora.brandGlow : .clear,
-                radius: isSelected ? 10 : 0, y: isSelected ? 2 : 0)
         .overlay(
             // Default (non-selected, non-hover) subtle border: foreground 7%.
             RoundedRectangle(cornerRadius: DesignTokens.Radius.cell, style: .continuous)
@@ -181,7 +175,7 @@ struct WindowThumbnailCell: View {
                 } else {
                     Image(systemName: "rectangle.slash")
                         .font(.system(size: min(thumbnailSize.width, thumbnailSize.height) * 0.3))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
             }
             .frame(width: thumbnailSize.width, height: thumbnailSize.height)
@@ -222,7 +216,7 @@ struct WindowThumbnailCell: View {
             } else {
                 Image(systemName: "app.dashed")
                     .font(.system(size: min(thumbnailSize.width, thumbnailSize.height) * 0.3))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
         }
         .frame(width: thumbnailSize.width, height: thumbnailSize.height)

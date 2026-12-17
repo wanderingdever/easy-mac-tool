@@ -53,6 +53,7 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         window.title = L10n.imageMergeWindowTitle
+        window.backgroundColor = WarmPalette.page
         window.minSize = NSSize(width: 860, height: 560)
         window.center()
 
@@ -235,7 +236,7 @@ final class ImageMergeWindowController: NSWindowController, NSWindowDelegate {
             $0.bezelStyle = .rounded
             $0.controlSize = .large
         }
-        saveButton.bezelColor = .controlAccentColor
+        saveButton.bezelColor = WarmPalette.action
     }
 
     private func layoutControls() -> NSView {
@@ -631,7 +632,7 @@ private final class ImageMergeTemplateChipButton: NSButton {
             : AdaptiveChrome.resolvedColor(.labelColor, for: effectiveAppearance)
                 .withAlphaComponent(0.92)
         let backgroundColor = selected
-            ? NSColor.controlAccentColor
+            ? WarmPalette.accent
             : AdaptiveChrome.subtleFill
         layer?.backgroundColor = AdaptiveChrome.resolvedCGColor(
             backgroundColor,

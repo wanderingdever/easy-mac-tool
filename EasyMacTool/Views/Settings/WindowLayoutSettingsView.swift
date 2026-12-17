@@ -2,7 +2,6 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
-/// Window-layout settings (Aurora v2)：总开关 + 径向菜单 + 布局快捷键三张卡片。
 struct WindowLayoutSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
     /// 全局录制互斥：同一时刻仅一个录制器可处于录制态。
@@ -12,7 +11,7 @@ struct WindowLayoutSettingsView: View {
         // 动作列表扩展为全部可绑定动作后内容变长，需与截图/录屏设置页一致地滚动。
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
-                masterToggleSection
+                LayoutGuide()
                 radialSection
                 draggingSection
                 shortcutsSection
@@ -27,23 +26,8 @@ struct WindowLayoutSettingsView: View {
     private func caption(_ text: String) -> some View {
         Text(text)
             .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DesignTokens.Aurora.muted)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    // MARK: - Master toggle
-
-    private var masterToggleSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(title: "通用", systemImage: "gear")
-            SettingsCard(spacing: 10) {
-                SettingsToggleRow(
-                    title: "启用窗口布局",
-                    description: "控制布局快捷键、键盘径向菜单与拖拽吸附。鼠标映射独立生效。",
-                    isOn: $settings.windowLayoutEnabled
-                )
-            }
-        }
     }
 
     // MARK: - Radial menu
@@ -99,7 +83,7 @@ struct WindowLayoutSettingsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(category.title)
                             .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
                             .padding(.leading, 2)
                         SettingsCard(spacing: 0, contentInsets: Self.shortcutCardInsets) {
                             ForEach(Array(actions.enumerated()), id: \.element.rawValue) { index, action in
@@ -135,7 +119,7 @@ struct WindowLayoutSettingsView: View {
         HStack(spacing: DesignTokens.Settings.formRowGap) {
             Image(systemName: validatedIcon(action))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(DesignTokens.Aurora.brandGradient)
+                .foregroundStyle(DesignTokens.Aurora.tint)
                 .frame(width: 22)
             Text(action.displayName)
                 .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
@@ -222,7 +206,7 @@ private struct KeyTriggerRecorderView: View {
                     RoundedRectangle(cornerRadius: DesignTokens.Settings.navItemRadius + 2, style: .continuous)
                         .strokeBorder(
                             isRecording
-                            ? AnyShapeStyle(DesignTokens.Aurora.brandGradient)
+                            ? AnyShapeStyle(DesignTokens.Aurora.accent)
                             : AnyShapeStyle(DesignTokens.Aurora.cardBorder),
                             lineWidth: isRecording ? 1.5 : 1
                         )
@@ -295,5 +279,38 @@ private struct KeyTriggerRecorderView: View {
         isRecording = false
         isGlobalRecording = false
         HotkeyManager.shared.endRecording()
+    }
+}
+
+struct LayoutGuide: View {
+    @State private var action: WindowLayoutAction = .rightHalf
+    private let items: [WindowLayoutAction] = [
+        .topLeft, .topHalf, .topRight, .leftHalf, .fullScreen,
+        .rightHalf, .bottomLeft, .bottomHalf, .bottomRight
+    ]
+    var body: some View {
+        SettingsCard {
+            HStack(spacing: 22) {
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(44)), count: 3), spacing: 5) {
+                    ForEach(items) { item in
+                        Button { action = item } label: {
+                            LayoutGlyph(action: item).frame(width: 23, height: 16).frame(width: 44, height: 32)
+                                .foregroundStyle(action == item ? DesignTokens.Aurora.tint : DesignTokens.Aurora.muted)
+                                .background(action == item ? DesignTokens.Aurora.selected : DesignTokens.Aurora.pageBackground,
+                                            in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain).help(item.displayName)
+                        .accessibilityAddTraits(item == action ? .isSelected : [])
+                    }
+                }.frame(width: 148)
+                RadialDial(center: CGPoint(x: 56, y: 56), activeAction: action)
+                    .frame(width: 112, height: 112)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(action.displayName).font(.headline)
+                    Text("点击左侧布局预览方向。鼠标映射独立生效。")
+                        .foregroundStyle(DesignTokens.Aurora.muted).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 }

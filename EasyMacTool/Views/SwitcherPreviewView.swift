@@ -3,16 +3,17 @@ import SwiftUI
 /// 切换器大预览面板内容：等比放大的窗口预览图 + 玻璃圆角背景 + 底部标题。
 /// 无缓存预览的离屏窗口回退到应用图标，并按开关叠加状态角标。
 struct SwitcherPreviewView: View {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
     @ObservedObject var item: WindowItem
     /// 是否显示离屏状态角标（复用全局角标开关）。
     var showStatusBadges: Bool = true
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(.ultraThinMaterial)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(DesignTokens.Aurora.cardSurface.opacity(opaque ? 1 : 0.96))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(DesignTokens.Aurora.cardBorder, lineWidth: 1)
                 )
 
@@ -54,7 +55,7 @@ struct SwitcherPreviewView: View {
         } else {
             Image(systemName: "rectangle.slash")
                 .font(.system(size: 60))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
         }
     }
 

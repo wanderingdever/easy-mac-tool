@@ -116,7 +116,7 @@ private final class ToolTipContentView: NSView {
         path.stroke()
 
         let attrs: [NSAttributedString.Key: Any] = [
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: WarmPalette.ink,
             .font: NSFont.systemFont(ofSize: 11, weight: .medium)
         ]
         let size = text.size(withAttributes: attrs)

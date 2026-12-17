@@ -5,9 +5,7 @@ import ServiceManagement
 import SwiftUI
 import os
 
-/// 权限设置（Aurora v2）：通用卡片 + 权限卡片列表。
 /// 权限卡片带状态胶囊（已授权 = 绿渐变 / 未授权 = 红），
-/// 「请求权限」为品牌渐变主按钮，与全应用 Aurora 语言一致。
 struct PermissionsSettingsView: View {
     nonisolated private static let logger = Logger(subsystem: "com.easymactool", category: "PermissionsSettings")
     @State private var launchAtLogin = false
@@ -60,7 +58,7 @@ struct PermissionsSettingsView: View {
 
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(title: "通用", systemImage: "gear")
+            SettingsSectionHeader(title: "启动设置", systemImage: "gear")
             SettingsCard(spacing: 0) {
                 HStack {
                     Text("开机时自动启动")
@@ -88,7 +86,7 @@ struct PermissionsSettingsView: View {
             SettingsSectionHeader(title: "权限", systemImage: "checkmark.shield")
             Text("需要以下权限才能正常运行，点击「请求权限」后会调用系统 API 并打开系统设置。完成授权并回到本窗口后，状态会自动刷新。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 560, alignment: .leading)
                 .padding(.horizontal, 4)
@@ -141,7 +139,7 @@ struct PermissionsSettingsView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("授权后若功能仍不生效，请在系统设置中确认授权已勾选，然后重启 EasyMacTool。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 560, alignment: .leading)
             borderlessLinkButton("重启 EasyMacTool") {
@@ -169,7 +167,7 @@ struct PermissionsSettingsView: View {
             }
             Text("CDHash 与签名方式用于排查「系统设置已授权但本应用仍读到未授权」。本应用使用开发签名，每次重新构建都会改变 CDHash；TCC 记录若不匹配，可用权限卡片上的「重置本应用的授权记录」清除旧记录后重新授权。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 560, alignment: .leading)
                 .padding(.horizontal, 4)
@@ -180,7 +178,7 @@ struct PermissionsSettingsView: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(label)
                 .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .frame(width: 140, alignment: .leading)
             Text(value)
                 .scaledSystemFont(11, relativeTo: .caption)
@@ -208,7 +206,6 @@ struct PermissionsSettingsView: View {
         let isGranted = granted == true
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: DesignTokens.Settings.permCardGap) {
-                // 权限图标：渐变淡底 chip，统一品牌语言。
                 AuroraIconChip(systemName: icon, size: 34)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
@@ -219,9 +216,8 @@ struct PermissionsSettingsView: View {
                     }
                     Text(description)
                         .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                     HStack(spacing: DesignTokens.Settings.permActionsGap + 2) {
-                        // 「请求权限」：品牌渐变主按钮，只请求本项权限 + 跳转系统设置。
                         Button("请求权限") {
                             requestPermission(kind)
                         }
@@ -245,7 +241,7 @@ struct PermissionsSettingsView: View {
             if let footnote {
                 Text(footnote)
                     .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 40)
             }
@@ -307,7 +303,7 @@ struct PermissionsSettingsView: View {
                 }
                 Text(description)
                     .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -330,9 +326,9 @@ struct PermissionsSettingsView: View {
         case .some(true):
             text = "已授权"; icon = "checkmark"; bg = DesignTokens.Colors.success
         case .some(false):
-            text = "未授权"; icon = "exclamationmark"; bg = DesignTokens.Colors.error
+            text = "未授权"; icon = "exclamationmark"; bg = Color(nsColor: WarmPalette.rgb(0xB22F29))
         case .none:
-            text = "未知"; icon = "questionmark"; bg = Color(nsColor: .secondaryLabelColor)
+            text = "未知"; icon = "questionmark"; bg = Color(nsColor: WarmPalette.rgb(0x665950))
         }
         return HStack(spacing: 3) {
             Image(systemName: icon)

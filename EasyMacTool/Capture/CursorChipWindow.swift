@@ -115,7 +115,7 @@ private class ChipView: NSView {
         path.stroke()
 
         let attrs: [NSAttributedString.Key: Any] = [
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: WarmPalette.ink,
             .font: Self.font,
             .paragraphStyle: Self.paragraphStyle
         ]

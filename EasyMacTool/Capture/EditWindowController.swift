@@ -3237,6 +3237,23 @@ class ToolbarView: NSView {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 8, yRadius: 8)
         AdaptiveChrome.toolbarBackground.setFill()
         path.fill()
+        // Keep the persisted order and the original button hit rectangles.
+        let outputs: Set<ToolbarItemID> = [.save, .pin, .record, .close, .confirm]
+        func group(_ id: ToolbarItemID) -> Int {
+            if outputs.contains(id) { return 2 }
+            return id.kind == .toggleTool ? 0 : 1
+        }
+        AdaptiveChrome.separator.setFill()
+        for (a, b) in zip(items, items.dropFirst()) where group(a) != group(b) {
+            guard let next = buttons[b]?.frame else { continue }
+            let halfGap = Self.buttonSpacing / 2
+            switch orientation {
+            case .horizontal:
+                NSRect(x: next.minX - halfGap, y: next.midY - 9, width: 1, height: 18).fill()
+            case .vertical:
+                NSRect(x: next.midX - 9, y: next.maxY + halfGap, width: 18, height: 1).fill()
+            }
+        }
     }
 
     @objc private func buttonTapped(_ sender: ToolButton) {
@@ -3610,7 +3627,7 @@ private final class ScrollCaptureControlView: NSView {
             frame: bounds.insetBy(dx: 6, dy: 6),
             symbolName: "arrow.up.and.down.text.horizontal",
             normalColor: .labelColor,
-            selectedColor: accentGreen
+            selectedColor: WarmPalette.accent
         )
         button.isSelected = true
         button.target = self
@@ -3692,8 +3709,8 @@ private final class ScrollCropControlView: NSView {
         let button = ToolButton(
             frame: bounds.insetBy(dx: 6, dy: 6),
             symbolName: "checkmark",
-            normalColor: accentGreen,
-            selectedColor: accentGreen
+            normalColor: WarmPalette.accent,
+            selectedColor: WarmPalette.accent
         )
         button.hoverTip = L10n.tipScrollCropConfirm
         button.target = self
@@ -4086,7 +4103,7 @@ private final class EmojiChoiceView: NSView {
             (isSelected ? AdaptiveChrome.selectedFill : AdaptiveChrome.subtleFill).setFill()
             bg.fill()
             if isSelected {
-                accentGreen.setStroke()
+                WarmPalette.accent.setStroke()
                 bg.lineWidth = 1.4
                 bg.stroke()
             }
@@ -4173,13 +4190,13 @@ private final class MoreOptionsButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let emphasized = isHovering || isHighlighted || isActive
-        contentTintColor = isActive ? accentGreen : (emphasized ? .labelColor : .secondaryLabelColor)
+        contentTintColor = isActive ? WarmPalette.accent : (emphasized ? .labelColor : .secondaryLabelColor)
         if emphasized {
             let bg = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 7, yRadius: 7)
             (isActive ? AdaptiveChrome.selectedFill : AdaptiveChrome.subtleFill).setFill()
             bg.fill()
             if isActive {
-                accentGreen.setStroke()
+                WarmPalette.accent.setStroke()
                 bg.lineWidth = 1.2
                 bg.stroke()
             }
@@ -4850,7 +4867,7 @@ private final class ArrowStyleButtonView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let color = isSelected ? accentGreen : NSColor.secondaryLabelColor
+        let color = isSelected ? WarmPalette.accent : NSColor.secondaryLabelColor
         color.setFill()
         color.setStroke()
 
@@ -5018,7 +5035,7 @@ private class ColorSwatchView: NSView {
         if isSelected {
             // Draw green selection ring
             let ring = NSBezierPath(ovalIn: bounds)
-            accentGreen.setStroke()
+            WarmPalette.accent.setStroke()
             ring.lineWidth = 2
             ring.stroke()
         }
@@ -5064,7 +5081,7 @@ private class ColorSwatchView: NSView {
 
         if isSelected {
             let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 0.75, dy: 0.75))
-            accentGreen.setStroke()
+            WarmPalette.accent.setStroke()
             ring.lineWidth = 2
             ring.stroke()
         }
@@ -5228,7 +5245,7 @@ final class HUDSlider: NSControl {
                 leftHeight: trackLeftHeight,
                 rightHeight: fillRightHeight
             )
-            accentGreen.withAlphaComponent(0.18 * enabledAlpha).setFill()
+            WarmPalette.accent.withAlphaComponent(0.18 * enabledAlpha).setFill()
             fillPath.fill()
         }
 
@@ -5254,7 +5271,7 @@ final class HUDSlider: NSControl {
         shadow.shadowBlurRadius = 2.5
         shadow.shadowOffset = NSSize(width: 0, height: -1)
         shadow.set()
-        NSColor.controlBackgroundColor.withAlphaComponent(enabledAlpha).setFill()
+        WarmPalette.surface.withAlphaComponent(enabledAlpha).setFill()
         knobPath.fill()
         NSGraphicsContext.restoreGraphicsState()
 
@@ -5510,7 +5527,7 @@ private final class ShapeFillModeSegmentedControl: NSView {
             let segmentRect = NSRect(x: x, y: rect.minY, width: width, height: rect.height)
             if mode == selectedMode {
                 let selected = NSBezierPath(roundedRect: segmentRect.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-                accentGreen.setFill()
+                WarmPalette.accent.setFill()
                 selected.fill()
             } else if index > 0 {
                 AdaptiveChrome.separator.setStroke()
@@ -5601,11 +5618,11 @@ private final class ShapeStrokeStyleButtonView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let color = isSelected ? accentGreen : NSColor.secondaryLabelColor
+        let color = isSelected ? WarmPalette.accent : NSColor.secondaryLabelColor
 
         if isSelected {
             let bg = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 7, yRadius: 7)
-            accentGreen.withAlphaComponent(0.12).setFill()
+            WarmPalette.accent.withAlphaComponent(0.12).setFill()
             bg.fill()
         }
 
@@ -5742,7 +5759,7 @@ private final class HUDCheckboxButton: NSButton {
         let boxPath = NSBezierPath(roundedRect: boxRect, xRadius: 4, yRadius: 4)
 
         if state == .on {
-            accentGreen.withAlphaComponent(enabledAlpha).setFill()
+            WarmPalette.accent.withAlphaComponent(enabledAlpha).setFill()
         } else {
             AdaptiveChrome.subtleFill
                 .withAlphaComponent((isHighlighted ? 1.0 : 0.72) * enabledAlpha)
@@ -6186,7 +6203,7 @@ private class BeautifySwatchView: NSView {
 
         if isSelected {
             let ring = NSBezierPath(ovalIn: bounds)
-            accentGreen.setStroke()
+            WarmPalette.accent.setStroke()
             ring.lineWidth = 2
             ring.stroke()
         }
@@ -6206,7 +6223,7 @@ final class SelectionChromeOverlay: NSView {
     private(set) var selectionRectInView: NSRect = .zero
     private(set) var isActiveAndVisible: Bool = false
 
-    private let accentColor = NSColor(red: 0, green: 212.0/255.0, blue: 106.0/255.0, alpha: 1.0)
+    private let accentColor = WarmPalette.accent
     private let handleSize: CGFloat = 8
     private let handleHitSize: CGFloat = 12
     private let borderWidth: CGFloat = 2.0

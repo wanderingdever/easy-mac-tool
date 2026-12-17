@@ -93,14 +93,14 @@ final class ToolbarItemTile: NSView {
     private var iconColor: NSColor {
         switch itemID {
         case .close:   return toolbarDangerRed
-        case .confirm: return accentGreen
+        case .confirm: return WarmPalette.accent
         default:       return NSColor.labelColor
         }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let body = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7)
-        NSColor.controlBackgroundColor.setFill()
+        WarmPalette.surface.setFill()
         body.fill()
         NSColor.separatorColor.setStroke()
         body.lineWidth = 1
@@ -321,7 +321,7 @@ final class ToolbarSlotGridView: NSView {
                 width: 3,
                 height: Self.tile
             )
-            accentGreen.setFill()
+            WarmPalette.accent.setFill()
             NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
         }
     }
@@ -523,13 +523,8 @@ final class ToolbarLayoutPreviewView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let b = bounds
 
-        // Backdrop — a soft lake-ish gradient standing in for a screenshot.
-        if let gradient = NSGradient(colors: [
-            NSColor(srgbRed: 0.17, green: 0.33, blue: 0.50, alpha: 1),
-            NSColor(srgbRed: 0.13, green: 0.42, blue: 0.45, alpha: 1),
-        ]) {
-            gradient.draw(in: b, angle: -90)
-        }
+        WarmPalette.sidebar.setFill()
+        b.fill()
 
         let selection = selectionRect(in: b)
         guard selection.width > 20, selection.height > 20 else { return }
@@ -537,7 +532,7 @@ final class ToolbarLayoutPreviewView: NSView {
         let dashed = NSBezierPath(rect: selection)
         dashed.lineWidth = 1.5
         dashed.setLineDash([5, 3], count: 2, phase: 0)
-        accentGreen.setStroke()
+        WarmPalette.accent.setStroke()
         dashed.stroke()
         drawHandles(around: selection)
     }
@@ -605,7 +600,7 @@ final class ToolbarLayoutPreviewView: NSView {
             NSPoint(x: rect.maxX, y: rect.midY), NSPoint(x: rect.minX, y: rect.maxY),
             NSPoint(x: rect.midX, y: rect.maxY), NSPoint(x: rect.maxX, y: rect.maxY),
         ]
-        accentGreen.setFill()
+        WarmPalette.accent.setFill()
         for point in points {
             let dot = NSRect(x: point.x - 2.5, y: point.y - 2.5, width: 5, height: 5)
             NSBezierPath(ovalIn: dot).fill()
@@ -675,7 +670,7 @@ private final class ToolbarPreviewStripView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let body = NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7)
-        NSColor(white: 0.12, alpha: 0.95).setFill()
+        AdaptiveChrome.toolbarBackground.setFill()
         body.fill()
 
         for (index, id) in items.enumerated() {
@@ -697,8 +692,8 @@ private final class ToolbarPreviewStripView: NSView {
             let color: NSColor
             switch id {
             case .close:   color = toolbarDangerRed
-            case .confirm: color = accentGreen
-            default:       color = .white
+            case .confirm: color = WarmPalette.accent
+            default:       color = WarmPalette.ink
             }
             if let icon = tintedSymbol(id.symbolName, pointSize: 9, color: color) {
                 let size = icon.size

@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 系统监控设置页（Aurora v2）：总开关 + 采样配置 + 菜单栏指标编排 + 面板可见性。
 struct SystemMonitorSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
     @State private var metricDropTarget: MenuBarMetric?
@@ -10,11 +9,15 @@ struct SystemMonitorSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
-                masterSection
                 if settings.systemMonitorEnabled {
+                    MonitorPreview(metrics: orderedMetrics.filter { settings.menuBarMetrics[$0.settingsKey] == true },
+                                   unit: TemperatureUnit(rawValue: settings.temperatureUnit) ?? .celsius)
                     samplingSection
                     menuBarMetricsSection
                     showSectionsSection
+                } else {
+                    ContentUnavailableView("系统监控已关闭", systemImage: "gauge",
+                                           description: Text("开启后可查看实时数据并配置菜单栏指标。"))
                 }
             }
             .padding(DesignTokens.Settings.contentPadding)
@@ -23,29 +26,6 @@ struct SystemMonitorSettingsView: View {
         .background(DesignTokens.Aurora.pageBackground)
         .onAppear { SystemMonitor.shared.panelDidAppear() }
         .onDisappear { SystemMonitor.shared.panelDidDisappear() }
-    }
-
-    // MARK: - Total switch
-
-    private var masterSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(title: "通用", systemImage: "gear")
-            SettingsCard {
-                SettingsToggleRow(
-                    title: "启用系统监控",
-                    description: "关闭时不采样、不监控、不占用任何资源。开启后在菜单栏显示实时指标。",
-                    isOn: Binding(
-                        get: { settings.systemMonitorEnabled },
-                        set: { newValue in
-                            if settings.systemMonitorEnabled != newValue {
-                                settings.systemMonitorEnabled = newValue
-                                SystemMonitor.shared.setEnabled(newValue, interval: settings.monitorInterval)
-                            }
-                        }
-                    )
-                )
-            }
-        }
     }
 
     // MARK: - Sampling
@@ -108,7 +88,7 @@ struct SystemMonitorSettingsView: View {
             SettingsCard {
                 Text("选择要在菜单栏显示的指标，可按住拖拽排序。")
                     .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                 ForEach(orderedMetrics) { metric in
                     metricRow(metric: metric)
                     if metric != orderedMetrics.last {
@@ -129,7 +109,7 @@ struct SystemMonitorSettingsView: View {
     private func metricRow(metric: MenuBarMetric) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "line.3.horizontal")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .padding(4)
                 .contentShape(Rectangle())
                 .draggable(MenuBarMetricDrag(metric: metric))
@@ -137,7 +117,7 @@ struct SystemMonitorSettingsView: View {
                 .accessibilityLabel("拖动\(metric.title)")
             Image(systemName: metric.symbolName)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .frame(width: 20)
             Text(metric.title)
                 .scaledSystemFont(DesignTokens.SettingsTypography.toggleTitle, weight: .medium)
@@ -152,7 +132,7 @@ struct SystemMonitorSettingsView: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
-        .background(metricDropTarget == metric ? Color.accentColor.opacity(0.12) : .clear)
+        .background(metricDropTarget == metric ? DesignTokens.Aurora.tint.opacity(0.12) : .clear)
         .dropDestination(for: MenuBarMetricDrag.self) { items, _ in
             metricDropTarget = nil
             guard let source = items.first?.metric,
@@ -225,5 +205,37 @@ private struct MenuBarMetricDrag: Codable, Transferable {
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: UTType(exportedAs: "com.easy.easymactool.menu-bar-metric",
                                                    conformingTo: .data))
+    }
+}
+
+private struct MonitorPreview: View {
+    @ObservedObject private var monitor = SystemMonitor.shared
+    let metrics: [MenuBarMetric]
+    let unit: TemperatureUnit
+
+    var body: some View {
+        SettingsCard {
+            HStack {
+                Text("菜单栏预览").font(.headline)
+                Spacer()
+                Image(systemName: "bolt.square.fill")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    MetricLabel(snapshot: monitor.snapshot, metrics: metrics, unit: unit)
+                        .fixedSize()
+                }.frame(height: 26)
+            }
+            SettingsRowDivider()
+            MonitorSummary(snapshot: monitor.snapshot).frame(maxWidth: 350)
+        }
+    }
+
+    private struct MetricLabel: NSViewRepresentable {
+        let snapshot: SystemSnapshot
+        let metrics: [MenuBarMetric]
+        let unit: TemperatureUnit
+        func makeNSView(context: Context) -> NSTextField { NSTextField(labelWithString: "") }
+        func updateNSView(_ view: NSTextField, context: Context) {
+            view.attributedStringValue = MenuBarMetricsRenderer.attributed(for: snapshot, metrics: metrics, temperatureUnit: unit)
+        }
     }
 }

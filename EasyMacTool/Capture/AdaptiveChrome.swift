@@ -7,77 +7,15 @@ import AppKit
 /// `CGColor` resolves the color once, so layer-backed views must resolve again
 /// from `viewDidChangeEffectiveAppearance`
 enum AdaptiveChrome {
-    static let floatingBackground = NSColor(
-        name: NSColor.Name("EasyMacTool.floatingBackground")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor(white: 0.15, alpha: 0.94)
-            : NSColor(white: 0.98, alpha: 0.96)
-    }
-
-    static let toolbarBackground = NSColor(
-        name: NSColor.Name("EasyMacTool.toolbarBackground")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor(white: 0.12, alpha: 0.90)
-            : NSColor(white: 0.97, alpha: 0.94)
-    }
-
-    static let panelBackground = NSColor(
-        name: NSColor.Name("EasyMacTool.panelBackground")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor(calibratedRed: 0.13, green: 0.14, blue: 0.16, alpha: 0.98)
-            : NSColor(calibratedRed: 0.97, green: 0.975, blue: 0.985, alpha: 0.98)
-    }
-
-    static let popoverBackground = NSColor(
-        name: NSColor.Name("EasyMacTool.popoverBackground")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor(calibratedRed: 0.12, green: 0.13, blue: 0.15, alpha: 1)
-            : NSColor(calibratedWhite: 0.99, alpha: 1)
-    }
-
-    static let cardBackground = NSColor(
-        name: NSColor.Name("EasyMacTool.cardBackground")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor.white.withAlphaComponent(0.06)
-            : NSColor.black.withAlphaComponent(0.055)
-    }
-
-    static let border = NSColor(
-        name: NSColor.Name("EasyMacTool.border")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor.white.withAlphaComponent(0.16)
-            : NSColor.black.withAlphaComponent(0.16)
-    }
-
-    static let subtleFill = NSColor(
-        name: NSColor.Name("EasyMacTool.subtleFill")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor.white.withAlphaComponent(0.10)
-            : NSColor.black.withAlphaComponent(0.08)
-    }
-
-    static let selectedFill = NSColor(
-        name: NSColor.Name("EasyMacTool.selectedFill")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor.white.withAlphaComponent(0.15)
-            : NSColor.black.withAlphaComponent(0.10)
-    }
-
-    static let separator = NSColor(
-        name: NSColor.Name("EasyMacTool.separator")
-    ) { appearance in
-        isDark(appearance)
-            ? NSColor.white.withAlphaComponent(0.20)
-            : NSColor.black.withAlphaComponent(0.16)
-    }
+    static let floatingBackground = WarmPalette.surface
+    static let toolbarBackground = WarmPalette.surface
+    static let panelBackground = WarmPalette.page
+    static let popoverBackground = WarmPalette.surface
+    static let cardBackground = WarmPalette.sidebar
+    static let border = WarmPalette.line
+    static let subtleFill = WarmPalette.ink.withAlphaComponent(0.07)
+    static let selectedFill = WarmPalette.selection
+    static let separator = WarmPalette.line
 
     static func isDark(_ appearance: NSAppearance) -> Bool {
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua

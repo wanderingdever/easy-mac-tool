@@ -114,26 +114,23 @@ nonisolated enum ToastWindow {
         panel.isMovable = false
         panel.isMovableByWindowBackground = false
 
-        let container = NSView(
-            frame: NSRect(x: 0, y: 0, width: width, height: height)
-        )
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 10
-        container.layer?.masksToBounds = true
-        // Semi-transparent dark backdrop; a frosted-glass material can be
-        // layered on later without changing the API.
-        container.layer?.backgroundColor = NSColor(white: 0, alpha: 0.72).cgColor
+        let container = AdaptiveChromeSurfaceView(style: .floating, cornerRadius: 16, borderWidth: 1)
+        container.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        let icon = NSImageView(frame: NSRect(x: 14, y: 13, width: 18, height: 18))
+        icon.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil)
+        icon.contentTintColor = WarmPalette.accent
+        container.addSubview(icon)
 
         let label = NSTextField(labelWithString: message)
         label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .white
+        label.textColor = WarmPalette.ink
         label.alignment = .center
         label.lineBreakMode = .byTruncatingTail
         label.cell?.truncatesLastVisibleLine = true
         label.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 38),
             label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
             label.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])

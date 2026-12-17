@@ -38,14 +38,22 @@ struct CaptureSettingsView: View {
     @State private var presetPickedAt = Date.distantPast
     @FocusState private var filenameFocusTarget: FilenameField?
 
+    private enum Page: String, CaseIterable {
+        case screenshot = "截图", recording = "录屏", save = "保存与命名", shortcuts = "快捷键", toolbar = "工具栏"
+    }
+    @State private var page: Page = .screenshot
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
-                screenshotSection
-                recordingSection
-                saveNamingSection
-                shortcutSection
-                toolbarSection
+                SettingsTabs(pages: Page.allCases, selection: $page)
+                switch page {
+                case .screenshot: screenshotSection
+                case .recording: recordingSection
+                case .save: saveNamingSection
+                case .shortcuts: shortcutSection
+                case .toolbar: toolbarSection
+                }
             }
             .padding(DesignTokens.Settings.contentPadding)
             .frame(maxWidth: .infinity, alignment: .top)
@@ -103,7 +111,7 @@ struct CaptureSettingsView: View {
                         .foregroundStyle(.primary)
                     Text("倒计时截图快捷键触发后等待秒数，Esc 可取消。")
                         .scaledSystemFont(11, relativeTo: .caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 Spacer(minLength: 0)
                 Stepper(value: captureBinding.countdownSeconds, in: 3...10) {
@@ -120,7 +128,7 @@ struct CaptureSettingsView: View {
                         .foregroundStyle(.primary)
                     Text("「预设区域截图」快捷键的固定选区大小（逻辑点）。")
                         .scaledSystemFont(11, relativeTo: .caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 Spacer(minLength: 0)
                 Stepper(value: captureBinding.presetAreaWidth, in: 50...4000, step: 10) {
@@ -130,7 +138,7 @@ struct CaptureSettingsView: View {
                         .frame(width: 44, alignment: .trailing)
                 }
                 Text("×")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                 Stepper(value: captureBinding.presetAreaHeight, in: 50...4000, step: 10) {
                     Text("\(captureBinding.presetAreaHeight.wrappedValue)")
                         .scaledSystemFont(12)
@@ -175,7 +183,7 @@ struct CaptureSettingsView: View {
                         .foregroundStyle(.primary)
                     Text("开始录制前等待的秒数，Esc 可取消；0 表示立即开始。")
                         .scaledSystemFont(11, relativeTo: .caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 Spacer(minLength: 0)
                 Stepper(value: recordingCountdownBinding, in: 0...10) {
@@ -192,7 +200,7 @@ struct CaptureSettingsView: View {
                         .foregroundStyle(.primary)
                     Text("录制结束后按所选方式保存。手动选择会弹出保存面板。")
                         .scaledSystemFont(11, relativeTo: .caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Aurora.muted)
                 }
                 Spacer(minLength: 0)
                 Picker("", selection: recordingSavePreferenceBinding) {
@@ -268,7 +276,7 @@ struct CaptureSettingsView: View {
                 Text("\(Int(windowShadowSize.rounded()))")
                     .scaledSystemFont(12)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
             Slider(
                 value: windowShadowSizeBinding,
@@ -280,10 +288,10 @@ struct CaptureSettingsView: View {
             WindowShadowPreview(shadowSize: CGFloat(windowShadowSize), isEnabled: windowShadowEnabled)
             Text(L10n.windowShadowSizeHint)
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
             Text("仅对点选窗口的截图生效，区域截图不添加阴影。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
         }
     }
 
@@ -320,7 +328,7 @@ struct CaptureSettingsView: View {
                 Text("\(Int(lastBeautifyPadding.rounded()))")
                     .scaledSystemFont(12)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
             }
             Slider(
                 value: lastBeautifyPaddingBinding,
@@ -343,7 +351,7 @@ struct CaptureSettingsView: View {
                 .foregroundStyle(.primary)
             Text(L10n.screenshotQualitySubtitle)
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
             SettingsRowDivider()
             qualityPickerRow(
                 title: L10n.screenshotQualitySaveLabel,
@@ -400,7 +408,7 @@ struct CaptureSettingsView: View {
                 .foregroundStyle(.primary)
             Text(L10n.filenameRuleSubtitle)
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
             SettingsRowDivider()
             HStack {
                 Text(L10n.filenameRulePresetLabel)
@@ -489,7 +497,7 @@ struct CaptureSettingsView: View {
                 .foregroundStyle(.primary)
             Text("在所有应用中生效，需至少一个修饰键（⌘⌥⌃⇧）或功能键。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 560, alignment: .leading)
             SettingsRowDivider()
@@ -534,14 +542,14 @@ struct CaptureSettingsView: View {
                 .foregroundStyle(.primary)
             Text("仅在截图编辑面板打开时生效，支持无修饰键（如直接按字母或回车）。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 560, alignment: .leading)
             ForEach(EditorShortcutGroup.allCases) { group in
                 SettingsRowDivider()
                 Text(group.title)
                     .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel, weight: .semibold)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                     .padding(.top, 2)
                 LazyVGrid(
                     columns: shortcutColumns,
@@ -576,7 +584,7 @@ struct CaptureSettingsView: View {
             SettingsRowDivider()
             Text("Esc 始终可取消截图、Enter 在裁剪阶段确认裁剪（固定，不可修改）。")
                 .scaledSystemFont(DesignTokens.SettingsTypography.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 560, alignment: .leading)
                 .padding(.horizontal, 4)
@@ -839,7 +847,7 @@ struct CaptureSettingsView: View {
                 .font(.system(size: 12).monospaced())
             Text(preview)
                 .scaledSystemFont(11, relativeTo: .caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .monospaced()
@@ -901,7 +909,7 @@ struct CaptureSettingsView: View {
                     .foregroundStyle(.primary)
                 Text(hint)
                     .scaledSystemFont(11, relativeTo: .caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Aurora.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -1074,7 +1082,7 @@ private struct BeautifyPresetSwatch: View {
             .overlay(
                 Circle()
                     .stroke(
-                        isSelected ? Color(red: 0, green: 0.83, blue: 0.42) : Color.white.opacity(0.25),
+                        isSelected ? DesignTokens.Aurora.accent : Color.white.opacity(0.25),
                         lineWidth: isSelected ? 2 : 0.5
                     )
             )
@@ -1147,7 +1155,7 @@ private struct SavePathRow: View {
             }
             Text(path)
                 .scaledSystemFont(11, relativeTo: .caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Aurora.muted)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .monospaced()
