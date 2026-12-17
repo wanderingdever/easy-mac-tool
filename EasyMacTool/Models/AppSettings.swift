@@ -95,9 +95,9 @@ final class AppSettings: ObservableObject {
     @Published var monitorShowPower: Bool = true { didSet { debouncePersist() } }
 
     // MARK: - 窗口布局
-    /// 窗口布局总开关。关闭后不匹配任何布局快捷键、不安装径向监视器（零监听）。
+    /// 控制键盘布局快捷键、修饰键径向菜单与拖拽吸附。
     @Published var windowLayoutEnabled: Bool = false { didSet { debouncePersist() } }
-    /// 径向菜单（按住鼠标中键 + 移动鼠标）是否启用。
+    /// 键盘径向菜单开关。仅在迁移旧配置时决定是否创建中键映射。
     @Published var windowLayoutRadialEnabled: Bool = true { didSet { debouncePersist() } }
     /// 径向菜单的修饰键长按触发（区分左右）。modifiersRaw==0 表示未启用键盘触发。
     @Published var windowLayoutRadialKeyTrigger: RadialKeyTrigger = .none { didSet { debouncePersist() } }

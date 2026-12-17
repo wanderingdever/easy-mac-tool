@@ -218,8 +218,6 @@ final class HotkeyManager {
         if isSwitcherOpen || activeShortcut != nil { onEvent?(.cancel) }
     }
 
-    nonisolated let middleButton = MiddleButtonTap()
-
     /// Marks synthetic events this app posts (clipboard paste), so the tap can
     /// skip them and never re-enter on its own output. "EAST".
     nonisolated static let syntheticMarker: Int64 = 0x4541_5354
@@ -451,14 +449,12 @@ final class HotkeyManager {
 
             var mask: CGEventMask =
                 (1 << CGEventType.keyDown.rawValue) |
-                (1 << CGEventType.flagsChanged.rawValue) |
-                (1 << CGEventType.otherMouseDown.rawValue) |
-                (1 << CGEventType.otherMouseUp.rawValue) |
-                (1 << CGEventType.otherMouseDragged.rawValue)
+                (1 << CGEventType.flagsChanged.rawValue)
             let extended = lifecycleLock.withLock { extendedMask }
             if extended {
                 let extra: [CGEventType] = [.keyUp, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-                                            .leftMouseDragged, .rightMouseDragged, .scrollWheel, .mouseMoved]
+                                            .leftMouseDragged, .rightMouseDragged, .scrollWheel, .mouseMoved,
+                                            .otherMouseDown, .otherMouseUp, .otherMouseDragged]
                 for kind in extra { mask |= 1 << kind.rawValue }
             }
             guard let port = CGEvent.tapCreate(
@@ -477,7 +473,6 @@ final class HotkeyManager {
             lifecycleLock.withLock { tap = port; runLoopSource = source }
             CFRunLoopAddSource(runLoop, source, .commonModes)
             CGEvent.tapEnable(tap: port, enable: true)
-            DispatchQueue.main.async { RadialLayoutController.shared.refreshTapStatus() }
 
             if lifecycleLock.withLock({ shouldStopTapThread }) {
                 CGEvent.tapEnable(tap: port, enable: false)
@@ -488,7 +483,6 @@ final class HotkeyManager {
             }
 
             CGEvent.tapEnable(tap: port, enable: false)
-            middleButton.reset("监听已重启")
             CFRunLoopRemoveSource(runLoop, source, .commonModes)
             if clearEventTapThread() { restartOnMain() }
         }
@@ -520,7 +514,6 @@ final class HotkeyManager {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             input.reset()
             input.health.update { $0.timeouts &+= 1 }
-            middleButton.reset("系统暂停了事件监听")
             let currentTap = lifecycleLock.withLock { shouldStopTapThread ? nil : tap }
             if let currentTap { CGEvent.tapEnable(tap: currentTap, enable: true) }
             return Unmanaged.passUnretained(event)
@@ -536,10 +529,6 @@ final class HotkeyManager {
         if type != .keyDown && type != .flagsChanged && !Self.routeMirror.isRecording {
             if input.route(type, event) { return nil }
             if event.type != type { return Unmanaged.passUnretained(event) }
-        }
-        if type == .otherMouseDown || type == .otherMouseUp || type == .otherMouseDragged {
-            return middleButton.consume(type, event, recording: Self.routeMirror.isRecording)
-                ? nil : Unmanaged.passUnretained(event)
         }
         // 录制快捷键时放行所有键。
         if Self.routeMirror.isRecording {

@@ -7,7 +7,7 @@ import Foundation
 
 /// Raw values are stored in EasyMacTool profiles.
 nonisolated enum MouseAction: String, Codable, CaseIterable, Sendable {
-    case switcher, back, forward, shortcut, launch, clipboard
+    case switcher, radialMenu, back, forward, shortcut, launch, clipboard
     case missionControl, appExpose, nextSpace, previousSpace, showDesktop, launchpad
     case zoomWindow, fullscreen, minimize, closeWindow, hideApp
     case leftClick, rightClick, middleClick, doubleClick, tripleClick
@@ -21,6 +21,7 @@ nonisolated enum MouseAction: String, Codable, CaseIterable, Sendable {
     var title: String {
         switch self {
         case .switcher: "窗口面板（EasyMacTool）"
+        case .radialMenu: "径向菜单"
         case .back: "后退"
         case .forward: "前进"
         case .shortcut: "发送快捷键"
@@ -85,7 +86,7 @@ enum ActionDispatcher {
 
     static func perform(_ action: MouseAction, key: UInt16, flags: UInt64, app: String) {
         switch action {
-        case .switcher, .clipboard, .pan, .twoFingerScroll, .none:
+        case .switcher, .radialMenu, .clipboard, .pan, .twoFingerScroll, .none:
             // Stateful actions are owned by the coordinator / gesture recognizer.
             return
         case .shortcut:

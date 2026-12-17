@@ -51,6 +51,8 @@ nonisolated final class InputHealthMonitor: @unchecked Sendable {
         var movements = 0
         var matches = 0
         var lastButton: Int?
+        var wheelHID = 0
+        var wheelQuartz = 0
         var peak = 0.0
     }
     private let lock = NSLock()
@@ -64,7 +66,6 @@ nonisolated final class InputRouter: @unchecked Sendable {
     struct Snapshot: Sendable {
         var settings = MouseConfiguration()
         var profile = InputProfile()
-        var radial = false
         var generation = 0
         var active: Bool { settings.enabled && !profile.disabled }
     }
@@ -76,6 +77,9 @@ nonisolated final class InputRouter: @unchecked Sendable {
     private let slider = MouseSlider()
     private var heartbeat: Timer?
     private var repeatTimer: Timer?
+    private var radial: RadialPress?
+    private var keyboardRadialActive = false
+    private let onRadial: @MainActor @Sendable (RadialInput) -> Void
     private var presses = [Int:MouseGesture]()
     private var downs = [Int:CGEvent]()
     private var physical: [Int:PhysicalButtonProbe] = [:]
@@ -85,18 +89,49 @@ nonisolated final class InputRouter: @unchecked Sendable {
     private var substitutions: [UInt16:UInt16] = [:]
     private let deliver: (@Sendable (MouseRule) -> Void)?
     private let replay: (CGEvent) -> Void
-    init(deliver: (@Sendable (MouseRule) -> Void)? = nil, replay: @escaping (CGEvent) -> Void = { $0.post(tap: .cgSessionEventTap) }) {
+    init(deliver: (@Sendable (MouseRule) -> Void)? = nil,
+         onRadial: @escaping @MainActor @Sendable (RadialInput) -> Void = { RadialLayoutController.shared.receive($0) },
+         replay: @escaping (CGEvent) -> Void = { $0.post(tap: .cgSessionEventTap) }) {
+        self.onRadial = onRadial
         self.deliver = deliver
         self.replay = replay
     }
     private var lastFocus = 0.0
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
-    func configure(_ settings: MouseConfiguration, profile: InputProfile, radial: Bool) {
+    func configure(_ settings: MouseConfiguration, profile: InputProfile) {
         lock.withLock {
-            pending = Snapshot(settings: settings, profile: profile, radial: radial, generation: pending.generation &+ 1)
+            pending = Snapshot(settings: settings, profile: profile, generation: pending.generation &+ 1)
         }
     }
+    func setKeyboardRadialActive(_ active: Bool) {
+        lock.withLock { keyboardRadialActive = active }
+    }
+
+    private func sendRadial(_ event: RadialInput) {
+        let token = current.generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.lock.withLock({ self.pending.generation == token }) else {
+                self.onRadial(.cancel)
+                return
+            }
+            self.onRadial(event)
+        }
+    }
+
+    private func cancelRadial() {
+        guard radial != nil else { return }
+        radial = nil
+        sendRadial(.cancel)
+    }
+
+    private func advanceRadial(down: UInt64 = 0, up: UInt64 = 0) {
+        guard radial?.advance(down: down, up: up) == true, let radial else { return }
+        health.update { $0.matches &+= 1 }
+        sendRadial(.show(radial.button, radial.drag))
+    }
+
     private func sync() {
         let next = lock.withLock { pending }
         if next.generation != current.generation {
@@ -130,6 +165,7 @@ nonisolated final class InputRouter: @unchecked Sendable {
         health.update { $0.heart = 0 }
     }
     func reset() {
+        cancelRadial()
         for press in presses.values where press.scrolling { phase(.cancelled, dx: 0, dy: 0) }
         repeatTimer?.invalidate()
         repeatTimer = nil
@@ -164,9 +200,21 @@ nonisolated final class InputRouter: @unchecked Sendable {
         let time = now
         for button in Array(presses.keys) {
             guard var press = presses[button] else { continue }
+            if button == 2, let up = radial?.wheelUp {
+                // Allow Quartz to supply the original up edge. If it never
+                // arrives, finish at the HID time, not the end of the grace period.
+                if DispatchTime.now().uptimeNanoseconds >= up.time + 40_000_000 {
+                    finishWheelUp(up.time, at: up.location)
+                }
+                continue
+            }
             physical[button]?.sample()
             if time - press.began > 30 || physical[button]?.released == true {
                 clear(button)
+                continue
+            }
+            if radial?.button == button {
+                if !press.consumed { advanceRadial() }
                 continue
             }
             if let rule = press.tick(at: time, delay: current.settings.delay, interval: current.settings.interval) {
@@ -187,6 +235,7 @@ nonisolated final class InputRouter: @unchecked Sendable {
     }
 
     private func clear(_ button: Int, cancelled: Bool = true) {
+        if radial?.button == button { cancelRadial() }
         if presses[button]?.scrolling == true { phase(cancelled ? .cancelled : .ended, dx:0,dy:0) }
         held.remove(button)
         presses[button] = nil
@@ -198,30 +247,92 @@ nonisolated final class InputRouter: @unchecked Sendable {
     func vendor(_ button: Int, down: Bool?, point: CGPoint, flags: CGEventFlags) {
         sync()
         guard current.active else { return }
+        if button == 2 {
+            wheelButton(down, at: point, flags: flags)
+            return
+        }
         guard let down else { clear(button); return }
         if down {
             _ = begin(button, at: point, flags: flags, event: nil)
         } else { _ = end(button, at: point, event: nil) }
     }
 
-    private func begin(_ button: Int, at point: CGPoint, flags: CGEventFlags, event: CGEvent?) -> Bool {
-        clear(button)
-        health.update { $0.lastButton = button }
+    private func wheelButton(_ down: Bool?, at point: CGPoint, flags: CGEventFlags) {
+        if down == true {
+            health.update { $0.wheelHID &+= 1 }
+            if let up = radial?.wheelUp { finishWheelUp(up.time, at: up.location) }
+            if radial?.button != 2 {
+                // Only supplement a matching radial hold. Other clicks, chords
+                // and unassigned buttons are owned exclusively by Quartz.
+                guard !held.contains(2), radial == nil,
+                      matching(2, flags: flags).contains(where: { $0.action == .radialMenu }) else { return }
+                _ = begin(2, at: point, flags: flags, event: nil)
+            }
+            guard radial?.button == 2 else { return }
+            radial?.hasWheelHID = true
+            physical[2] = nil
+        } else if radial?.hasWheelHID == true {
+            guard down != nil else { clear(2); return }
+            if downs[2] != nil {
+                radial?.wheelUp = (DispatchTime.now().uptimeNanoseconds, point)
+            } else {
+                // A late HID pair can follow a complete Quartz click. Never
+                // replay or dispatch a second short click from HID alone.
+                advanceRadial()
+                if radial?.presented == true { _ = end(2, at: point, event: nil) }
+                else { clear(2) }
+            }
+        }
+    }
+
+    private func finishWheelUp(_ time: UInt64, at point: CGPoint) {
+        guard let up = downs[2]?.copy() else { clear(2); return }
+        up.type = .otherMouseUp
+        up.timestamp = time
+        up.location = point
+        _ = end(2, at: point, event: up)
+    }
+
+    private func matching(_ button: Int, flags: CGEventFlags) -> [MouseRule] {
         let mods = flags.intersection(MouseRule.mask).rawValue
         var candidates = current.profile.rules.filter {
             $0.trigger != .key && $0.button == button && $0.modifiers == mods && ($0.chord.map(held.contains) ?? true)
         }
-        held.insert(button)
+        if radial != nil || lock.withLock({ keyboardRadialActive }) {
+            candidates.removeAll { $0.action == .radialMenu }
+        }
         if candidates.contains(where: { $0.chord != nil }) {
             candidates.removeAll { $0.chord == nil }
-            for c in candidates.compactMap(\.chord) { presses[c]?.consumed = true }
         }
+        return candidates
+    }
+
+    private func begin(_ button: Int, at point: CGPoint, flags: CGEventFlags, event: CGEvent?) -> Bool {
+        if button == 2, let event {
+            health.update { $0.wheelQuartz &+= 1 }
+            if let up = radial?.wheelUp { finishWheelUp(up.time, at: up.location) }
+            if radial?.hasWheelHID == true {
+                // Attach the native event to the same press for short-click replay.
+                // Preserve the timer and drag origin if HID arrived first.
+                if downs[2] == nil { downs[2] = event.copy() }
+                return true
+            }
+        }
+        clear(button)
+        health.update { $0.lastButton = button }
+        let candidates = matching(button, flags: flags)
+        held.insert(button)
+        for c in candidates.compactMap(\.chord) { presses[c]?.consumed = true }
         guard !candidates.isEmpty else { return false }
         // Keep ordinary primary-button drags working for wheel-only bindings.
         let passthrough = button <= 1 && candidates.allSatisfy { [.wheelUp,.wheelDown].contains($0.trigger) }
         if let event, !passthrough {
             guard let copy = event.copy() else { return false }
             downs[button] = copy
+        }
+        if let rule = candidates.first(where: { $0.action == .radialMenu }) {
+            radial = RadialPress(rule: rule, origin: point)
+            sendRadial(.began(button))
         }
         if event == nil { diverted.insert(button) }
         if heartbeat != nil, event != nil, let b = CGMouseButton(rawValue: UInt32(button)) {
@@ -237,8 +348,22 @@ nonisolated final class InputRouter: @unchecked Sendable {
         defer { clear(button, cancelled:false) }
         guard var press = presses[button], downs[button] != nil || diverted.contains(button) else { return false }
         if press.consumed { return true }
-        if let rule = press.tick(at: now, delay: current.settings.delay, interval: current.settings.interval)
-            ?? press.rules.first(where: { $0.trigger == .click && !$0.isPan }) {
+        if radial?.button == button {
+            advanceRadial(down: downs[button]?.timestamp ?? 0, up: event?.timestamp ?? 0)
+            let finished = radial
+            radial = nil
+            if let finished, finished.presented {
+                // A diverted Logitech button can leave the system cursor stationary.
+                let location = press.rawMotion ? (finished.drag.location ?? point) : point
+                sendRadial(.release(location))
+                return true
+            }
+            sendRadial(.click)
+        } else if let rule = press.tick(at: now, delay: current.settings.delay, interval: current.settings.interval) {
+            fire(rule, at: point)
+            return true
+        }
+        if let rule = press.rules.first(where: { $0.trigger == .click && !$0.isPan }) {
             fire(rule, at: point)
         } else if let first = downs[button], let last = event?.copy() {
             guard let down = MouseReplay.tagged(first), let up = MouseReplay.tagged(last) else { return false }
@@ -250,7 +375,15 @@ nonisolated final class InputRouter: @unchecked Sendable {
 
     func vendorMotion(_ dx: Double, _ dy: Double) {
         sync()
-        guard current.active, diverted.contains(5), var press = presses[5], press.tracksMotion else { return }
+        guard current.active, diverted.contains(5), var press = presses[5] else { return }
+        if let radial, radial.button == 5 {
+            let last = press.rawMotion ? (radial.drag.location ?? radial.drag.origin) : radial.drag.origin
+            press.rawMotion = true
+            presses[5] = press
+            radial.drag.move(to: CGPoint(x: last.x + dx, y: last.y + dy))
+            return
+        }
+        guard press.tracksMotion else { return }
         if !press.rawMotion {
             press.rawMotion = true
             press.dx = 0
@@ -277,7 +410,9 @@ nonisolated final class InputRouter: @unchecked Sendable {
 
     private func move(_ event: CGEvent, button: Int) -> Bool {
         guard var press = presses[button], downs[button] != nil || diverted.contains(button) else { return false }
-        if press.tracksMotion && !press.rawMotion {
+        if radial?.button == button {
+            if !press.rawMotion { radial?.drag.move(to: event.location) }
+        } else if press.tracksMotion && !press.rawMotion {
             let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
             let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
             applyMotion(&press, dx: dx, dy: dy, flags: event.flags)
@@ -341,6 +476,10 @@ nonisolated final class InputRouter: @unchecked Sendable {
         switch type {
         case .mouseMoved:
             health.update { $0.movements &+= 1 }
+            if let radial {
+                if presses[radial.button]?.rawMotion != true { radial.drag.move(to: event.location) }
+                return false
+            }
             if p.scroll.enabled && (p.scroll.verticalSlider || p.scroll.horizontalSlider) { slider.hover(event.location, time: start) }
             if let button = diverted.first(where: { presses[$0]?.tracksMotion == true }) { return move(event, button: button) }
         case .scrollWheel:
@@ -374,7 +513,7 @@ nonisolated final class InputRouter: @unchecked Sendable {
         case .leftMouseDown,.rightMouseDown,.otherMouseDown,.leftMouseUp,.rightMouseUp,.otherMouseUp,
              .otherMouseDragged,.leftMouseDragged,.rightMouseDragged:
             let b = Int(event.getIntegerValueField(.mouseEventButtonNumber))
-            guard (0...31).contains(b), !(b == 2 && current.radial) else { return false }
+            guard (0...31).contains(b) else { return false }
             switch type {
             case .leftMouseDown,.rightMouseDown,.otherMouseDown: return begin(b, at: event.location, flags: event.flags, event: event)
             case .leftMouseUp,.rightMouseUp,.otherMouseUp: return end(b, at: event.location, event: event)

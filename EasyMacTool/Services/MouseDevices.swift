@@ -14,6 +14,14 @@ nonisolated enum MouseHID {
         var lookup: [UInt8] { [UInt8(rawValue >> 8), UInt8(truncatingIfNeeded: rawValue)] }
     }
 
+    static func wheelSwitch(_ value: IOHIDValue) -> (device: UInt, down: Bool)? {
+        let element = IOHIDValueGetElement(value)
+        guard IOHIDElementGetUsagePage(element) == 9, IOHIDElementGetUsage(element) == 3 else { return nil }
+        let device = IOHIDElementGetDevice(element)
+        guard IOHIDDeviceConformsTo(device, 1, 2) else { return nil }
+        return (UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()), IOHIDValueGetIntegerValue(value) != 0)
+    }
+
     static func packet(_ address: UInt8, _ feature: UInt8, _ function: UInt8,
                        _ token: UInt8, _ parameters: [UInt8]) -> [UInt8] {
         var data = [UInt8](repeating: 0, count: 20)
@@ -652,6 +660,21 @@ private nonisolated final class MouseTransport: @unchecked Sendable {
     private let output: @MainActor @Sendable (Int,Bool?) -> Void
     private var status = "正在等待罗技 HID++ 设备"
     private var pressed = [Int:Set<UUID>]()
+    private var wheelDevice: UInt?
+
+    // HID Button 3 is the wheel switch. Neither the scroll axis nor the
+    // MagSpeed mode switch should feed a middle-button mapping.
+    private func wheel(_ device: UInt, down: Bool?) {
+        guard !closing else { return }
+        if down == true {
+            guard wheelDevice == nil else { return }
+            wheelDevice = device
+        } else {
+            guard wheelDevice == device else { return }
+            wheelDevice = nil
+        }
+        DispatchQueue.main.async { [output] in output(2, down) }
+    }
 
     init(notify: @escaping @MainActor @Sendable ([MouseHardware], String) -> Void,
          motion: @escaping @MainActor @Sendable (Double, Double) -> Void,
@@ -675,8 +698,20 @@ private nonisolated final class MouseTransport: @unchecked Sendable {
                 guard let context else { return }
                 let owner = Unmanaged<MouseTransport>.fromOpaque(context).takeUnretainedValue()
                 let key = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+                owner.wheel(key, down: nil)
                 owner.endpoints.removeValue(forKey: key)?.forEach { $0.stop(removed: true) }
                 owner.publish()
+            }, context)
+            // Observe the standard button without diverting it or changing
+            // the device's HID++ reporting mode. Also works without HID++.
+            IOHIDManagerSetInputValueMatching(m, [
+                kIOHIDElementUsagePageKey: 9, kIOHIDElementUsageKey: 3
+            ] as CFDictionary)
+            IOHIDManagerRegisterInputValueCallback(m, { context, result, _, value in
+                guard result == 0, let context else { return }
+                guard let edge = MouseHID.wheelSwitch(value) else { return }
+                let owner = Unmanaged<MouseTransport>.fromOpaque(context).takeUnretainedValue()
+                owner.wheel(edge.device, down: edge.down)
             }, context)
             IOHIDManagerRegisterInputReportCallback(m, { context, result, sender, type, reportID, buffer, size in
                 guard result == 0, let sender, let context, type == kIOHIDReportTypeInput,

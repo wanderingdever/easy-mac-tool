@@ -5,60 +5,59 @@ import Testing
 @Suite("Radial input and scrolling capture")
 struct InteractionRegressionTests {
     @Test func middleButtonLifecycle() {
-        var gesture = MiddleButtonGesture()
-        let hold = MiddleButtonGesture.threshold
         for i in 1...60 {
             let now = UInt64(i) * 1_000_000_000
-            gesture.begin(now)
-            #expect(gesture.advance(now + hold - 1) == false)
-            #expect(gesture.release(now + hold - 1) == .click)
-            gesture.begin(now)
-            #expect(gesture.advance(now + hold) == true)
-            #expect(gesture.advance(now + hold + 1) == false)
-            #expect(gesture.release(now + hold + 1) == .finish)
-            #expect(gesture.release(now + hold + 2) == .pass)
+            var gesture = RadialPress(rule: .radialMenu(), origin: .zero, start: now)
+            #expect(gesture.advance(now: now - 1) == false)
+            #expect(gesture.advance(now: now + 179_999_999) == false)
+            #expect(gesture.advance(now: now + 180_000_000) == true)
+            #expect(gesture.advance(now: now + 180_000_001) == false)
         }
-        gesture.begin(0)
-        #expect(gesture.advance(hold) == true)
-        gesture.begin(hold + 1)
-        #expect(gesture.release(hold + 2) == .click)
-        gesture.begin(100)
-        #expect(gesture.release(99) == .cancel)
+        var rule = MouseRule.radialMenu()
+        rule.radialDelayMS = 350
+        var buffered = RadialPress(rule: rule, origin: .zero, start: 0)
+        #expect(buffered.advance(now: 400_000_000, down: 1, up: 200_000_001) == false)
+        #expect(buffered.advance(now: 0, down: 1, up: 350_000_001) == true)
+    }
+
+    private func enableRadial(_ tap: InputRouter) {
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.radialMenu()]))
+        tap.configure(config, profile: config.resolve(""))
     }
 
     @Test @MainActor func middleTapReplaysOnlyShortPairs() throws {
         var replayed: [CGEvent] = []
-        let tap = MiddleButtonTap(replay: { replayed.append($0) })
+        let tap = InputRouter(onRadial: { _ in }, replay: { replayed.append($0) })
         let down = try #require(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
                                         mouseCursorPosition: CGPoint(x: 40, y: 80), mouseButton: .center))
         let up = try #require(CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp,
                                       mouseCursorPosition: CGPoint(x: 41, y: 81), mouseButton: .center))
+        down.flags = []
         down.timestamp = 1_000_000_000
         up.timestamp = down.timestamp + 70_000_000
-        #expect(!tap.consume(.otherMouseDown, down, recording: false))
-        tap.configure(enabled: true)
-        defer { tap.configure(enabled: false) }
-        #expect(!tap.consume(.otherMouseDown, down, recording: true))
-        tap.setKeyboardActive(true)
-        #expect(!tap.consume(.otherMouseDown, down, recording: false))
-        tap.setKeyboardActive(false)
-        #expect(tap.consume(.otherMouseDown, down, recording: false))
-        let interceptedClick = tap.consume(.otherMouseUp, up, recording: false)
+        #expect(!tap.route(.otherMouseDown, down))
+        enableRadial(tap)
+        defer { tap.detach() }
+        tap.setKeyboardRadialActive(true)
+        #expect(!tap.route(.otherMouseDown, down))
+        tap.setKeyboardRadialActive(false)
+        #expect(tap.route(.otherMouseDown, down))
+        let interceptedClick = tap.route(.otherMouseUp, up)
         #expect(interceptedClick)
         #expect(replayed.map(\.type) == [.otherMouseDown, .otherMouseUp])
         for event in replayed {
             #expect(event.getIntegerValueField(.eventSourceUserData) == HotkeyManager.syntheticMarker)
-            #expect(!tap.consume(event.type, event, recording: false))
+            #expect(!tap.route(event.type, event))
         }
         #expect(up.getIntegerValueField(.eventSourceUserData) != HotkeyManager.syntheticMarker)
         up.timestamp = down.timestamp + 300_000_000
-        #expect(tap.consume(.otherMouseDown, down, recording: false))
+        #expect(tap.route(.otherMouseDown, down))
         let motion = try #require(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDragged,
                                           mouseCursorPosition: CGPoint(x: 82, y: 80), mouseButton: .center))
-        #expect(!tap.consume(.otherMouseDragged, motion, recording: false))
+        #expect(!tap.route(.otherMouseDragged, motion))
         #expect(motion.type == .mouseMoved)
-        let interceptedHold = tap.consume(.otherMouseUp, up, recording: false)
-        let interceptedDuplicate = tap.consume(.otherMouseUp, up, recording: false)
+        let interceptedHold = tap.route(.otherMouseUp, up)
+        let interceptedDuplicate = tap.route(.otherMouseUp, up)
         #expect(interceptedHold)
         #expect(!interceptedDuplicate)
         #expect(replayed.count == 2)
@@ -66,46 +65,48 @@ struct InteractionRegressionTests {
 
     @Test @MainActor func holdOpensBeforeReleaseWithoutMovement() async throws {
         var events: [String] = []
-        let tap = MiddleButtonTap(replay: { _ in Issue.record("Long press was replayed") }, deliver: { event in
+        let tap = InputRouter(onRadial: { event in
             switch event {
-            case .button: events.append("down")
+            case .began: events.append("down")
             case .show: events.append("show")
             case .release: events.append("up")
             default: events.append("unexpected")
             }
-        })
+        }, replay: { _ in Issue.record("Long press was replayed") })
         let down = try #require(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
                                         mouseCursorPosition: .zero, mouseButton: .center))
+        down.flags = []
         down.timestamp = 0
-        tap.configure(enabled: true)
-        defer { tap.configure(enabled: false) }
-        #expect(tap.consume(.otherMouseDown, down, recording: false))
+        enableRadial(tap)
+        defer { tap.detach() }
+        #expect(tap.route(.otherMouseDown, down))
         for _ in 0..<50 where events.count < 2 { try await Task.sleep(for: .milliseconds(20)) }
         #expect(events == ["down", "show"])
         let up = try #require(CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp,
                                       mouseCursorPosition: .zero, mouseButton: .center))
-        #expect(tap.consume(.otherMouseUp, up, recording: false))
+        #expect(tap.route(.otherMouseUp, up))
         for _ in 0..<20 where events.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
         #expect(events == ["down", "show", "up"])
     }
 
     @Test @MainActor func middleDragTracksKeyboardHighlightBeforeRelease() async throws {
-        var displayed: MiddleButtonTap.Drag?
-        let tap = MiddleButtonTap(replay: { _ in Issue.record("Long press was replayed") }, deliver: { update in
-            if case .show(let drag) = update { displayed = drag }
-        })
+        var displayed: RadialDrag?
+        let tap = InputRouter(onRadial: { update in
+            if case .show(_, let drag) = update { displayed = drag }
+        }, replay: { _ in Issue.record("Long press was replayed") })
         let center = CGPoint(x: -520, y: 250)
         func mouse(_ type: CGEventType, _ dx: CGFloat, _ dy: CGFloat) throws -> CGEvent {
             try #require(CGEvent(mouseEventSource: nil, mouseType: type,
                                  mouseCursorPosition: CGPoint(x: center.x + dx, y: center.y - dy),
                                  mouseButton: .center))
         }
-        tap.configure(enabled: true)
-        defer { tap.configure(enabled: false) }
+        enableRadial(tap)
+        defer { tap.detach() }
         let down = try mouse(.otherMouseDown, 0, 0)
-        #expect(tap.consume(.otherMouseDown, down, recording: false))
+        down.flags = []
+        #expect(tap.route(.otherMouseDown, down))
         let early = try mouse(.otherMouseDragged, 48, 0)
-        #expect(!tap.consume(.otherMouseDragged, early, recording: false))
+        #expect(!tap.route(.otherMouseDragged, early))
         for _ in 0..<50 where displayed == nil { try await Task.sleep(for: .milliseconds(20)) }
         let drag = try #require(displayed)
         let appKitCenter = RadialSelection.appKitPoint(center)
@@ -123,7 +124,7 @@ struct InteractionRegressionTests {
         ]
         for (dx, dy, expected) in movements {
             let event = try mouse(.otherMouseDragged, dx, dy)
-            #expect(!tap.consume(.otherMouseDragged, event, recording: false))
+            #expect(!tap.route(.otherMouseDragged, event))
             #expect(event.type == .mouseMoved)
             let highlight = mouseSelection.update()
             let keyboard = keyboardSelection.update(at: CGPoint(x: appKitCenter.x + dx, y: appKitCenter.y + dy))
@@ -131,9 +132,9 @@ struct InteractionRegressionTests {
             #expect(highlight == keyboard)
         }
         let up = try mouse(.otherMouseUp, 0, 0)
-        #expect(tap.consume(.otherMouseUp, up, recording: false))
+        #expect(tap.route(.otherMouseUp, up))
         let later = try mouse(.otherMouseDragged, 72, 0)
-        #expect(!tap.consume(.otherMouseDragged, later, recording: false))
+        #expect(!tap.route(.otherMouseDragged, later))
         #expect(later.type == .otherMouseDragged)
         #expect(drag.location == center)
     }

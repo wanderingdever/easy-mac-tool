@@ -5,7 +5,6 @@ import SwiftUI
 /// Window-layout settings (Aurora v2)：总开关 + 径向菜单 + 布局快捷键三张卡片。
 struct WindowLayoutSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
-    @ObservedObject private var radial = RadialLayoutController.shared
     /// 全局录制互斥：同一时刻仅一个录制器可处于录制态。
     @State private var globalRecording = false
 
@@ -40,7 +39,7 @@ struct WindowLayoutSettingsView: View {
             SettingsCard(spacing: 10) {
                 SettingsToggleRow(
                     title: "启用窗口布局",
-                    description: "通过快捷键或径向菜单快速排布当前窗口。关闭后不监听任何布局快捷键、零开销。",
+                    description: "控制布局快捷键、键盘径向菜单与拖拽吸附。鼠标映射独立生效。",
                     isOn: $settings.windowLayoutEnabled
                 )
             }
@@ -51,11 +50,11 @@ struct WindowLayoutSettingsView: View {
 
     private var radialSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(title: "径向菜单", systemImage: "circle.grid.cross")
+            SettingsSectionHeader(title: "键盘径向菜单", systemImage: "circle.grid.cross")
             SettingsCard(spacing: 10) {
                 SettingsToggleRow(
-                    title: "启用径向菜单",
-                    description: "短按保留中键点击。按住 180 毫秒呼出菜单，移动选择方向后松开排布窗口。",
+                    title: "按住修饰键呼出径向菜单",
+                    description: "移动指针选择布局，松开按键应用。鼠标长按请在「鼠标与键盘 → 自定义映射」中设置。",
                     isOn: $settings.windowLayoutRadialEnabled
                 )
                 SettingsRowDivider()
@@ -69,13 +68,6 @@ struct WindowLayoutSettingsView: View {
                     Spacer(minLength: 0)
                 }
                 caption("中心为全屏，四周为上下左右半屏与四角。纯点击（不移动鼠标）不会触发布局。")
-                if settings.windowLayoutEnabled && settings.windowLayoutRadialEnabled {
-                    caption(radial.tapReady ? "中键监听正常 · \(radial.middleStatus)" : "中键监听未就绪，请检查辅助功能授权。")
-                    if let press = radial.lastMiddleButtonPress {
-                        caption("最近中键按下 \(press.formatted(date: .omitted, time: .standard))")
-                    }
-                    caption("若按滚轮后未收到按钮 2，请检查 BetterMouse 或 Logi Options+ 的应用专属映射，设为标准中键。也可使用键盘触发。")
-                }
             }
         }
     }

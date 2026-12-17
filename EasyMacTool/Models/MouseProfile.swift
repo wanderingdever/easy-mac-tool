@@ -22,6 +22,13 @@ nonisolated struct MouseRule: Identifiable, Codable, Equatable, Sendable {
     var focus = false
     var enabled = true
     var bidirectional = false
+    var radialDelayMS: Int?
+    var radialDelay: Int { min(1500, max(100, radialDelayMS ?? 180)) }
+
+    static func radialMenu() -> Self {
+        MouseRule(button: 2, trigger: .hold, action: .radialMenu)
+    }
+
     // Keep the native shortcut in the existing JSON format so backups and
     // older builds can still open all rules.
     var switchesApplications: Bool {
@@ -42,10 +49,19 @@ nonisolated struct MouseRule: Identifiable, Codable, Equatable, Sendable {
         if trigger == .key || other.trigger == .key {
             return trigger == other.trigger && source == other.source
         }
-        return button == other.button && chord == other.chord &&
-            (trigger == other.trigger || isPan || other.isPan)
+        guard button == other.button && chord == other.chord else { return false }
+        if isPan || other.isPan { return true }
+        // The menu owns movement until release. An independent click can
+        // still replace the normal short press.
+        if action == .radialMenu || other.action == .radialMenu {
+            return trigger != .click && other.trigger != .click
+        }
+        return trigger == other.trigger
     }
     var valid: Bool {
+        if action == .radialMenu {
+            return trigger == .hold && (1...31).contains(button) && chord != button
+        }
         if action == .launch && app.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         if action == .shortcut && key > 127 { return false }
         if trigger == .key { return source <= 127 && !isPan }
@@ -112,6 +128,13 @@ nonisolated struct MouseConfiguration: Codable, Equatable, Sendable {
         }
         p.rules = p.resolvedRules
         return p
+    }
+
+    mutating func migrateRadialMenu(enabled: Bool) {
+        let rule = MouseRule.radialMenu()
+        guard enabled, global.rules.count < 512,
+              !global.rules.contains(where: { $0.overlaps(rule) }) else { return }
+        global.rules.insert(rule, at: 0)
     }
 
     // Only the old unmodified global thumb swipe used the same action for

@@ -258,11 +258,11 @@ final class AppCoordinator {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 HotkeyManager.shared.syncRouteMirror()
-                RadialLayoutController.shared.refreshTapStatus()
                 // 辅助功能权限被撤销：CGEventTap 会被系统禁用，快捷键全部失效。
                 // 累计计数，超阈值后重新提示一次，避免静默失效且无反馈。
                 // 未授权时不做 stop/start 抖动（tap 本就建不起来或已失效）。
                 guard AccessibilityChecker.isTrusted else {
+                    RadialLayoutController.shared.clearActiveAction()
                     self.untrustedTickCount += 1
                     if self.untrustedTickCount == 1 {
                         // 刚进入未授权状态：通知 UI 显示权限警示（方案 2.4）。
@@ -523,10 +523,8 @@ final class AppCoordinator {
         }
     }
 
-    /// Enables/disables the radial layout controller based on the current
-    /// settings (master switch + radial sub-switch) and trigger configuration.
+    /// Only the keyboard trigger belongs to window-layout preferences.
     private func syncRadialController(reinstall: Bool = false) {
-        MouseCenter.shared.publish()
         let enabled = settings.windowLayoutEnabled && settings.windowLayoutRadialEnabled
         if enabled {
             RadialLayoutController.shared.start(keyTrigger: settings.windowLayoutRadialKeyTrigger, reinstall: reinstall)

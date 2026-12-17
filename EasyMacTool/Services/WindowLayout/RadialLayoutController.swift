@@ -6,10 +6,10 @@ import os
 /// Both triggers use the same AppKit coordinates, dead zone and sector mapping.
 struct RadialSelection {
     let center: CGPoint
-    let drag: MiddleButtonTap.Drag?
+    let drag: RadialDrag?
     private(set) var didMove = false
 
-    init(center: CGPoint, drag: MiddleButtonTap.Drag? = nil) {
+    init(center: CGPoint, drag: RadialDrag? = nil) {
         self.drag = drag
         self.center = drag.map { Self.appKitPoint($0.origin) } ?? center
     }
@@ -48,18 +48,14 @@ final class RadialLayoutController: ObservableObject {
     /// The currently highlighted layout action (nil = nothing selected).
     @Published private(set) var activeAction: WindowLayoutAction? = nil
     @Published private(set) var monitorsInstalled = false
-    @Published private(set) var lastMiddleButtonPress: Date?
 
     private enum Trigger {
-        case middleButton
+        case mouse
         case keyboard
     }
 
-    @Published private(set) var middleStatus = "等待中键事件"
-    @Published private(set) var tapReady = false
     private var movementTimer: Timer?
-    private var enabled = false
-    private var middlePending = false
+    private var mousePending = false
     private let panelSize = CGSize(width: 150, height: 150)
     private var keyTrigger: RadialKeyTrigger = .none
     private var monitors: [Any] = []
@@ -78,18 +74,12 @@ final class RadialLayoutController: ObservableObject {
         guard reinstall || !monitorsInstalled || self.keyTrigger != keyTrigger else { return }
         stop()
         self.keyTrigger = keyTrigger
-        enabled = true
         installMonitors()
-        refreshTapStatus()
     }
 
-    /// Removes the monitors and any active session.
+    /// Keyboard configuration changes must not tear down a mapped mouse hold.
     func stop() {
-        enabled = false
-        middlePending = false
-        tapReady = false
-        HotkeyManager.shared.middleButton.configure(enabled: false)
-        tearDown()
+        if activeTrigger == .keyboard { tearDown() }
         for monitor in monitors {
             NSEvent.removeMonitor(monitor)
         }
@@ -100,47 +90,26 @@ final class RadialLayoutController: ObservableObject {
     /// Called by AppCoordinator before a discrete layout shortcut fires, so a
     /// held radial session doesn't also apply a stale sector on release.
     func clearActiveAction() {
+        mousePending = false
         tearDown()
     }
 
-    func refreshTapStatus() {
-        let ready = enabled && HotkeyManager.shared.isTapHealthy && AccessibilityChecker.isTrusted
-        guard ready != tapReady else { return }
-        tapReady = ready
-        HotkeyManager.shared.middleButton.configure(enabled: ready)
-        if !ready { middlePending = false; tearDown() }
-    }
-
-    func receive(_ update: MiddleButtonTap.Update) {
-        guard enabled else { return }
+    func receive(_ update: RadialInput) {
         switch update {
-        case .button(let number, let pressed):
-            let edge = pressed ? "按下" : "松开"
-            middleStatus = "按钮 \(number) \(edge)"
-            if number == 2 {
-                middlePending = pressed
-                if pressed { lastMiddleButtonPress = Date() }
-            }
-        case .show(let drag):
-            arm(.middleButton, drag: drag)
-            middleStatus = activeTrigger == .middleButton ? "按钮 2 长按中，已显示菜单" : "未显示，请检查权限或键盘触发状态"
-        case .release(let location, let ms):
-            middlePending = false
-            guard activeTrigger == .middleButton else {
-                middleStatus += " · 已松开 \(ms) ms"
-                return
-            }
+        case .began:
+            mousePending = true
+        case .show(let button, let drag):
+            guard mousePending else { return }
+            arm(.mouse, drag: drag)
+            if activeTrigger == .mouse { MouseCenter.shared.radialOpened(button: button) }
+        case .release(let location):
+            mousePending = false
+            guard activeTrigger == .mouse else { return }
             handleMouseMove(to: RadialSelection.appKitPoint(location))
-            middleStatus = "按钮 2 松开 · \(ms) ms · " + (selection.didMove ? "已选择布局" : "未移动")
             commit()
-        case .cancel(let reason):
-            middlePending = false
-            if activeTrigger == .middleButton { tearDown() }
-            middleStatus = reason
-        case .click(let ms):
-            middlePending = false
-            if activeTrigger == .middleButton { tearDown() }
-            middleStatus = "按钮 2 松开 · \(ms) ms · 已补发短按"
+        case .click, .cancel:
+            mousePending = false
+            if activeTrigger == .mouse { tearDown() }
         }
     }
 
@@ -165,7 +134,7 @@ final class RadialLayoutController: ObservableObject {
                 handleMouseMove()
                 commit()
             }
-        } else if !middlePending, target != 0, held == target {
+        } else if !mousePending, target != 0, held == target {
             arm(.keyboard)
         }
     }
@@ -178,10 +147,10 @@ final class RadialLayoutController: ObservableObject {
 
     /// Opens the radial menu in a small panel centered on the current mouse
     /// position, clamped to screen bounds.
-    private func arm(_ trigger: Trigger, drag: MiddleButtonTap.Drag? = nil) {
+    private func arm(_ trigger: Trigger, drag: RadialDrag? = nil) {
         guard activeTrigger == nil, !HotkeyManager.shared.isRecording else { return }
         guard AccessibilityChecker.isTrusted else {
-            if trigger == .middleButton {
+            if trigger == .mouse {
                 AccessibilityChecker.request([.accessibility])
                 ToastWindow.show(message: "径向窗口布局需要辅助功能权限", duration: 3)
             }
@@ -192,7 +161,7 @@ final class RadialLayoutController: ObservableObject {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(location) })
             ?? nearestScreen(to: location)
             ?? NSScreen.main else { return }
-        if trigger == .keyboard { HotkeyManager.shared.middleButton.setKeyboardActive(true) }
+        if trigger == .keyboard { HotkeyManager.shared.input.setKeyboardRadialActive(true) }
         activeTrigger = trigger
         activeAction = .fullScreen
         activeScreen = screen
@@ -253,7 +222,7 @@ final class RadialLayoutController: ObservableObject {
             p.backgroundColor = .clear
             p.hasShadow = false
             p.level = .screenSaver
-            p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             p.hidesOnDeactivate = false
             p.worksWhenModal = true
             p.isReleasedWhenClosed = false
@@ -284,7 +253,7 @@ final class RadialLayoutController: ObservableObject {
         movementTimer?.invalidate()
         movementTimer = nil
         selection = RadialSelection(center: .zero)
-        if activeTrigger == .keyboard { HotkeyManager.shared.middleButton.setKeyboardActive(false) }
+        if activeTrigger == .keyboard { HotkeyManager.shared.input.setKeyboardRadialActive(false) }
         activeTrigger = nil
         activeScreen = nil
         isActive = false

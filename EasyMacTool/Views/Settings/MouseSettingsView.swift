@@ -44,6 +44,7 @@ private extension MouseRule {
         return "\(prefix)\(other)\(Self.buttonName(button)) · \(trigger.rawValue)"
     }
     var targetTitle: String {
+        if action == .radialMenu { return "径向菜单 · \(radialDelay) ms" }
         if switchesApplications { return "切换应用（系统 ⌘Tab）" }
         if action == .shortcut { return KeyComboFormatter.format(keyCode: key, modifiers: CGEventFlags(rawValue: flags)) }
         if action == .launch { return app }
@@ -179,6 +180,11 @@ struct MouseSettingsView: View {
                 Button(keyboard ? "添加键盘映射" : "添加按键或手势", systemImage: "plus") {
                     editing = keyboard ? MouseRule(trigger: .key, source: UInt16.max, action: .shortcut) : MouseRule()
                 }
+                if !keyboard && !rules.contains(where: { $0.overlaps(.radialMenu()) }) {
+                    Button("长按中键呼出径向菜单", systemImage: "circle.grid.cross") {
+                        editing = .radialMenu()
+                    }
+                }
                 Spacer()
                 if !keyboard, center.config.enabled, let b = center.stats.lastButton {
                     Text("最近按下 · \(MouseRule.buttonName(b))").font(.caption).foregroundStyle(.secondary)
@@ -187,8 +193,9 @@ struct MouseSettingsView: View {
             if keyboard {
                 Text("按物理键码匹配。双向替换仅适用于两个无修饰键的普通按键。已有全局快捷键优先。")
                     .font(.caption).foregroundStyle(.secondary)
-            } else if center.radial {
-                Text("中键由径向布局使用。").font(.caption).foregroundStyle(.secondary)
+            } else if rules.contains(where: { $0.enabled && $0.action == .radialMenu }) {
+                Text("按住呼出菜单，移动选择布局后松开。短按保留单击功能。呼出延迟可在映射中单独设置。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -214,14 +221,14 @@ struct MouseSettingsView: View {
             LabeledContent("触发距离") {
                 Stepper("\(Int(center.config.distance)) 点", value: $center.config.distance, in: 4...160, step: 2)
             }
-            LabeledContent("长按等待") {
+            LabeledContent("普通长按等待") {
                 Stepper("\(Int((center.config.delay*1000).rounded())) ms", value: $center.config.delay, in: 0.15...2, step: 0.05)
             }
             LabeledContent("连发间隔") {
                 Stepper("\(Int((center.config.interval*1000).rounded())) ms", value: $center.config.interval, in: 0.04...1, step: 0.01)
             }
             SettingsRowDivider()
-            SettingsToggleRow(title: "手势期间固定指针", isOn: $center.config.lockCursor)
+            SettingsToggleRow(title: "滑动手势期间固定指针", isOn: $center.config.lockCursor)
             SettingsToggleRow(title: "拖动平移时保留惯性", isOn: $center.config.inertia)
             SettingsToggleRow(title: "反转拖动平移方向", isOn: $center.config.invertPan)
         }
@@ -266,6 +273,9 @@ struct MouseSettingsView: View {
             InputSettingsSection(title: "运行诊断", icon: "waveform.path.ecg") {
                 LabeledContent("输入监听", value: center.status)
                 LabeledContent("最近匹配的鼠标动作", value: center.lastMouseAction)
+                LabeledContent("中键按下 · 罗技硬件 / macOS", value: "\(center.stats.wheelHID) / \(center.stats.wheelQuartz)")
+                Text("按下滚轮本身查看计数。滚动和切换滚轮模式不会计入。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text(manager.summary).font(.caption)
                 LabeledContent("前台应用", value: center.foreground)
                 LabeledContent("指针移动事件速率", value: "\(center.eventRate) 次 / 秒")
@@ -303,10 +313,12 @@ private struct MouseRuleEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     private var conflict: String? {
+        if rule.action == .radialMenu && (rule.trigger != .hold || rule.button == 0) {
+            return "径向菜单需要长按触发，请选择左键以外的按键。"
+        }
         if !rule.valid { return "请检查按键、触发方式和动作。左键单独使用时只允许按住滚动。" }
-        if !keyboard && rule.button == 2 && MouseCenter.shared.radial { return "中键由径向菜单使用，请先在窗口布局中关闭径向菜单。" }
         if keyboard, let reason = AppSettings.shared.shortcutConflictMessage(keyCode: rule.source, modifiers: CGEventFlags(rawValue: rule.modifiers)) { return reason }
-        if existing.contains(where: { $0.id != rule.id && $0.overlaps(rule) }) { return "已有相同触发条件，或与平移动作冲突。" }
+        if existing.contains(where: { $0.id != rule.id && $0.overlaps(rule) }) { return "触发条件重复，或与径向菜单、平移手势冲突。" }
         return nil
     }
     private func recorder(_ source: Bool) -> some View {
@@ -351,7 +363,23 @@ private struct MouseRuleEditor: View {
                     }
                     InputSettingsSection(title: "执行动作", icon: "bolt") {
                         Picker("动作", selection: $rule.action) {
-                            ForEach(MouseAction.allCases.filter { !keyboard || ($0 != .pan && $0 != .twoFingerScroll) }, id:\.self) { action in Text(action.title).tag(action) }
+                            ForEach(MouseAction.allCases.filter { !keyboard || ![.pan, .twoFingerScroll, .radialMenu].contains($0) }, id:\.self) { action in Text(action.title).tag(action) }
+                        }
+                        .onChange(of: rule.action) { _, action in
+                            if action == .radialMenu {
+                                rule.trigger = .hold
+                                rule.repeating = false
+                                rule.focus = false
+                            }
+                        }
+                        if rule.action == .radialMenu {
+                            LabeledContent("呼出延迟") {
+                                Stepper("\(rule.radialDelay) ms", value: Binding(
+                                    get: { rule.radialDelay }, set: { rule.radialDelayMS = $0 }
+                                ), in: 100...1500, step: 10)
+                            }
+                            Text("按住并移动选择布局，松开应用。未移动直接松开会关闭菜单。")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         if rule.action == .shortcut || rule.action == .switcher {
                             if !rule.switchesApplications {
@@ -370,10 +398,10 @@ private struct MouseRuleEditor: View {
                         if rule.action == .launch {
                             TextField("应用名称或标识符",text: $rule.app)
                         }
-                        if rule.trigger == .hold || rule.trigger.isDirection || keyboard {
+                        if rule.action != .radialMenu && (rule.trigger == .hold || rule.trigger.isDirection || keyboard) {
                             SettingsToggleRow(title: "允许连发", isOn: $rule.repeating)
                         }
-                        if !keyboard { SettingsToggleRow(title: "执行前激活指针下的应用", isOn: $rule.focus) }
+                        if !keyboard && rule.action != .radialMenu { SettingsToggleRow(title: "执行前激活指针下的应用", isOn: $rule.focus) }
                     }
                 }.padding(DesignTokens.Settings.contentPadding)
             }.background(DesignTokens.Aurora.pageBackground)

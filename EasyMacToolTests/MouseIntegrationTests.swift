@@ -55,8 +55,11 @@ struct MouseIntegrationTests {
         let router = InputRouter(deliver: { _ in }, replay: { replayed.append($0.type) })
         let down = try event(.otherMouseDown, 3), up = try event(.otherMouseUp,3)
         let config = MouseConfiguration(enabled:true,global:InputProfile(rules:[MouseRule(trigger:.up),MouseRule(button:2)]))
-        router.configure(config, profile:config.resolve(""),radial:true)
-        #expect(!router.route(.otherMouseDown,try event(.otherMouseDown,2)))
+        router.configure(config, profile:config.resolve(""))
+        // Middle clicks now belong to the same router as every other button.
+        #expect(router.route(.otherMouseDown,try event(.otherMouseDown,2)))
+        #expect(router.route(.otherMouseUp,try event(.otherMouseUp,2)))
+        #expect(router.health.stats.matches == 1)
         #expect(router.route(.otherMouseDown,down))
         #expect(router.route(.otherMouseUp,up))
         #expect(replayed == [.otherMouseDown,.otherMouseUp])
@@ -65,7 +68,7 @@ struct MouseIntegrationTests {
         #expect(!router.route(.otherMouseDragged,drag))
         #expect(drag.type == .mouseMoved)
         #expect(router.route(.otherMouseUp,up))
-        #expect(router.health.stats.matches == 1)
+        #expect(router.health.stats.matches == 2)
         #expect(replayed.count == 2)
         router.detach()
     }
@@ -75,7 +78,7 @@ struct MouseIntegrationTests {
         let config = MouseConfiguration(enabled:true,global:InputProfile(rules:[
             MouseRule(button:5,action:.switcher),MouseRule(button:5,trigger:.right,action:.forward)
         ]))
-        router.configure(config,profile:config.resolve(""),radial:false)
+        router.configure(config,profile:config.resolve(""))
         func press(_ state: Bool) { router.vendor(5,down:state,point:.zero,flags:[]) }
         press(true)
         _ = router.route(.mouseMoved,try event(.mouseMoved,0,x:42))
@@ -95,14 +98,14 @@ struct MouseIntegrationTests {
         let router = InputRouter(deliver: { _ in })
         let remap = MouseRule(trigger:.key,source:0,action:.shortcut,key:1,flags:0,bidirectional:true)
         let c = MouseConfiguration(enabled:true,global:InputProfile(rules:[remap]))
-        router.configure(c,profile:c.resolve(""),radial:false)
+        router.configure(c,profile:c.resolve(""))
         #expect(c.resolve("").rules.count == 2)
         let first = try event(.keyDown,0), last = try event(.keyUp,0)
         first.setIntegerValueField(.keyboardEventKeycode,value:0)
         last.setIntegerValueField(.keyboardEventKeycode,value:0)
         #expect(!router.keyDown(first))
         #expect(first.getIntegerValueField(.keyboardEventKeycode) == 1)
-        router.configure(c,profile:InputProfile(disabled:true),radial:false)
+        router.configure(c,profile:InputProfile(disabled:true))
         #expect(!router.keyUp(last))
         #expect(last.getIntegerValueField(.keyboardEventKeycode) == 1)
     }
@@ -110,7 +113,7 @@ struct MouseIntegrationTests {
     @Test func replay100k() throws {
         let input = InputRouter(deliver: { _ in })
         let p = InputProfile(rules:[MouseRule(button:5,action:.switcher),MouseRule(button:5,trigger:.left,action:.launch,app:"Finder")])
-        input.configure(MouseConfiguration(enabled:true),profile:p,radial:true)
+        input.configure(MouseConfiguration(enabled:true),profile:p)
         let down = try event(.otherMouseDown,5), up = try event(.otherMouseUp,5)
         let move = try event(.otherMouseDragged,5,x:-8)
         var timings: [UInt64] = []
@@ -167,7 +170,7 @@ extension MouseIntegrationTests {
     @Test func disconnectDoesNotDispatchClick() {
         let input = InputRouter(deliver: { _ in Issue.record("Disconnect fired a click") })
         let profile = InputProfile(rules:[MouseRule(button:5,action:.switcher)])
-        input.configure(MouseConfiguration(enabled:true), profile:profile, radial:false)
+        input.configure(MouseConfiguration(enabled:true), profile:profile)
         input.vendor(5,down:true,point:.zero,flags:[])
         input.vendor(5,down:nil,point:.zero,flags:[])
         input.vendor(5,down:false,point:.zero,flags:[])
@@ -178,7 +181,7 @@ extension MouseIntegrationTests {
     @Test func syntheticEventsDoNotLoopAndWheelTriggersOnlyOnce() throws {
         let input = InputRouter(deliver: { _ in })
         let profile = InputProfile(rules:[MouseRule(),MouseRule(trigger:.wheelUp,action:.zoomIn)])
-        input.configure(MouseConfiguration(enabled:true),profile:profile,radial:false)
+        input.configure(MouseConfiguration(enabled:true),profile:profile)
         // Quartz can preserve the first source tag on subsequent writes.
         func wheel(_ tag: Int64) throws -> CGEvent {
             let e = try #require(CGEvent(scrollWheelEvent2Source:nil,units:.line,wheelCount:1,wheel1:1,wheel2:0,wheel3:0))
@@ -203,7 +206,7 @@ extension MouseIntegrationTests {
             phases.append(e.getIntegerValueField(.scrollWheelEventScrollPhase))
         })
         let profile = InputProfile(rules:[MouseRule(action:.twoFingerScroll)])
-        input.configure(MouseConfiguration(enabled:true),profile:profile,radial:false)
+        input.configure(MouseConfiguration(enabled:true),profile:profile)
         for cancel in [false,true] {
             #expect(input.route(.otherMouseDown,try event(.otherMouseDown,3)))
             for _ in 0..<2 { _ = input.route(.otherMouseDragged,try event(.otherMouseDragged,3,x:1)) }
@@ -227,7 +230,7 @@ extension MouseIntegrationTests {
         var result: [CGEvent] = []
         let input = InputRouter(deliver: { _ in Issue.record("Unexpected gesture") },replay:{ result.append($0) })
         let p = InputProfile(rules:[MouseRule(trigger:.up)])
-        input.configure(MouseConfiguration(enabled:true),profile:p,radial:false)
+        input.configure(MouseConfiguration(enabled:true),profile:p)
         for type in [CGEventType.otherMouseDown,.otherMouseUp] {
             let e = try event(type,3)
             e.setIntegerValueField(.eventSourceUserData,value:42)
@@ -263,7 +266,7 @@ extension MouseIntegrationTests {
             MouseRule(button: 5, trigger: .down, action: .shortcut, key: 0, flags: CGEventFlags.maskCommand.rawValue)
         ]
         let config = MouseConfiguration(enabled: true, global: InputProfile(rules: rules))
-        router.configure(config, profile: config.resolve(""), radial: false)
+        router.configure(config, profile: config.resolve(""))
         var packets: [[UInt8]] = []
         let endpoint = LogiEndpoint(write: { packets.append($0); return true }, address: 255,
             queue: .main, name: "Test", restore: nil, hasThumbRules: config.hasThumbRules,
@@ -340,7 +343,7 @@ extension MouseIntegrationTests {
         ]))
         for enabled in [true, false, true] {
             config.enabled = enabled
-            router.configure(config, profile: config.resolve(""), radial: false)
+            router.configure(config, profile: config.resolve(""))
             let mouse = try event(.otherMouseDown, 3)
             mouse.flags = .maskShift
             #expect(!router.route(.otherMouseDown, mouse))
@@ -391,5 +394,241 @@ extension MouseIntegrationTests {
         #expect(WindowActivator.localWindowIndex(ids: [13], target: 24, real: true) == nil)
         #expect(WindowActivator.localWindowIndex(ids: [13], target: 0, real: false) == 0)
         #expect(WindowActivator.localWindowIndex(ids: [13, 24], target: 0, real: false) == nil)
+    }
+}
+
+extension MouseIntegrationTests {
+    @Test func radialMigrationRespectsExplicitRulesAndAppOverrides() throws {
+        let click = MouseRule(button: 2, action: .clipboard)
+        var value = MouseConfiguration(enabled: true, global: InputProfile(rules: [click]))
+        value.migrateRadialMenu(enabled: false)
+        #expect(value.global.rules == [click])
+        value.migrateRadialMenu(enabled: true)
+        value.migrateRadialMenu(enabled: true)
+        #expect(value.global.rules.map(\.action) == [.radialMenu, .clipboard])
+        let radial = try #require(value.global.rules.first)
+        #expect(radial.button == 2 && radial.trigger == .hold && radial.radialDelay == 180)
+        let override = MouseRule(button: 2, trigger: .hold, action: .missionControl)
+        value.exceptions = [InputProfile(bundle: "app", rules: [override])]
+        #expect(value.resolve("app").rules == [override, click])
+        #expect(value.resolve("other").rules == [radial, click])
+        value.global.rules = [override]
+        value.migrateRadialMenu(enabled: true)
+        #expect(value.global.rules == [override])
+        #expect(!MouseRule(button: 0, trigger: .hold, action: .radialMenu).valid)
+        #expect(!MouseRule(button: 2, trigger: .click, action: .radialMenu).valid)
+        #expect(!MouseRule(trigger: .key, action: .radialMenu).valid)
+        #expect(radial.overlaps(MouseRule(button: 2, trigger: .left)))
+        #expect(!radial.overlaps(MouseRule(button: 2, modifiers: CGEventFlags.maskCommand.rawValue, trigger: .hold)))
+    }
+
+    @Test @MainActor func radialCustomClickResetDeletionAndExclusion() async throws {
+        let actions = MappedActions()
+        var opened = 0, released = 0, cancelled = 0
+        let tap = InputRouter(deliver: { actions.record($0) }, onRadial: { event in
+            switch event {
+            case .show: opened += 1
+            case .release: released += 1
+            case .cancel: cancelled += 1
+            default: break
+            }
+        }, replay: { _ in Issue.record("Custom click should not replay") })
+        defer { tap.detach() }
+        let click = MouseRule(button: 2, action: .clipboard)
+        var config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.radialMenu(), click]))
+        tap.configure(config, profile: config.resolve(""))
+        let down = try event(.otherMouseDown, 2), up = try event(.otherMouseUp, 2)
+        down.timestamp = 1_000_000_000
+        up.timestamp = 1_020_000_000
+        #expect(tap.route(.otherMouseDown, down))
+        #expect(tap.route(.otherMouseUp, up))
+        #expect(actions.rules == [click])
+        #expect(tap.route(.otherMouseDown, down))
+        for _ in 0..<50 where opened == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(opened == 1)
+        tap.reset() // Recording, tap timeout, or wake.
+        #expect(!tap.route(.otherMouseUp, up))
+        for _ in 0..<20 where cancelled == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(cancelled == 1 && released == 0)
+        #expect(actions.rules == [click])
+        config.exceptions = [InputProfile(bundle: "off", disabled: true)]
+        tap.configure(config, profile: config.resolve("off"))
+        #expect(!tap.route(.otherMouseDown, down))
+        config.global.rules = []
+        let restored = try MouseConfiguration.decode(JSONEncoder().encode(config))
+        tap.configure(restored, profile: restored.resolve(""))
+        #expect(!tap.route(.otherMouseDown, down))
+        #expect(!tap.route(.otherMouseUp, up))
+    }
+
+    @Test @MainActor func logitechWheelWithoutQuartzShowsOnceAndDisconnectCancels() async throws {
+        var opened = 0, cancelled = 0
+        var releases: [CGPoint] = []
+        let tap = InputRouter(onRadial: { input in
+            switch input {
+            case .show: opened += 1
+            case .release(let point): releases.append(point)
+            case .cancel: cancelled += 1
+            default: break
+            }
+        }, replay: { _ in Issue.record("No native press to replay") })
+        defer { tap.detach() }
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.radialMenu()]))
+        tap.configure(config, profile: config.resolve(""))
+        for index in 1...2 {
+            tap.vendor(2, down: true, point: .zero, flags: [])
+            let movement = try event(.mouseMoved, 0)
+            movement.location = CGPoint(x: 43, y: 4)
+            _ = tap.route(.mouseMoved, movement)
+            for _ in 0..<60 where opened < index { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(opened == index)
+            tap.vendor(2, down: index == 1 ? false : nil, point: movement.location, flags: [])
+        }
+        for _ in 0..<30 where cancelled == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(releases == [CGPoint(x: 43, y: 4)])
+        #expect(cancelled == 1)
+        #expect(tap.health.stats.wheelHID == 2 && tap.health.stats.wheelQuartz == 0)
+    }
+
+    @Test @MainActor func logitechWheelPairsBothEventOrdersWithoutDoubleClick() async throws {
+        var replayed: [CGEventType] = []
+        var opened = 0, released = 0
+        let tap = InputRouter(onRadial: { input in
+            if case .show = input { opened += 1 }
+            if case .release = input { released += 1 }
+        }, replay: { replayed.append($0.type) })
+        defer { tap.detach() }
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.radialMenu()]))
+        tap.configure(config, profile: config.resolve(""))
+        let down = try event(.otherMouseDown, 2), up = try event(.otherMouseUp, 2)
+        down.timestamp = 1_000_000_000
+        for hidFirst in [true, false] {
+            for long in [true, false] {
+                up.timestamp = down.timestamp + (long ? 300_000_000 : 20_000_000)
+                if hidFirst { tap.vendor(2, down: true, point: .zero, flags: []) }
+                #expect(tap.route(.otherMouseDown, down))
+                if !hidFirst { tap.vendor(2, down: true, point: .zero, flags: []) }
+                if hidFirst { tap.vendor(2, down: false, point: .zero, flags: []) }
+                #expect(tap.route(.otherMouseUp, up))
+                if !hidFirst { tap.vendor(2, down: false, point: .zero, flags: []) }
+            }
+        }
+        for _ in 0..<30 where released < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(opened == 2 && released == 2)
+        #expect(replayed == [.otherMouseDown, .otherMouseUp, .otherMouseDown, .otherMouseUp])
+        #expect(tap.health.stats.wheelHID == 4 && tap.health.stats.wheelQuartz == 4)
+    }
+
+    @Test @MainActor func logitechWheelRecoversMissingQuartzUpAndRespectsRemovedBinding() async throws {
+        var released = 0
+        let actions = MappedActions()
+        let tap = InputRouter(deliver: { actions.record($0) }, onRadial: { input in
+            if case .release = input { released += 1 }
+        }, replay: { _ in Issue.record("Unexpected replay") })
+        defer { tap.detach() }
+        let click = MouseRule(button: 2, action: .clipboard)
+        var config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.radialMenu(), click]))
+        tap.configure(config, profile: config.resolve(""))
+        let down = try event(.otherMouseDown, 2)
+        down.timestamp = DispatchTime.now().uptimeNanoseconds
+        #expect(tap.route(.otherMouseDown, down))
+        tap.vendor(2, down: true, point: .zero, flags: [])
+        for _ in 0..<60 where tap.health.stats.matches == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        tap.vendor(2, down: false, point: CGPoint(x: 60, y: 0), flags: [])
+        for _ in 0..<30 where released == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(released == 1)
+        config.global.rules = [click]
+        tap.configure(config, profile: config.resolve(""))
+        tap.vendor(2, down: true, point: .zero, flags: [])
+        tap.vendor(2, down: false, point: .zero, flags: [])
+        #expect(actions.rules.isEmpty)
+        #expect(tap.route(.otherMouseDown, down))
+        #expect(tap.route(.otherMouseUp, try event(.otherMouseUp, 2)))
+        #expect(actions.rules == [click])
+    }
+
+    @Test @MainActor func radialThumbReleaseKeepsRawSelection() async throws {
+        let rule = MouseRule(button: 5, trigger: .hold, action: .radialMenu, radialDelayMS: 100)
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [rule]))
+        var drag: RadialDrag?
+        var released: CGPoint?
+        let tap = InputRouter(onRadial: { event in
+            if case .show(_, let sample) = event { drag = sample }
+            if case .release(let point) = event { released = point }
+        }, replay: { _ in Issue.record("Unexpected replay") })
+        defer { tap.detach() }
+        tap.configure(config, profile: config.resolve(""))
+        let origin = CGPoint(x: 60, y: 80)
+        tap.vendor(5, down: true, point: origin, flags: [])
+        tap.vendorMotion(20, -10)
+        let stationary = try event(.mouseMoved, 0)
+        stationary.location = origin
+        _ = tap.route(.mouseMoved, stationary)
+        tap.vendorMotion(30, -5)
+        for _ in 0..<50 where drag == nil { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(drag?.location == CGPoint(x: 110, y: 65))
+        tap.vendor(5, down: false, point: origin, flags: [])
+        for _ in 0..<20 where released == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(released == CGPoint(x: 110, y: 65))
+    }
+
+    @Test @MainActor func middleHoldOnEventThreadOpensAndReleasesOnce() async {
+        var events = [String]()
+        let tap = InputRouter(onRadial: { event in
+            switch event {
+            case .began: events.append("down")
+            case .show: events.append("show")
+            case .release: events.append("up")
+            default: events.append("unexpected")
+            }
+        }, replay: { _ in Issue.record("Unexpected click") })
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [.radialMenu()]))
+        tap.configure(config, profile: config.resolve(""))
+        let openedBeforeRelease = await withCheckedContinuation { continuation in
+            Thread.detachNewThread {
+                tap.attach()
+                defer { tap.detach() }
+                guard let down = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                                         mouseCursorPosition: .zero, mouseButton: .center),
+                      let up = down.copy() else { continuation.resume(returning: false); return }
+                down.flags = []
+                up.type = .otherMouseUp
+                let captured = tap.route(.otherMouseDown, down)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.32))
+                let opened = tap.health.stats.matches == 1
+                let released = tap.route(.otherMouseUp, up)
+                continuation.resume(returning: captured && opened && released)
+            }
+        }
+        #expect(openedBeforeRelease)
+        for _ in 0..<20 where events.count < 3 { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(events == ["down", "show", "up"])
+    }
+
+    @Test @MainActor func radialCanBeMovedToSideButtonWithModifier() async throws {
+        let rule = MouseRule(button: 4, modifiers: CGEventFlags.maskAlternate.rawValue,
+                             trigger: .hold, action: .radialMenu, radialDelayMS: 250)
+        let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [rule]))
+        var opened = [Int]()
+        var released = [CGPoint]()
+        let tap = InputRouter(onRadial: { event in
+            if case .show(let button, _) = event { opened.append(button) }
+            if case .release(let point) = event { released.append(point) }
+        }, replay: { _ in Issue.record("Unexpected replay") })
+        defer { tap.detach() }
+        tap.configure(config, profile: config.resolve(""))
+        #expect(!tap.route(.otherMouseDown, try event(.otherMouseDown, 2)))
+        let down = try event(.otherMouseDown, 4), up = try event(.otherMouseUp, 4)
+        #expect(!tap.route(.otherMouseDown, down))
+        down.flags = .maskAlternate
+        down.timestamp = 1_000_000_000
+        up.timestamp = 1_250_000_000
+        up.location = CGPoint(x: 142, y: 130)
+        #expect(tap.route(.otherMouseDown, down))
+        #expect(tap.route(.otherMouseUp, up))
+        for _ in 0..<20 where released.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(opened == [4])
+        #expect(released == [up.location])
+        #expect(tap.health.stats.matches == 1)
     }
 }

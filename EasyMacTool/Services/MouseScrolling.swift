@@ -425,7 +425,7 @@ struct MouseScrollSettingsView: View {
 
     private func wheelAction(_ label: String, _ value: Binding<MouseAction>) -> some View {
         Picker(label, selection: value) {
-            ForEach(MouseAction.allCases.filter { ![.shortcut,.launch,.pan,.twoFingerScroll].contains($0) }, id: \.self) {
+            ForEach(MouseAction.allCases.filter { ![.shortcut,.launch,.pan,.twoFingerScroll,.radialMenu].contains($0) }, id: \.self) {
                 Text($0.title)
             }
         }

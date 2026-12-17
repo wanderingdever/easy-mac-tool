@@ -4,8 +4,13 @@ import Combine
 @MainActor
 final class MouseCenter: ObservableObject {
     static let shared = MouseCenter()
-    private let storage = "input.settings.v1"
-    private let backup = "input.previous.v1"
+    // Keep the old profile intact for rollback. Old builds cannot decode
+    // the new radialMenu action. Deleting a migrated rule must be durable.
+    private let storage = "input.settings.v2"
+    private let backup = "input.previous.v2"
+    private var previousData: Data? {
+        UserDefaults.standard.data(forKey: backup) ?? UserDefaults.standard.data(forKey: "input.previous.v1")
+    }
     private var subscriptions = Set<AnyCancellable>()
     private var connected = false
     private var lastRecovery = 0.0
@@ -28,26 +33,27 @@ final class MouseCenter: ObservableObject {
     @Published var recoveryCount = 0
     @Published var foreground = ""
     @Published var conflicts = ""
-    var canRestore: Bool { UserDefaults.standard.data(forKey: backup) != nil }
-    var radial: Bool { AppSettings.shared.windowLayoutEnabled && AppSettings.shared.windowLayoutRadialEnabled }
+    var canRestore: Bool { previousData != nil }
 
     private init() {
         let defaults = UserDefaults.standard
-        let migration = "input.nativeThumbSwipe.v1"
-        if let bytes = defaults.data(forKey: storage) {
-            do {
-                var saved = try MouseConfiguration.decode(bytes)
-                if !defaults.bool(forKey: migration), saved.migrateThumbSwipe() {
-                    if defaults.data(forKey: backup) == nil { defaults.set(bytes, forKey: backup) }
-                    defaults.set(try JSONEncoder().encode(saved), forKey: storage)
-                }
-                config = saved
+        let current = defaults.data(forKey: storage)
+        let bytes = current ?? defaults.data(forKey: "input.settings.v1")
+        do {
+            var saved = try bytes.map(MouseConfiguration.decode) ?? MouseConfiguration()
+            if current == nil {
+                if !defaults.bool(forKey: "input.nativeThumbSwipe.v1"), saved.migrateThumbSwipe(),
+                   previousData == nil { defaults.set(bytes, forKey: backup) }
+                let layout = AppSettings.shared
+                let legacyEnabled = layout.windowLayoutEnabled && layout.windowLayoutRadialEnabled
+                saved.migrateRadialMenu(enabled: legacyEnabled || defaults.data(forKey: "appSettings.v1") == nil)
+                defaults.set(try JSONEncoder().encode(saved), forKey: storage)
             }
-            catch { message = "配置读取失败，已暂停。原数据保存在 input.unreadable。"
-                UserDefaults.standard.set(bytes, forKey: "input.unreadable")
-            }
+            config = saved
+        } catch {
+            message = "配置读取失败，已暂停。原数据保存在 input.unreadable。"
+            if let bytes { defaults.set(bytes, forKey: "input.unreadable") }
         }
-        defaults.set(true, forKey: migration)
     }
 
     func start() {
@@ -55,7 +61,11 @@ final class MouseCenter: ObservableObject {
         running = true
         let ws = NSWorkspace.shared
         ws.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
-            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.publish() }.store(in: &subscriptions)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                // Duplicate activation notifications must not reset an in-flight hold.
+                guard let self, self.foreground != (ws.frontmostApplication?.bundleIdentifier ?? "") else { return }
+                self.publish()
+            }.store(in: &subscriptions)
         Timer.publish(every: 1, on: .main, in: .common).autoconnect().sink { [weak self] _ in
             self?.checkHealth()
         }.store(in: &subscriptions)
@@ -76,7 +86,7 @@ final class MouseCenter: ObservableObject {
         let bundle = ws.frontmostApplication?.bundleIdentifier ?? ""
         if foreground != bundle { foreground = bundle }
         let manager = HotkeyManager.shared
-        manager.input.configure(config, profile: config.resolve(bundle), radial: radial)
+        manager.input.configure(config, profile: config.resolve(bundle))
         manager.setInputEnabled(config.enabled)
         if config.enabled { DeviceManager.shared.hasThumbRules = config.hasThumbRules }
         if connected != config.enabled {
@@ -142,10 +152,14 @@ final class MouseCenter: ObservableObject {
     }
 
     func restore() {
-        guard let bytes = UserDefaults.standard.data(forKey: backup),
+        guard let bytes = previousData,
               let previous = try? MouseConfiguration.decode(bytes) else { message = "备份不可用"; return }
         replace(previous)
         message = "已恢复上一份配置。"
+    }
+
+    func radialOpened(button: Int) {
+        lastMouseAction = "\(button) 号键 · 长按 → 径向菜单"
     }
 
     func perform(_ rule: MouseRule, at point: CGPoint) {
