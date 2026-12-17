@@ -25,7 +25,7 @@ private struct InputValueStyle: LabeledContentStyle {
         HStack {
             configuration.label
             Spacer(minLength: 8)
-            configuration.content.foregroundStyle(.secondary)
+            configuration.content.foregroundStyle(DesignTokens.Aurora.muted)
         }
     }
 }
@@ -60,6 +60,11 @@ extension MouseRule {
     }
 }
 
+extension EnvironmentValues {
+    /// Let previews exercise the same hit targets without starting a HID connection.
+    @Entry var mouseDeviceSnapshot: [MouseHardware]? = nil
+}
+
 struct MouseSettingsView: View {
     enum Page: String, CaseIterable {
         case buttons = "按键与手势", scroll = "滚动与指针", keyboard = "键盘", devices = "设备", apps = "应用", data = "诊断与备份"
@@ -70,6 +75,18 @@ struct MouseSettingsView: View {
     @State private var selected: UUID?
     @State private var editing: MouseRule?
     @State private var confirmImport: MouseConfiguration?
+
+    @State private var deviceID: UUID?
+    @State private var selectedRule: UUID?
+    @State private var buttonFilter: Int?
+    @State private var wide = false
+    @Environment(\.mouseDeviceSnapshot) private var snapshot
+    private var devices: [MouseHardware] { snapshot ?? manager.devices }
+    private var hardware: MouseHardware? {
+        devices.first { $0.id == deviceID }
+            ?? devices.first { MouseDiagramModel.isMaster($0.name) }
+            ?? devices.first
+    }
 
     private var profile: Binding<InputProfile> {
         Binding(get: {
@@ -84,17 +101,15 @@ struct MouseSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
-                InputSettingsSection(title: "通用", icon: "gear") {
-                    SettingsToggleRow(title: "启用鼠标与键盘",
-                        description: center.config.enabled ? center.status : "暂停自定义映射和滚动增强，保留已保存的规则。",
-                        isOn: $center.config.enabled)
+                SettingsTabs(pages: Page.allCases, selection: $page)
+                Group {
                     if center.config.enabled && !center.conflicts.isEmpty {
                         Label("同时运行的输入工具可能影响映射 · \(center.conflicts)", systemImage: "exclamationmark.triangle")
                             .font(.caption).foregroundStyle(.orange)
                     }
                     if !center.message.isEmpty {
                         HStack {
-                            Text(center.message).font(.caption).foregroundStyle(.secondary)
+                            Text(center.message).font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
                             Spacer()
                             Button("关闭提示", systemImage: "xmark") { center.message = "" }
                                 .labelStyle(.iconOnly).buttonStyle(.plain)
@@ -102,21 +117,8 @@ struct MouseSettingsView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 12) {
-                    Picker("设置类别", selection: $page) {
-                        ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
-                    if page != .data && page != .devices {
-                        HStack {
-                            Text("应用范围").foregroundStyle(.secondary)
-                            Spacer()
-                            Picker("应用范围", selection: $selected) {
-                                Text("全局配置").tag(nil as UUID?)
-                                ForEach(center.config.exceptions) { Text($0.bundle).tag(Optional($0.id)) }
-                            }.labelsHidden().fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: 260, alignment: .trailing).controlSize(.small)
-                        }
-                    }
+                if page != .data && page != .devices && page != .buttons {
+                    HStack { Text("应用范围"); Spacer(); scopePicker }
                 }
                 pages
             }
@@ -124,12 +126,19 @@ struct MouseSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .background(DesignTokens.Aurora.pageBackground)
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 800 } action: { wide = $0 }
+        .onChange(of: selected) { buttonFilter = nil; selectedRule = nil }
+        .onChange(of: hardware?.id) { buttonFilter = nil }
         .sheet(item: $editing) { rule in
             MouseRuleEditor(rule: rule, keyboard: rule.trigger == .key, existing: profile.wrappedValue.rules) { new in
                 var p = profile.wrappedValue
                 if let i = p.rules.firstIndex(where: { $0.id == new.id }) { p.rules[i] = new }
                 else { p.rules.append(new) }
                 profile.wrappedValue = p
+                if rule.trigger != .key {
+                    if buttonFilter != nil { buttonFilter = new.button }
+                    selectedRule = new.id
+                }
             }
         }
         .alert("替换鼠标与键盘配置？", isPresented: Binding(get: { confirmImport != nil }, set: { if !$0 { confirmImport = nil } })) {
@@ -147,7 +156,7 @@ struct MouseSettingsView: View {
     @ViewBuilder private var pages: some View {
         switch page {
         case .buttons:
-            bindings(false)
+            mouseMappings
             gestures
         case .scroll:
             if selected != nil {
@@ -159,7 +168,7 @@ struct MouseSettingsView: View {
                 MouseScrollSettingsView(profile: profile.scroll)
             }
         case .keyboard:
-            bindings(true)
+            keyboardMappings
             PhysicalKeyboardSettingsView()
         case .devices:
             MouseDeviceSettingsView()
@@ -169,27 +178,79 @@ struct MouseSettingsView: View {
         }
     }
 
-    @ViewBuilder private func bindings(_ keyboard: Bool) -> some View {
-        let rules = profile.wrappedValue.rules.filter { ($0.trigger == .key) == keyboard }
-        InputSettingsSection(title: keyboard ? "键盘快捷键" : "自定义映射", icon: keyboard ? "keyboard" : "computermouse") {
+    private var scopePicker: some View {
+        Picker("应用范围", selection: $selected) {
+            Text("全局配置").tag(nil as UUID?)
+            ForEach(center.config.exceptions) { Text($0.bundle).tag(Optional($0.id)) }
+        }.labelsHidden().frame(maxWidth: 166, alignment: .trailing)
+    }
+
+    private var deviceChooser: some View {
+        HStack(spacing: 6) {
+            Circle().fill(hardware == nil ? Color.secondary : Color.green).frame(width: 8, height: 8)
+            if devices.count > 1 {
+                Menu {
+                    ForEach(devices) { device in Button(device.name) { deviceID = device.id } }
+                } label: {
+                    Text(hardware?.name ?? "通用鼠标").lineLimit(1)
+                }.menuStyle(.borderlessButton).tint(DesignTokens.Aurora.tint)
+            } else {
+                Text(hardware?.name ?? "通用鼠标").font(.system(size: 16, weight: .semibold))
+                    .lineLimit(1)
+            }
+        }
+        .help(hardware?.status ?? "未检测到支持设备图的鼠标")
+    }
+
+    private var mouseMappings: some View {
+        let rules = MouseDiagramModel.rules(profile.wrappedValue.rules, button: nil)
+        let visible = MouseDiagramModel.rules(rules, button: buttonFilter)
+        let chosen = visible.first { $0.id == selectedRule } ?? visible.first
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                deviceChooser
+                Spacer(minLength: 0)
+                scopePicker
+                Button("添加映射", systemImage: "plus") {
+                    editing = MouseRule(button: buttonFilter ?? 3)
+                }.buttonStyle(AuroraPrimaryButtonStyle())
+            }
             if selected != nil {
-                SettingsToggleRow(title: "继承未覆盖的全局映射", isOn: keyboard ? profile.inheritKeys : profile.inheritButtons)
-                SettingsRowDivider()
+                SettingsToggleRow(title: "继承未覆盖的全局映射", isOn: profile.inheritButtons)
             }
-            if rules.isEmpty {
-                Text(keyboard ? "添加快捷键，将按键替换为其他按键或动作。" : "选择鼠标按键，为单击、长按或滑动指定动作。")
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(rules) { rule in
-                mappingRow(rule)
-                SettingsRowDivider()
+            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 24))
+                              : AnyLayout(VStackLayout(spacing: 14))
+            layout {
+                MouseDiagram(device: hardware, active: buttonFilter ?? chosen?.button) { key in
+                    buttonFilter = buttonFilter == key ? nil : key
+                    selectedRule = nil
+                }
+                .frame(width: wide ? 248 : MouseDiagramModel.compactWidth)
+                .padding(.top, wide ? 8 : 0)
+                VStack(alignment: .leading, spacing: 0) {
+                    if let buttonFilter {
+                        Button("全部映射", systemImage: "chevron.left") { self.buttonFilter = nil }
+                            .buttonStyle(.borderless).padding(.bottom, 8)
+                        Text("\(MouseDiagramModel.name(buttonFilter)) · \(visible.count) 条映射")
+                            .font(.headline).padding(.bottom, 8)
+                    }
+                    if visible.isEmpty {
+                        ContentUnavailableView("暂无映射", systemImage: "computermouse",
+                                               description: Text("点击「添加映射」设置按键和动作。"))
+                    }
+                    ForEach(visible) { rule in
+                        mouseRow(rule, selected: chosen?.id == rule.id)
+                        if rule.id != visible.last?.id { SettingsRowDivider().padding(.horizontal, 12) }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
-                Button(keyboard ? "添加键盘映射" : "添加按键或手势", systemImage: "plus") {
-                    editing = keyboard ? MouseRule(trigger: .key, source: UInt16.max, action: .shortcut) : MouseRule()
+                Text(center.config.enabled ? center.status : "已暂停 · 保留全部配置")
+                if center.config.enabled, let b = center.stats.lastButton {
+                    Text("最近按下 · \(MouseRule.buttonName(b, devices: devices))")
                 }
-                if !keyboard {
-                    Menu("径向菜单", systemImage: "circle.grid.cross") {
+                Spacer()
+                    Menu("径向菜单") {
                         ForEach([ModifierBits.leftControl, ModifierBits.rightControl, 0], id: \.self) { side in
                             let preset = MouseRule.controlMiddleMenu(side: side)
                             Button(preset.label) { editing = preset }
@@ -198,36 +259,79 @@ struct MouseSettingsView: View {
                         Button("中键 · 长按呼出") { editing = .radialMenu() }
                             .disabled(rules.contains { $0.overlaps(.radialMenu()) })
                     }.fixedSize()
-                }
-                Spacer()
-                if !keyboard, center.config.enabled, let b = center.stats.lastButton {
-                    Text("最近按下 · \(MouseRule.buttonName(b, devices: manager.devices))").font(.caption).foregroundStyle(.secondary)
-                }
             }
-            if keyboard {
-                Text("按物理键码匹配。双向替换仅适用于两个无修饰键的普通按键。已有全局快捷键优先。")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if rules.contains(where: { $0.enabled && $0.action == .radialMenu }) {
-                Text("移动选择布局，松开应用。长按模式保留短按功能，按下即呼出模式无需等待。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            .font(.callout).foregroundStyle(DesignTokens.Aurora.muted)
         }
     }
 
-    private func mappingRow(_ rule: MouseRule) -> some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Text(rule.label).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
-                Image(systemName: "arrow.right").foregroundStyle(DesignTokens.Aurora.tint).accessibilityHidden(true)
-                Text(rule.targetTitle).foregroundStyle(.secondary).lineLimit(2).help(rule.targetTitle)
-            }.opacity(rule.enabled ? 1 : 0.45)
-            Spacer(minLength: 4)
-            Button("编辑") { editing = rule }
-            Button("删除", systemImage: "trash", role: .destructive) {
-                profile.wrappedValue.rules.removeAll { $0.id == rule.id }
-            }.labelStyle(.iconOnly).help("删除映射")
+    private func mouseRow(_ rule: MouseRule, selected: Bool) -> some View {
+        var names = [String]()
+        if rule.modifiers != 0 { names.append(ModifierBits.describe(raw: rule.modifiers)) }
+        if let chord = rule.chord { names.append(MouseDiagramModel.name(chord)) }
+        names.append(MouseDiagramModel.name(rule.button))
+        let method = rule.action == .radialMenu
+            ? (rule.trigger == .hold ? "长按 \(rule.radialDelay) ms" : "按下即呼出")
+            : rule.trigger.rawValue
+        return HStack(spacing: 6) {
+            Button {
+                selectedRule = rule.id
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: selected ? "largecircle.fill.circle" : rule.trigger.indicator)
+                        .foregroundStyle(selected ? DesignTokens.Aurora.tint : DesignTokens.Aurora.muted)
+                    Text(names.joined(separator: " + ")).fontWeight(.medium)
+                        .frame(width: 108, alignment: .leading)
+                    Text(method).frame(width: 88, alignment: .leading)
+                    Image(systemName: "arrow.right").foregroundStyle(DesignTokens.Aurora.tint)
+                    Text(rule.action == .radialMenu ? "径向菜单" : rule.targetTitle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 46)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain).help(rule.label + " → " + rule.targetTitle)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            if !rule.enabled { Text("停用").font(.caption) }
+            Button { editing = rule } label: { Image(systemName: "pencil") }
+                .buttonStyle(.plain).help("编辑映射").accessibilityLabel("编辑映射")
+            deleteButton(rule)
         }
-        .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+        .font(.system(size: 13)).padding(.horizontal, 10)
+        .padding(.vertical, 3)
+        .background(selected ? DesignTokens.Aurora.selected : .clear, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func deleteButton(_ rule: MouseRule) -> some View {
+        Button("删除", systemImage: "trash", role: .destructive) {
+            profile.wrappedValue.rules.removeAll { $0.id == rule.id }
+        }.labelStyle(.iconOnly).buttonStyle(.plain).help("删除映射")
+    }
+
+    private var keyboardMappings: some View {
+        let rules = profile.wrappedValue.rules.filter { $0.trigger == .key }
+        return InputSettingsSection(title: "键盘快捷键", icon: "keyboard") {
+            if selected != nil {
+                SettingsToggleRow(title: "继承未覆盖的全局映射", isOn: profile.inheritKeys)
+                SettingsRowDivider()
+            }
+            ForEach(rules) { rule in
+                HStack {
+                    Text(rule.label).fontWeight(.medium)
+                    Image(systemName: "arrow.right").foregroundStyle(DesignTokens.Aurora.tint)
+                    Text(rule.targetTitle).foregroundStyle(DesignTokens.Aurora.muted)
+                    if !rule.enabled { Text("停用").font(.caption) }
+                    Spacer()
+                    Button("编辑") { editing = rule }
+                    deleteButton(rule)
+                }
+                SettingsRowDivider()
+            }
+            Button("添加键盘映射", systemImage: "plus") {
+                editing = MouseRule(trigger: .key, source: UInt16.max, action: .shortcut)
+            }.buttonStyle(AuroraPrimaryButtonStyle())
+            Text("按物理键码匹配。双向替换仅适用于两个无修饰键的普通按键。已有全局快捷键优先。")
+                .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
+        }
     }
 
     private var gestures: some View {
@@ -268,7 +372,7 @@ struct MouseSettingsView: View {
                     center.config.exceptions.removeAll { $0.id == selected }
                 }
             }
-            Text("按前台应用匹配。选择配置后，可在其他页面分别编辑按键、键盘和滚动规则。").font(.caption).foregroundStyle(.secondary)
+            Text("按前台应用匹配。选择配置后，可在其他页面分别编辑按键、键盘和滚动规则。").font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
             SettingsToggleRow(title: "左键点击时激活指针下的应用", isOn: profile.focusLeft)
             SettingsToggleRow(title: "右键点击时激活指针下的应用", isOn: profile.focusRight)
             SettingsToggleRow(title: "滚动时激活指针下的应用", isOn: profile.focusWheel)
@@ -289,7 +393,7 @@ struct MouseSettingsView: View {
                 LabeledContent("最近匹配的鼠标动作", value: center.lastMouseAction)
                 LabeledContent("中键按下 · 罗技硬件 / macOS", value: "\(center.stats.wheelHID) / \(center.stats.wheelQuartz)")
                 Text("按下滚轮本身查看计数。滚动和切换滚轮模式不会计入。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
                 Text(manager.summary).font(.caption)
                 LabeledContent("前台应用", value: center.foreground)
                 LabeledContent("指针移动事件速率", value: "\(center.eventRate) 次 / 秒")
@@ -297,7 +401,7 @@ struct MouseSettingsView: View {
                 LabeledContent("系统暂停 / 主动重建", value: "\(center.stats.timeouts) / \(center.recoveryCount)")
                 LabeledContent("鼠标处理峰值", value: String(format: "%.3f ms",center.stats.peak))
                 Button("重建监听并重新连接设备") { center.rebuild() }.disabled(!center.config.enabled)
-                Text("只统计事件数量和处理耗时，不保存键入内容。").font(.caption).foregroundStyle(.secondary)
+                Text("只统计事件数量和处理耗时，不保存键入内容。").font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
             }
         }
     }
@@ -381,14 +485,14 @@ struct MouseRuleEditor: View {
                             Text(rule.trigger == .click && rule.modifiers != 0
                                 ? "先按住修饰键，再按鼠标键立即呼出。可拖动后松开鼠标确认，也可点一下鼠标、移动选择后松开修饰键确认。"
                                 : "移动选择布局后松开鼠标键。未移动直接松开会关闭菜单。")
-                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                .font(.caption).foregroundStyle(DesignTokens.Aurora.muted).fixedSize(horizontal: false, vertical: true)
                         }
                         if rule.action == .shortcut || rule.action == .switcher {
                             if !rule.switchesApplications {
                                 Button("改用 macOS 切换应用（⌘Tab）") { rule.useSystemAppSwitcher() }
                             } else {
                                 Text("触发一次系统 ⌘Tab，切换到上一个应用。")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
                             }
                         }
                         if rule.action == .shortcut {
@@ -411,9 +515,12 @@ struct MouseRuleEditor: View {
             HStack {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("保存") { save(rule); dismiss() }.keyboardShortcut(.defaultAction).disabled(conflict != nil || recording)
+                Button("保存") { save(rule); dismiss() }
+                    .buttonStyle(AuroraPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+                    .disabled(conflict != nil || recording)
             }.padding().background(DesignTokens.Aurora.pageBackground)
         }.frame(width: 560, height: 610)
+        .tint(DesignTokens.Aurora.accent)
     }
 
     private var visibleButtons: [Int] {
@@ -460,11 +567,23 @@ struct MouseRuleEditor: View {
                 })).toggleStyle(.checkbox)
             }
             Text("先按住选中的鼠标键和修饰键，再按主按键。多选时需同时按住。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
         }
         DisclosureGroup("扩展键 6–31", isExpanded: $showExtended) {
             Text("这些编号用于额外鼠标键或自定义分配。展开后可在上方选择。罗技设备可在「设备 → 可编程按键」分配，具体按键因设备而异。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.caption).foregroundStyle(DesignTokens.Aurora.muted).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private extension MouseTrigger {
+    var indicator: String {
+        switch self {
+        case .left: "arrow.left"
+        case .right: "arrow.right"
+        case .wheelUp, .up: "arrow.up"
+        case .wheelDown, .down: "arrow.down"
+        default: "computermouse"
         }
     }
 }
