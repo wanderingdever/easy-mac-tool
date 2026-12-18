@@ -24,13 +24,47 @@ final class ClipboardManager: ObservableObject {
     static func copyToClipboard(text: String, skipHistory: Bool = false) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        if pasteboard.setString(text, forType: .string), skipHistory {
+            shared.suppressUntilChangeCount = pasteboard.changeCount
+        }
     }
 
-    static func copyToClipboard(image: NSImage) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.writeObjects([image])
+    private static var pendingImageCopy: [NSPasteboard.Name: UUID] = [:]
+
+    static func copyToClipboard(image: NSImage, pasteboard: NSPasteboard = .general,
+                                quality: ScreenshotImageQuality = Defaults.screenshotClipboardQuality) {
+        pendingImageCopy[pasteboard.name] = nil
+        guard quality == .compressed else {
+            pasteboard.clearContents()
+            pasteboard.writeObjects([image])
+            return
+        }
+        let request = UUID()
+        let version = pasteboard.changeCount
+        pendingImageCopy[pasteboard.name] = request
+        ImageOutputEncoder.encodeClipboardAsync(image: image, quality: quality) { result in
+            guard pendingImageCopy[pasteboard.name] == request else { return }
+            pendingImageCopy[pasteboard.name] = nil
+            guard pasteboard.changeCount == version else { return }
+            guard case .success(let output) = result else {
+                ToastWindow.show(message: L10n.screenshotCompressionFailed)
+                return
+            }
+            pasteboard.clearContents()
+            pasteboard.setData(output.primary.data, forType: output.primary.pasteboardType)
+        }
+    }
+
+    /// History and paste replay use TIFF. Bound both input and expanded pixels
+    /// before decoding PNG-only copies on the capture queue.
+    nonisolated static func historyTIFF(fromPNG data: Data) -> Data? {
+        guard data.count <= maximumImagePayloadBytes,
+              let size = ClipboardItem.readPixelSize(from: data), size.width > 0, size.height > 0,
+              size.width <= maximumImagePayloadBytes / 4 / size.height,
+              let bitmap = NSBitmapImageRep(data: data),
+              let result = bitmap.representation(using: .tiff, properties: [:]),
+              result.count <= maximumImagePayloadBytes else { return nil }
+        return result
     }
 
     /// metadata.json 的 schema 版本号。结构变更时递增，并在 loadFromDisk
@@ -361,9 +395,15 @@ final class ClipboardManager: ObservableObject {
         lastChangeCount = NSPasteboard.general.changeCount
     }
 
+    private var retentionSubscription: AnyCancellable?
+    private var expiryTimer: Timer?
+
     func start() {
         guard !started else { return }
         started = true
+        retentionSubscription = AppSettings.shared.$clipboardRetentionPolicy
+            .removeDuplicates()
+            .sink { [weak self] policy in self?.pruneByRetention(policy) }
         // 重新同步 changeCount：init 到 start 之间若用户复制了内容，
         // poll 会误把这段内容当作新条目加入历史。ClipboardManager.shared
         // 是单例，可能在 AppCoordinator.init 之前被其他视图（如设置页）访问，
@@ -429,6 +469,9 @@ final class ClipboardManager: ObservableObject {
 
     func stop() {
         started = false
+        retentionSubscription = nil
+        expiryTimer?.invalidate()
+        expiryTimer = nil
         timer?.invalidate()
         timer = nil
         currentReapplyTask?.cancel()
@@ -734,6 +777,7 @@ final class ClipboardManager: ObservableObject {
         guard items.contains(where: { $0.id == item.id }) else { return }
         guard item.groupID != groupID else { return }
         item.groupID = groupID
+        pruneByRetention(AppSettings.shared.clipboardRetentionPolicy)
         // item 是引用类型，items 数组本身不变，didSet 不触发——手动递增
         // 数据代次以失效 filtered 缓存，否则分组归属变化后 UI 不刷新。
         itemsStamp &+= 1
@@ -977,13 +1021,25 @@ final class ClipboardManager: ObservableObject {
     /// 按「历史保留策略」的时间维度裁剪（与条数上限叠加：先条数、再时间）。
     /// 在加载完成与每次捕获落库后调用。仅在确有超期条目时才落盘，避免
     /// 每次复制都触发一次无意义的持久化。
-    private func pruneByRetention() {
-        guard let days = AppSettings.shared.clipboardRetentionPolicy.retentionDays else { return }
-        let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
+    private func pruneByRetention(_ policy: AppSettings.ClipboardRetentionPolicy) {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        guard started, let days = policy.retentionDays else { return }
+        let lifetime = Double(days) * 86400
+        let cutoff = Date().addingTimeInterval(-lifetime)
+        // Expire idle history without waiting for another copy operation.
+        if let oldest = items.lazy.filter({ $0.groupID == nil && $0.createdAt > cutoff }).map(\.createdAt).min() {
+            let timer = Timer(fire: oldest.addingTimeInterval(lifetime), interval: 0, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.pruneByRetention(AppSettings.shared.clipboardRetentionPolicy) }
+            }
+            timer.tolerance = 1
+            expiryTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
         // 分组条目豁免「自动」按时间清理（对齐 Paste「Pinboard 内容不会被删」）；
         // 设置页的「删除7天前记录」按钮走 removeOlderThan(days:)，是用户显式
         // 动作，语义仍是删除所有超期记录（含分组）。
-        let victims = items.indices.filter { items[$0].createdAt < cutoff && items[$0].groupID == nil }
+        let victims = items.indices.filter { items[$0].createdAt <= cutoff && items[$0].groupID == nil }
         guard !victims.isEmpty else { return }
         for index in victims {
             if let path = items[index].imageFileURL?.path {
@@ -1106,8 +1162,9 @@ final class ClipboardManager: ObservableObject {
         let hasURL = types.contains(.URL)
         let hasString = types.contains(.string)
         let hasTIFF = types.contains(.tiff)
+        let hasPNG = types.contains(.png)
         let hasFileURL = types.contains(.fileURL)
-        guard hasURL || hasString || hasTIFF || hasFileURL else { return nil }
+        guard hasURL || hasString || hasTIFF || hasPNG || hasFileURL else { return nil }
 
         let name = sourceApp.name
         let bundleID = sourceApp.bundleID
@@ -1130,7 +1187,8 @@ final class ClipboardManager: ObservableObject {
         let fileURLs: [URL]? = hasFileURL
             ? (pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL])
             : nil
-        let tiffData: Data? = hasTIFF ? pb.data(forType: .tiff) : nil
+        let tiffData = (hasTIFF ? pb.data(forType: .tiff) : nil)
+            ?? (hasPNG ? pb.data(forType: .png).flatMap(Self.historyTIFF(fromPNG:)) : nil)
         let urlTypeString: String? = hasURL ? pb.string(forType: .URL) : nil
         let plainString: String? = hasString ? pb.string(forType: .string) : nil
         let rtfData: Data? = (hasString && pb.availableType(from: [.rtf]) != nil)
@@ -1255,7 +1313,7 @@ final class ClipboardManager: ObservableObject {
         }
         items.insert(item, at: 0)
         trimHistoryToLimits()
-        pruneByRetention()
+        pruneByRetention(AppSettings.shared.clipboardRetentionPolicy)
         schedulePersist()
         playSound(Self.copySoundName)
     }
@@ -1562,6 +1620,7 @@ final class ClipboardManager: ObservableObject {
                 // 同时修正磁盘 metadata.json。start() 中的同步 trim 是 no-op（此时
                 // items 仍为空），真正的裁剪必须等 load 完成后在此执行。
                 self.trimHistoryToLimits()
+                self.pruneByRetention(AppSettings.shared.clipboardRetentionPolicy)
                 self.schedulePersist()
                 // Sequentially warm hot images. `warmUpAsync` performs file IO
                 // off the main actor; sequencing caps disk and decoded-image

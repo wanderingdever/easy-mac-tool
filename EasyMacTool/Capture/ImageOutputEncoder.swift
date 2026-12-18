@@ -3,7 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import zlib
 
-struct EncodedImageOutput {
+nonisolated struct EncodedImageOutput {
     let data: Data
     let fileExtension: String
     let contentType: String
@@ -11,17 +11,17 @@ struct EncodedImageOutput {
     let pixelSize: CGSize
 }
 
-struct EncodedClipboardImageOutput {
+nonisolated struct EncodedClipboardImageOutput {
     let primary: EncodedImageOutput
     let tiffData: Data?
 }
 
-enum ImageOutputEncoder {
+nonisolated enum ImageOutputEncoder {
     private static let indexedPNGColorLimit = 104
     private static let indexedPNGCompressionLevel: Int32 = 6
     private static let queue = DispatchQueue(label: "EasyMacTool.image-output-encoder", qos: .userInitiated)
 
-    static func encodeAsync(
+    @MainActor static func encodeAsync(
         image: NSImage,
         quality: ScreenshotImageQuality,
         completion: @escaping @MainActor @Sendable (Result<EncodedImageOutput, Error>) -> Void
@@ -43,7 +43,7 @@ enum ImageOutputEncoder {
         }
     }
 
-    static func encodeClipboardAsync(
+    @MainActor static func encodeClipboardAsync(
         image: NSImage,
         quality: ScreenshotImageQuality,
         completion: @escaping @MainActor @Sendable (Result<EncodedClipboardImageOutput, Error>) -> Void
@@ -527,14 +527,14 @@ enum ImageOutputEncoder {
     }
 }
 
-private struct RGBAPixelBuffer {
+nonisolated private struct RGBAPixelBuffer {
     let width: Int
     let height: Int
     let pixels: [UInt8]
     let isOpaque: Bool
 }
 
-private struct HistogramColor {
+nonisolated private struct HistogramColor {
     let redBin: Int
     let greenBin: Int
     let blueBin: Int
@@ -564,7 +564,7 @@ private struct HistogramColor {
     }
 }
 
-private struct PaletteColor: Equatable {
+nonisolated private struct PaletteColor: Equatable {
     let red: UInt8
     let green: UInt8
     let blue: UInt8
@@ -577,13 +577,13 @@ private struct PaletteColor: Equatable {
     }
 }
 
-private enum ColorAxis {
+nonisolated private enum ColorAxis {
     case red
     case green
     case blue
 }
 
-private struct ColorBox {
+nonisolated private struct ColorBox {
     let indices: [Int]
     let pixelCount: Int
     let redRange: Int
@@ -686,18 +686,18 @@ private struct ColorBox {
     }
 }
 
-private struct ImageOutputSource {
+nonisolated private struct ImageOutputSource {
     let cgImage: CGImage
     let pointSize: CGSize
 
-    init?(image: NSImage) {
+    @MainActor init?(image: NSImage) {
         guard let cgImage = image.cgImagePreservingBacking() else { return nil }
         self.cgImage = cgImage
         self.pointSize = image.size
     }
 }
 
-private enum ImageOutputEncodingError: LocalizedError {
+nonisolated private enum ImageOutputEncodingError: LocalizedError {
     case missingImage
     case encoderUnavailable
     case encodingFailed

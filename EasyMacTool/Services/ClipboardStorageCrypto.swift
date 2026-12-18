@@ -15,7 +15,15 @@ enum ClipboardStorageCrypto {
         case invalidCiphertext
     }
 
+    #if DEBUG
+    // Temporary test stores must never query or create a production key.
+    nonisolated private static let testKey = SymmetricKey(size: .bits256)
+    #endif
+
     nonisolated private static func key() throws -> SymmetricKey {
+        #if DEBUG
+        if AppData.isolated { return testKey }
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

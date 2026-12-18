@@ -74,7 +74,7 @@ final class CaptureCoordinator {
                 guard let self else { return }
                 self.overlayController = nil
                 if let image {
-                    Self.copyImageToClipboard(image)
+                    ClipboardManager.copyToClipboard(image: image)
                 }
             }
         )
@@ -125,7 +125,7 @@ final class CaptureCoordinator {
                 guard let self else { return }
                 self.overlayController = nil
                 if let image {
-                    Self.copyImageToClipboard(image)
+                    ClipboardManager.copyToClipboard(image: image)
                 }
             }
         )
@@ -171,12 +171,6 @@ final class CaptureCoordinator {
         )
     }
 
-    private static func copyImageToClipboard(_ image: NSImage) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.writeObjects([image])
-    }
-
     private func pinClipboardImage() {
         _ = PinLauncher.pinClipboardImageIfAvailable()
     }
@@ -194,7 +188,7 @@ final class CaptureCoordinator {
             guard let self else { return }
             self.editorController = nil
             if let finalImage {
-                Self.copyImageToClipboard(finalImage)
+                ClipboardManager.copyToClipboard(image: finalImage)
             }
             frontmost?.activate(options: [])
         }
@@ -218,7 +212,7 @@ final class CaptureCoordinator {
                 guard let self else { return }
                 self.overlayController = nil
                 if let finalImage {
-                    Self.copyImageToClipboard(finalImage)
+                    ClipboardManager.copyToClipboard(image: finalImage)
                 }
                 completion()
             }

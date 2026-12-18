@@ -4,13 +4,15 @@ import SwiftUI
 /// Durable application-owned files. User exports and macOS-managed state
 /// (TCC, window restoration, login items) remain under their existing owners.
 nonisolated enum AppData {
+    static let isolated = Bundle.main.bundleIdentifier != "com.easy.EasyMacTool"
+        || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
     static let root: URL = {
         let fm = FileManager.default
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         // A test host or standalone preview must not migrate the installed app.
-        guard Bundle.main.bundleIdentifier == "com.easy.EasyMacTool",
-              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+        guard !isolated else {
             return fm.temporaryDirectory.appendingPathComponent("EasyMacTool-tests-\(getpid())", isDirectory: true)
         }
         return support.appendingPathComponent("EasyMacTool", isDirectory: true)
@@ -36,8 +38,7 @@ extension UserDefaults: SettingsBacking {}
 nonisolated final class ModuleStore: SettingsBacking, @unchecked Sendable {
     static let shared: ModuleStore = {
         let domain = Bundle.main.bundleIdentifier
-        let production = domain == "com.easy.EasyMacTool"
-            && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+        let production = !AppData.isolated
         return ModuleStore(root: AppData.root, legacy: production ? .standard : nil,
                            domain: production ? domain : nil)
     }()

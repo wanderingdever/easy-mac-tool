@@ -184,19 +184,9 @@ final class AppCoordinator {
                 MouseCenter.shared.wake()
             }
             .store(in: &cancellables)
-        if settings.trackpadSwipeEnabled {
-            startTrackpadMonitor()
+        trackpadMonitor.bind(to: settings) { [weak self] direction in
+            self?.handleTrackpadSwipe(direction)
         }
-        settings.$trackpadSwipeEnabled
-            .dropFirst()
-            .sink { [weak self] enabled in
-                if enabled {
-                    self?.startTrackpadMonitor()
-                } else {
-                    self?.trackpadMonitor.stop()
-                }
-            }
-            .store(in: &cancellables)
         // 系统监控：按总开关启停采样，并常驻菜单栏指标渲染控制器。
         SystemMonitor.shared.setEnabled(settings.systemMonitorEnabled, interval: settings.monitorInterval)
         _ = SystemMonitorMenuBarController.shared
@@ -331,7 +321,10 @@ final class AppCoordinator {
         }
         // Start clipboard history tracking.
         clipboardManager.historyLimit = settings.clipboardHistoryLimit
-        clipboardManager.setCapturing(settings.clipboardCapturingEnabled)
+        settings.$clipboardCapturingEnabled
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.clipboardManager.setCapturing(enabled) }
+            .store(in: &cancellables)
         clipboardManager.setPersistentHistoryEnabled(settings.clipboardPersistentHistoryEnabled)
         clipboardManager.start()
         // 订阅设置变更实时同步到运行中的 manager：之前在设置页拖动
@@ -490,13 +483,8 @@ final class AppCoordinator {
         }
     }
 
-    private func startTrackpadMonitor() {
-        trackpadMonitor.start { [weak self] direction in
-            self?.handleTrackpadSwipe(direction)
-        }
-    }
-
     private func handleTrackpadSwipe(_ direction: TrackpadGestureMonitor.Direction) {
+        guard settings.windowSwitcherEnabled && settings.trackpadSwipeEnabled else { return }
         if panelController.isPresented {
             switch direction {
             case .left: panelController.prev()

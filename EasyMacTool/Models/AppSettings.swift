@@ -93,6 +93,7 @@ final class AppSettings: ObservableObject {
     @Published var monitorShowNetwork: Bool = true { didSet { debouncePersist() } }
     @Published var monitorShowDisk: Bool = true { didSet { debouncePersist() } }
     @Published var monitorShowPower: Bool = true { didSet { debouncePersist() } }
+    @Published var monitorShowFan: Bool = true { didSet { debouncePersist() } }
 
     // MARK: - 窗口布局
     /// 控制键盘布局快捷键、修饰键径向菜单与拖拽吸附。
@@ -440,6 +441,7 @@ final class AppSettings: ObservableObject {
         var monitorShowNetwork: Bool?
         var monitorShowDisk: Bool?
         var monitorShowPower: Bool?
+        var monitorShowFan: Bool?
         // 窗口布局
         var windowLayoutEnabled: Bool?
         var windowLayoutRadialEnabled: Bool?
@@ -486,6 +488,7 @@ final class AppSettings: ObservableObject {
             monitorShowNetwork: monitorShowNetwork,
             monitorShowDisk: monitorShowDisk,
             monitorShowPower: monitorShowPower,
+            monitorShowFan: monitorShowFan,
             windowLayoutEnabled: windowLayoutEnabled,
             windowLayoutRadialEnabled: windowLayoutRadialEnabled,
             windowLayoutRadialKeyTrigger: windowLayoutRadialKeyTrigger,
@@ -584,6 +587,7 @@ final class AppSettings: ObservableObject {
             if let v = snapshot.monitorShowNetwork { monitorShowNetwork = v }
             if let v = snapshot.monitorShowDisk { monitorShowDisk = v }
             if let v = snapshot.monitorShowPower { monitorShowPower = v }
+            if let v = snapshot.monitorShowFan { monitorShowFan = v }
             if let v = snapshot.windowLayoutEnabled { windowLayoutEnabled = v }
             if let v = snapshot.windowLayoutRadialEnabled { windowLayoutRadialEnabled = v }
             if let v = snapshot.windowLayoutRadialKeyTrigger { windowLayoutRadialKeyTrigger = v }

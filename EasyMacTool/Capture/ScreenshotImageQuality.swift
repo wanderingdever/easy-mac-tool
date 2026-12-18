@@ -1,19 +1,19 @@
 import Foundation
 
-enum ScreenshotImageQuality: String, CaseIterable {
+nonisolated enum ScreenshotImageQuality: String, CaseIterable {
     case original
     case compressed
 
     static let defaultValue: ScreenshotImageQuality = .original
 
-    var localizedTitle: String {
+    @MainActor var localizedTitle: String {
         switch self {
         case .original: return L10n.screenshotQualityOriginal
         case .compressed: return L10n.screenshotQualityCompressed
         }
     }
 
-    var localizedHint: String {
+    @MainActor var localizedHint: String {
         switch self {
         case .original: return L10n.screenshotQualityOriginalHint
         case .compressed: return L10n.screenshotQualityCompressedHint

@@ -422,3 +422,37 @@ struct ShortcutAndWindowLayoutTests {
         #expect(ColorStringParser.parse("rgba(0, 0, 0, 2)") == nil)
     }
 }
+
+@MainActor
+@Suite("布局写入与撤销")
+struct WindowLayoutHistoryTests {
+    let initial = CGRect(x: 25, y: 60, width: 570, height: 412)
+    let left = CGRect(x: 0, y: 66, width: 1280, height: 1344)
+    let right = CGRect(x: 1280, y: 66, width: 1280, height: 1344)
+
+    @Test func undoAndNewLayoutPreserveOriginal() {
+        var history = WindowLayoutRecords()
+        history.commit(id: 1, action: .leftHalf, before: initial, after: left)
+        history.commit(id: 1, action: .rightHalf, before: left, after: right)
+        #expect(history.destination(for: .undo, id: 1) == left)
+        // Looking up an undo must not consume it before the write succeeds.
+        #expect(history.destination(for: .undo, id: 1) == left)
+        history.commit(id: 1, action: .undo, before: right, after: left)
+        history.commit(id: 1, action: .almostMaximize, before: left, after: left.union(right))
+        #expect(history.destination(for: .initialFrame, id: 1) == initial)
+        history.commit(id: 1, action: .initialFrame, before: left.union(right), after: initial)
+        #expect(history.destination(for: .undo, id: 1) == nil)
+    }
+
+    @Test func userMovementAndRepeatedLayouts() {
+        var history = WindowLayoutRecords()
+        history.commit(id: 2, action: .leftHalf, before: initial, after: left)
+        history.commit(id: 2, action: .leftHalf, before: left, after: left)
+        #expect(history.destination(for: .undo, id: 2) == initial)
+        let moved = left.offsetBy(dx: -2000, dy: 240)
+        history.commit(id: 2, action: .rightHalf, before: moved, after: right)
+        #expect(history.destination(for: .initialFrame, id: 2) == moved)
+        history.forget(id: 2)
+        #expect(history.destination(for: .undo, id: 2) == nil)
+    }
+}

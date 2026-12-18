@@ -16,7 +16,8 @@ struct MenuBarView: View {
             }
             if settings.systemMonitorEnabled {
                 SystemMonitorPanel(snapshot: monitor.snapshot, apps: monitor.topMemoryApps,
-                                   unit: TemperatureUnit(rawValue: settings.temperatureUnit) ?? .celsius)
+                                   unit: TemperatureUnit(rawValue: settings.temperatureUnit) ?? .celsius,
+                                   visibility: MonitorVisibility(settings))
                     .padding(.top, 8)
             }
             if settings.systemMonitorEnabled || missingPermissionCount > 0 {
@@ -27,6 +28,7 @@ struct MenuBarView: View {
                 IconButton(icon: "power", label: "退出", action: { NSApp.terminate(nil) })
             }
         }
+        .background(SceneWindowReader { SettingsWindowSession.shared.menuWindow = $0 })
         .padding(12)
         .frame(width: settings.systemMonitorEnabled ? 360 : 216)
         .foregroundStyle(DesignTokens.Colors.foreground)
@@ -87,10 +89,7 @@ struct MenuBarView: View {
     /// 直接调用 openWindow 打开设置窗口，不再发送 .openSettings 通知——
     /// 通知会被 BlackEMenuBarIcon 接收再次调 openWindow，形成递归。
     private func openSettings() {
-        openWindow(id: "settings")
-        DispatchQueue.main.async {
-            NSApp.activate()
-        }
+        SettingsWindowSession.shared.open(using: openWindow)
     }
 
     /// 打开设置窗口并让侧边栏切到「系统设置」区（权限警示行点击入口）。
@@ -123,19 +122,58 @@ private struct IconButton: View {
     }
 }
 
+struct MonitorVisibility {
+    enum Field: CaseIterable { case cpu, memory, gpu, disk, power, fan, network }
+    let enabled: Set<Field>
+    var hardware: [Field] { Field.allCases.filter { $0 != .network && enabled.contains($0) } }
+    var hasTrends: Bool { !enabled.isDisjoint(with: [.cpu, .memory, .network]) }
+
+    init(_ settings: AppSettings? = nil) {
+        guard let settings else { enabled = Set(Field.allCases); return }
+        enabled = Set(Field.allCases.filter {
+            switch $0 {
+            case .cpu: settings.monitorShowCPU
+            case .memory: settings.monitorShowMemory
+            case .gpu: settings.monitorShowGPU
+            case .disk: settings.monitorShowDisk
+            case .power: settings.monitorShowPower
+            case .fan: settings.monitorShowFan
+            case .network: settings.monitorShowNetwork
+            }
+        })
+    }
+}
+
+struct SystemMonitorReadings: View {
+    let snapshot: SystemSnapshot
+    let unit: TemperatureUnit
+    let visibility: MonitorVisibility
+
+    var body: some View {
+        if visibility.hasTrends {
+            MonitorSummary(snapshot: snapshot, visibility: visibility)
+            if !visibility.hardware.isEmpty { SettingsRowDivider() }
+        }
+        if !visibility.hardware.isEmpty {
+            MonitorHardwareGrid(snapshot: snapshot, unit: unit, visibility: visibility)
+        }
+    }
+}
+
 struct SystemMonitorPanel: View {
     let snapshot: SystemSnapshot
     let apps: [ActiveAppMemoryInfo]
     let unit: TemperatureUnit
+    var visibility = MonitorVisibility()
     @State private var pendingTermination: ActiveAppMemoryInfo?
     @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 26
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            MonitorSummary(snapshot: snapshot)
-            SettingsRowDivider()
-            MonitorHardwareGrid(snapshot: snapshot, unit: unit)
-            SettingsRowDivider()
+            if !visibility.enabled.isEmpty {
+                SystemMonitorReadings(snapshot: snapshot, unit: unit, visibility: visibility)
+                SettingsRowDivider()
+            }
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "square.stack.3d.up")
@@ -194,24 +232,35 @@ struct MonitorHardwareGrid: View {
     let snapshot: SystemSnapshot
     let unit: TemperatureUnit
 
+    var visibility = MonitorVisibility()
+
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(spacing: 8) {
-                reading("thermometer.medium", "CPU 温度", temperature(snapshot.cpuTemperature))
-                reading("display", "GPU", gpuText)
-                reading("bolt", "功耗", snapshot.power?.systemWatts.map(MetricFormat.watts))
+        let fields = visibility.hardware
+        VStack(spacing: 8) {
+            ForEach(Array(stride(from: 0, to: fields.count, by: 2)), id: \.self) { i in
+                HStack(spacing: 12) {
+                    cell(fields[i]).frame(maxWidth: .infinity)
+                    if i + 1 < fields.count {
+                        Rectangle().fill(DesignTokens.Aurora.insetSeparator).frame(width: 1)
+                        cell(fields[i + 1]).frame(maxWidth: .infinity)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity)
-            Rectangle().fill(DesignTokens.Aurora.insetSeparator).frame(width: 1)
-            VStack(spacing: 8) {
-                reading("memorychip", "内存", memoryText)
-                reading("internaldrive", "磁盘占用", diskText)
-                reading("fanblades", "风扇转速", fanText, detail: fanDetail)
-            }
-            .frame(maxWidth: .infinity)
         }
-        .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, 2)
+    }
+
+    @ViewBuilder private func cell(_ field: MonitorVisibility.Field) -> some View {
+        switch field {
+        case .cpu: reading("thermometer.medium", "CPU 温度", temperature(snapshot.cpuTemperature))
+        case .memory: reading("memorychip", "内存", memoryText)
+        case .gpu: reading("display", "GPU", gpuText)
+        case .disk: reading("internaldrive", "磁盘占用", diskText)
+        case .power: reading("bolt", "功耗", snapshot.power?.systemWatts.map(MetricFormat.watts))
+        case .fan: reading("fanblades", "风扇转速", fanText, detail: fanDetail)
+        case .network: EmptyView()
+        }
     }
 
     private func reading(_ icon: String, _ label: String, _ value: String?, detail: String? = nil) -> some View {
@@ -285,15 +334,22 @@ struct MonitorHardwareGrid: View {
 struct MonitorSummary: View {
     let snapshot: SystemSnapshot
 
+    var visibility = MonitorVisibility()
+
     var body: some View {
         VStack(spacing: 12) {
-            metric("cpu", "CPU", snapshot.cpuUsage.map(MetricFormat.percent) ?? "—", snapshot.cpuHistory)
-            let used = Double(snapshot.memoryUsed ?? 0)
-            let total = Double(snapshot.memoryTotal ?? 0)
-            metric("memorychip", "内存", total > 0 ? MetricFormat.percent(used / total) : "—", snapshot.memoryHistory)
-            if let down = snapshot.netDownBytesPerSec, let up = snapshot.netUpBytesPerSec {
-                metric("network", "网络", "↓ \(MetricFormat.bytesPerSecCompact(down))\n↑ \(MetricFormat.bytesPerSecCompact(up))",
-                       snapshot.netDownHistory)
+            if visibility.enabled.contains(.cpu) {
+                metric("cpu", "CPU", snapshot.cpuUsage.map(MetricFormat.percent) ?? "—", snapshot.cpuHistory)
+            }
+            if visibility.enabled.contains(.memory) {
+                let used = Double(snapshot.memoryUsed ?? 0)
+                let total = Double(snapshot.memoryTotal ?? 0)
+                metric("memorychip", "内存", total > 0 ? MetricFormat.percent(used / total) : "—", snapshot.memoryHistory)
+            }
+            if visibility.enabled.contains(.network) {
+                let down = snapshot.netDownBytesPerSec.map(MetricFormat.bytesPerSecCompact) ?? "—"
+                let up = snapshot.netUpBytesPerSec.map(MetricFormat.bytesPerSecCompact) ?? "—"
+                metric("network", "网络", "↓ \(down)\n↑ \(up)", snapshot.netDownHistory)
             }
         }.padding(.bottom, 4)
     }

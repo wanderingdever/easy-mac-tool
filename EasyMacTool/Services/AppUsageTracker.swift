@@ -32,7 +32,7 @@ nonisolated enum WindowFocusResolver {
 /// fallback for placeholder/off-screen items that have no windowID.
 @MainActor
 final class AppUsageTracker {
-    static let shared = AppUsageTracker()
+    static let shared = AppUsageTracker(observingWorkspace: true)
     private static let logger = Logger(subsystem: "com.easymactool", category: "AppUsageTracker")
 
     /// windowIDs ordered by most recent focus (index 0 = current focus).
@@ -66,9 +66,10 @@ final class AppUsageTracker {
     private var reaperTimer: Timer?
     private var pendingFocusReads: [pid_t: Task<Void, Never>] = [:]
 
-    private init() {
+    init(observingWorkspace: Bool) {
+        guard observingWorkspace else { return }
         // Seed with the current frontmost app + its focused window.
-        if let front = NSWorkspace.shared.frontmostApplication {
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
             order = [front.processIdentifier]
             seedFocusedWindowAsync(pid: front.processIdentifier,
                                     generation: activationGeneration)
@@ -319,6 +320,22 @@ final class AppUsageTracker {
         }
     }
 
+    // Use local AppKit focus events instead of querying our own AX server.
+    func recordSettingsFocus(_ id: CGWindowID) {
+        guard id != 0 else { return }
+        activationGeneration &+= 1
+        windowFocusGeneration &+= 1
+        recordAppActivation(getpid())
+        recordFocusedWindow(id, pid: getpid())
+    }
+
+    func forgetSettingsWindow(_ id: CGWindowID) {
+        guard windowOwners[id] == getpid() else { return }
+        windowOrder.removeAll { $0 == id }
+        windowOwners.removeValue(forKey: id)
+        if !windowOwners.values.contains(getpid()) { order.removeAll { $0 == getpid() } }
+    }
+
     /// 主线程更新 MRU：AX 回调路径与后台读取结果共用。
     private func recordFocusedWindow(_ windowID: CGWindowID, pid: pid_t) {
         // Move to front, deduplicating.
@@ -463,8 +480,12 @@ final class AppUsageTracker {
     /// mouse activation paths where Workspace/AX notifications can be delayed
     /// or coalesced by the system.
     func refreshFrontmostWindow() async {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.bundleIdentifier != ownBundleID else { return }
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        if app.processIdentifier == getpid() {
+            SettingsWindowSession.shared.recordFocus()
+            return
+        }
+        guard app.bundleIdentifier != ownBundleID else { return }
         let pid = app.processIdentifier
         installAXObserver(for: app)
         recordAppActivation(pid)
@@ -488,6 +509,10 @@ final class AppUsageTracker {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey]
                 as? NSRunningApplication else { return }
         let pid = app.processIdentifier
+        if pid == getpid() {
+            SettingsWindowSession.shared.recordFocus()
+            return
+        }
         if app.bundleIdentifier == ownBundleID { return }
         activationGeneration &+= 1
         windowFocusGeneration &+= 1

@@ -2,75 +2,44 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// 按窗口（`CGWindowID`）记录初始 frame 与布局动作栈，供「撤销上一步 /
-/// 恢复初始尺寸」使用。对应 Loop `WindowRecords` 的简化版。
-///
-/// 动作栈头插：`actions[0]` 为最近一次应用的动作，栈底固定为 `.initialFrame`
-/// （代表窗口未被本项目排布前的状态）。`undo` 移除栈顶并返回新的栈顶动作，
-/// 因此「一路撤销」最终会回到 `.initialFrame`。
-actor WindowLayoutRecords {
-    static let shared = WindowLayoutRecords()
-    private init() {}
-
+/// Store actual window rectangles, including the size before centering and
+/// the original display. Only commit after the AX operation succeeds.
+struct WindowLayoutRecords {
     private struct Record {
-        let initialFrame: CGRect
-        var actions: [WindowLayoutAction]
-        /// 上一次由本模块写入的目标 frame，用于识别「用户手动移动/缩放」。
-        var lastAppliedFrame: CGRect?
+        var initial: CGRect
+        var previous: [CGRect] = []
+        var last: CGRect
     }
-
     private var records: [CGWindowID: Record] = [:]
 
-    /// 上限保护：窗口关闭后条目不会自动消失，超过上限时整体清空（这些记录
-    /// 只服务于「后悔药」，丢失的代价可接受，且能避免长期运行下的无界增长）。
-    private static let maximumTrackedWindows = 64
+    mutating func forget(id: CGWindowID) { records[id] = nil }
 
-    /// 首次排布某窗口时记录其原始 frame。已存在则保持不变。
-    func recordFirstIfNeeded(id: CGWindowID, frame: CGRect) {
-        guard records[id] == nil else { return }
-        if records.count >= Self.maximumTrackedWindows {
-            records.removeAll()
+    func destination(for action: WindowLayoutAction, id: CGWindowID) -> CGRect? {
+        switch action {
+        case .undo: return records[id]?.previous.last
+        case .initialFrame: return records[id]?.initial
+        default: return nil
         }
-        records[id] = Record(initialFrame: frame, actions: [.initialFrame], lastAppliedFrame: nil)
     }
 
-    /// 上一次写入的目标 frame（nil = 尚未由本模块排布过）。
-    func lastAppliedFrame(id: CGWindowID) -> CGRect? {
-        records[id]?.lastAppliedFrame
-    }
-
-    /// 记录本次写入的目标 frame。
-    func setLastAppliedFrame(id: CGWindowID, frame: CGRect) {
-        records[id]?.lastAppliedFrame = frame
-    }
-
-    /// 记录一次已应用的布局动作（头插）。`undo` / `initialFrame` 自身不入栈。
-    func record(id: CGWindowID, action: WindowLayoutAction) {
-        guard !action.usesLayoutRecords else { return }
-        records[id]?.actions.insert(action, at: 0)
-    }
-
-    /// 是否还能继续撤销。
-    func canUndo(id: CGWindowID) -> Bool {
-        (records[id]?.actions.count ?? 0) >= 2
-    }
-
-    /// 撤销一步：移除栈顶动作，返回应当重新应用的动作（可能是 `.initialFrame`）。
-    func undoAction(id: CGWindowID) -> WindowLayoutAction? {
-        guard var record = records[id], record.actions.count >= 2 else { return nil }
-        record.actions.removeFirst()
+    mutating func commit(id: CGWindowID, action: WindowLayoutAction, before: CGRect, after: CGRect) {
+        if records[id] == nil && records.count >= 64 { records.removeAll() }
+        let fresh = Record(initial: before, last: before)
+        var record = records[id] ?? fresh
+        switch action {
+        case .undo:
+            _ = record.previous.popLast()
+        case .initialFrame:
+            record.previous.removeAll()
+        default:
+            if !approximatelyEqual(before, record.last, tolerance: 2) { record = fresh }
+            if !approximatelyEqual(before, after, tolerance: 1) {
+                record.previous.append(before)
+                if record.previous.count > 64 { record.previous.removeFirst() }
+            }
+        }
+        record.last = after
         records[id] = record
-        return record.actions.first
-    }
-
-    /// 窗口首次被排布前的原始 frame。
-    func initialFrame(id: CGWindowID) -> CGRect? {
-        records[id]?.initialFrame
-    }
-
-    /// 清除记录（用户手动移动/缩放窗口后调用，避免撤销到陈旧状态）。
-    func forget(id: CGWindowID) {
-        records.removeValue(forKey: id)
     }
 }
 

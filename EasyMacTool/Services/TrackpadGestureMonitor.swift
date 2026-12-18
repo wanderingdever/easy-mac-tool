@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// Public-API trackpad swipe monitor. Uses global gesture events instead of a
 /// private HID tap; suitable as a first implementation, with tuning knobs for
@@ -14,11 +15,23 @@ final class TrackpadGestureMonitor {
     private var localMonitor: Any?
     private var gestureStarted = false
     private var onSwipe: (@MainActor (Direction) -> Void)?
-    private let minSwipeDelta: CGFloat = 5
+    private var origin: CGPoint?
+    private var subscription: AnyCancellable?
+
+    func bind(to settings: AppSettings, onSwipe: @escaping @MainActor (Direction) -> Void) {
+        subscription = settings.$windowSwitcherEnabled
+            .combineLatest(settings.$trackpadSwipeEnabled)
+            .map { $0 && $1 }
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                if enabled { self?.start(onSwipe: onSwipe) }
+                else { self?.stop() }
+            }
+    }
 
     var isRunning: Bool { monitor != nil || localMonitor != nil }
 
-    func start(onSwipe: @escaping @MainActor (Direction) -> Void) {
+    private func start(onSwipe: @escaping @MainActor (Direction) -> Void) {
         stop()
         self.onSwipe = onSwipe
         // P2: global monitor 只在其他 app 前台时收到事件——本 app 自己的
@@ -54,34 +67,41 @@ final class TrackpadGestureMonitor {
         localMonitor = nil
         onSwipe = nil
         gestureStarted = false
+        origin = nil
     }
 
     private func handle(_ event: NSEvent) {
         if event.type == .beginGesture {
             gestureStarted = true
-            return
-        }
-        if event.type == .endGesture {
+            origin = nil
+        } else if event.type == .endGesture {
             gestureStarted = false
+            origin = nil
             return
         }
-        guard gestureStarted, event.type == .gesture else { return }
-
-        let touches = event.allTouches()
-        let down = touches.filter {
+        guard gestureStarted else { return }
+        let touches = event.allTouches().filter {
             $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
         }
-        guard down.count >= 3 else { return }
-
-        // P2 实机验证项：.gesture 事件的 scrollingDeltaX/Y 在部分系统版本上
-        // 恒为 0（手势增量走 touches 位置差而非滚动轴）。若实机验证确认
-        // 三指滑动无法触发切换器，应改为累加 touches 位置差判定方向；
-        // 未验证前不盲改（错误的方向推导比不触发更糟）。
-        let dx = event.scrollingDeltaX
-        let dy = event.scrollingDeltaY
-        if abs(dx) >= minSwipeDelta, abs(dx) > abs(dy) {
-            onSwipe?(dx < 0 ? .left : .right)
-            gestureStarted = false
+        // Gesture events are not scroll-wheel events. Measure displacement in
+        // normalized touch coordinates, independent of device DPI.
+        guard touches.count == 3 else {
+            origin = nil
+            if touches.count > 3 { gestureStarted = false }
+            return
         }
+        let center = touches.reduce(CGPoint.zero) { sum, touch in
+            CGPoint(x: sum.x + touch.normalizedPosition.x / 3, y: sum.y + touch.normalizedPosition.y / 3)
+        }
+        guard let origin else { self.origin = center; return }
+        guard let direction = Self.direction(from: origin, to: center) else { return }
+        gestureStarted = false
+        onSwipe?(direction)
+    }
+
+    static func direction(from start: CGPoint, to end: CGPoint) -> Direction? {
+        let dx = end.x - start.x
+        guard abs(dx) >= 0.05, abs(dx) > abs(end.y - start.y) else { return nil }
+        return dx < 0 ? .left : .right
     }
 }

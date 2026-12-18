@@ -11,6 +11,11 @@ struct WindowLayoutSettingsView: View {
         // 动作列表扩展为全部可绑定动作后内容变长，需与截图/录屏设置页一致地滚动。
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
+                if !settings.windowLayoutEnabled {
+                    Label("窗口布局已关闭。开启右上角总开关后，布局快捷键、键盘径向菜单和拖拽吸附才会生效。", systemImage: "pause.circle")
+                        .foregroundStyle(DesignTokens.Aurora.tint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 LayoutGuide()
                 radialSection
                 draggingSection
@@ -76,6 +81,7 @@ struct WindowLayoutSettingsView: View {
     private var shortcutsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(title: "布局快捷键", systemImage: "keyboard")
+            if !settings.windowLayoutEnabled { caption("录入的快捷键会保存，开启窗口布局后生效。") }
             // 按动作类别分组渲染（半屏 / 三分屏 / 四分屏与四角 / 通用）。
             ForEach(WindowLayoutAction.Category.allCases) { category in
                 let actions = Self.shortcutActions(in: category)

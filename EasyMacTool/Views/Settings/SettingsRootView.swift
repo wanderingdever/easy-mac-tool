@@ -25,18 +25,8 @@ struct SettingsRootView: View {
         switch selection {
         case .windowSwitcher: return $settings.windowSwitcherEnabled
         case .windowLayout: return $settings.windowLayoutEnabled
-        case .clipboard:
-            return Binding(get: { settings.clipboardCapturingEnabled }, set: { value in
-                guard settings.clipboardCapturingEnabled != value else { return }
-                settings.clipboardCapturingEnabled = value
-                ClipboardManager.shared.setCapturing(value)
-            })
-        case .systemMonitor:
-            return Binding(get: { settings.systemMonitorEnabled }, set: { value in
-                guard settings.systemMonitorEnabled != value else { return }
-                settings.systemMonitorEnabled = value
-                SystemMonitor.shared.setEnabled(value, interval: settings.monitorInterval)
-            })
+        case .clipboard: return $settings.clipboardCapturingEnabled
+        case .systemMonitor: return $settings.systemMonitorEnabled
         default: return nil
         }
     }
@@ -77,9 +67,7 @@ struct SettingsRootView: View {
         .background(DesignTokens.Aurora.pageBackground)
         .frame(minWidth: 760, minHeight: 520)
         .ignoresSafeArea(.container, edges: .top)
-        .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in
-            activateAndBringToFront()
-        }
+        .background(SceneWindowReader { SettingsWindowSession.shared.attach($0) })
         // 权限缺失时跳转到「权限设置」section，让用户立即看到各项权限状态。
         .onReceive(NotificationCenter.default.publisher(for: .focusPermissionSection)) { _ in
             selection = .permissions
@@ -148,19 +136,106 @@ struct SettingsRootView: View {
         }
     }
 
-    /// Activates the app and brings the settings window to the front.
-    private func activateAndBringToFront() {
-        DispatchQueue.main.async {
-            // 先激活 app，再显示窗口：确保首帧以正确外观渲染，避免
-            // 偶发的「整页按钮全灰」渲染闪烁（此前先 orderFront 后 activate，
-            NSApp.activate()
-            // OverlayPanel.canBecomeMain=false、ClipboardPanel 同理、
-            // MenuBarExtra 窗口也不能成为 main，因此设置窗口是唯一
-            // canBecomeMain=true 的窗口，无需依赖标题字符串。
-            for window in NSApp.windows where window.canBecomeMain {
-                window.makeKeyAndOrderFront(nil)
-            }
+}
+
+/// Resolve the hosting window without replacing SwiftUI's window delegate.
+struct SceneWindowReader: NSViewRepresentable {
+    let attach: (NSWindow) -> Void
+
+    final class Reader: NSView {
+        var attach: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { attach?(window) }
         }
+    }
+
+    func makeNSView(context: Context) -> Reader {
+        let reader = Reader()
+        reader.attach = attach
+        return reader
+    }
+    func updateNSView(_ view: Reader, context: Context) {}
+}
+
+@MainActor
+final class SettingsWindowSession: NSObject {
+    static let shared = SettingsWindowSession()
+    weak var menuWindow: NSWindow?
+    private weak var window: NSWindow?
+    private var focusedID: CGWindowID?
+
+    func open(using openWindow: OpenWindowAction) {
+        dismissMenu()
+        // Promote before ordering the scene so macOS installs our menu.
+        if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "settings")
+        DispatchQueue.main.async { [weak self] in
+            guard NSApp.activationPolicy() == .regular, let window = self?.window else { return }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.attachedSheet?.makeKey()
+            self?.recordFocus()
+        }
+    }
+
+    private func dismissMenu() {
+        guard let menuWindow, menuWindow.isVisible else { return }
+        // Directly ordering out MenuBarExtra leaves SwiftUI's toggle open.
+        // Press only our main item through local AppKit (no global AX events).
+        let bar = NSApp.accessibilityExtrasMenuBar() as? NSAccessibilityProtocol
+        let items = bar?.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityProtocol } ?? []
+        let icon = items.first { $0.accessibilityTitle() == BlackEMenuBarIcon.menuTitle }
+        let target = icon ?? (items.count == 1 ? items.first : nil)
+        _ = target?.accessibilityPerformPress()
+        if menuWindow.isVisible { menuWindow.close() }
+    }
+
+    func attach(_ window: NSWindow) {
+        guard self.window !== window else { return }
+        if let focusedID { AppUsageTracker.shared.forgetSettingsWindow(focusedID) }
+        focusedID = nil
+        let center = NotificationCenter.default
+        center.removeObserver(self)
+        self.window = window
+        center.addObserver(self, selector: #selector(becameKey),
+                           name: NSWindow.didBecomeKeyNotification, object: window)
+        center.addObserver(self, selector: #selector(closing),
+                           name: NSWindow.willCloseNotification, object: window)
+        if window.isKeyWindow { scheduleFocus(window) }
+    }
+
+    @objc private func becameKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        scheduleFocus(window)
+    }
+
+    private func scheduleFocus(_ window: NSWindow) {
+        // Skip the transient scene that AppDelegate closes on launch.
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, self.window === window, window.isKeyWindow else { return }
+            if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) }
+            self.recordFocus()
+        }
+    }
+
+    func recordFocus() {
+        guard let window, window.isKeyWindow, window.windowNumber > 0,
+              !window.isMiniaturized, NSApp.isActive else { return }
+        let id = CGWindowID(window.windowNumber)
+        focusedID = id
+        AppUsageTracker.shared.recordSettingsFocus(id)
+    }
+
+    @objc private func closing(_ notification: Notification) {
+        if let focusedID { AppUsageTracker.shared.forgetSettingsWindow(focusedID) }
+        focusedID = nil
+        // Hiding and minimizing keep the Dock icon. Only closing removes it.
+        if NSApp.activationPolicy() == .regular { NSApp.setActivationPolicy(.accessory) }
     }
 }
 

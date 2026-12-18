@@ -10,8 +10,7 @@ import os
 /// - 目标窗口过滤：拒绝 sheet、最小化窗口与系统进程，聚焦窗口不合格时回退到
 ///   该 App 面积最大的标准窗口。
 /// - macOS 全屏态先退出，再写入目标 frame（否则 AX 写入静默失败）。
-/// - 写入后回读校验：位置被 WindowServer 钳制时重试一次；尺寸不一致（最小尺寸 /
-///   固定宽高比）时按「贴合的边」重新定位。
+/// - 写入后回读校验：等待异步写入稳定后最多重试一次。
 /// - 不可调整尺寸的窗口改为居中，不写 size。
 @MainActor
 final class WindowLayoutManager {
@@ -19,6 +18,13 @@ final class WindowLayoutManager {
     private static let logger = Logger(subsystem: "com.easymactool", category: "WindowLayoutManager")
 
     private init() {}
+    private var records = WindowLayoutRecords()
+    private var revisions: [CGWindowID: UUID] = [:]
+
+    func forget(id: CGWindowID) {
+        revisions[id] = nil
+        records.forget(id: id)
+    }
 
     /// 不参与窗口布局的系统进程 bundleID（对应 Loop `Window.invalidBundleIDs` 的简化）。
     private static let excludedBundleIDs: Set<String> = [
@@ -68,59 +74,45 @@ final class WindowLayoutManager {
         guard AccessibilityChecker.isTrusted else { return false }
         let bounds = screen.visibleFrame
         let windowID = AXWindowBridge.windowID(of: window)
-        let beforeFrame = currentFrame(of: window)
+        let revision = UUID()
+        if let windowID { revisions[windowID] = revision }
+        defer {
+            if let windowID, revisions[windowID] == revision { revisions[windowID] = nil }
+        }
+        func current() -> Bool {
+            !Task.isCancelled && (windowID.map { revisions[$0] == revision } ?? true)
+        }
 
-        // 全屏态必须先退出，否则后续 AX 写入无效。
+        let saved = windowID.flatMap { records.destination(for: action, id: $0) }
+        guard !action.usesLayoutRecords || saved != nil else { return false }
         await exitFullScreenIfNeeded(window)
+        guard current(), !isFullScreen(window), let before = currentFrame(of: window) else { return false }
+        let target = saved ?? Self.targetFrame(for: action, visibleFrame: bounds, windowSize: before.size)
+        let resizable = isSizeSettable(window)
+        let requested = resizable ? target : WindowLayoutGeometry.centered(size: before.size, in: target)
+        guard write(requested, before: before, resize: resizable, to: window) else { return false }
 
-        let target: CGRect
-        switch action {
-        case .undo:
-            guard let windowID,
-                  let previous = await WindowLayoutRecords.shared.undoAction(id: windowID) else {
-                return false
+        // AX writes may settle later. Never use a stale initial size to move
+        // the window again, or let a delayed retry override a newer layout.
+        var actual = currentFrame(of: window)
+        if actual.map({ !approximatelyEqual($0, requested, tolerance: 2) }) ?? true {
+            try? await Task.sleep(for: .milliseconds(75))
+            guard current(), let settled = currentFrame(of: window) else { return false }
+            actual = settled
+            if resizable && !approximatelyEqual(settled, requested, tolerance: 2) {
+                guard write(requested, before: settled, resize: true, to: window) else { return false }
+                try? await Task.sleep(for: .milliseconds(65))
+                guard current() else { return false }
+                actual = currentFrame(of: window)
             }
-            if previous == .initialFrame {
-                guard let initial = await WindowLayoutRecords.shared.initialFrame(id: windowID) else {
-                    return false
-                }
-                target = initial
-            } else {
-                target = Self.targetFrame(for: previous, visibleFrame: bounds,
-                                          windowSize: beforeFrame?.size)
-            }
-        case .initialFrame:
-            guard let windowID,
-                  let initial = await WindowLayoutRecords.shared.initialFrame(id: windowID) else {
-                return false
-            }
-            target = initial
-        default:
-            target = Self.targetFrame(for: action, visibleFrame: bounds,
-                                      windowSize: beforeFrame?.size)
         }
-
-        // 记录：撤销 / 恢复初始本身不入栈。
-        if let windowID, !action.usesLayoutRecords {
-            let records = WindowLayoutRecords.shared
-            if let beforeFrame {
-                await records.recordFirstIfNeeded(id: windowID, frame: beforeFrame)
-                // 用户手动移动/缩放后，历史记录已脱离当前状态，先失效再重建。
-                if let last = await records.lastAppliedFrame(id: windowID),
-                   !approximatelyEqual(beforeFrame, last, tolerance: 2) {
-                    await records.forget(id: windowID)
-                    await records.recordFirstIfNeeded(id: windowID, frame: beforeFrame)
-                }
-            }
-            await records.record(id: windowID, action: action)
+        guard let actual else { return false }
+        if approximatelyEqual(actual, before, tolerance: 1),
+           !approximatelyEqual(actual, requested, tolerance: 2) { return false }
+        if let windowID {
+            records.commit(id: windowID, action: action, before: before, after: actual)
         }
-
-        let success = write(target, to: window)
-
-        if let windowID, !action.usesLayoutRecords, success {
-            await WindowLayoutRecords.shared.setLastAppliedFrame(id: windowID, frame: target)
-        }
-        return success
+        return true
     }
 
     // MARK: - Target frame
@@ -218,45 +210,20 @@ final class WindowLayoutManager {
 
     // MARK: - Writing
 
-    /// 写入目标 frame。
-    ///
-    /// 注意：AX 的 position/size 写入在多数 App 中是**异步落地**的——`setFrame`
-    /// 返回后立即回读会拿到旧值。若据此做「重试 / 按旧尺寸做锚点修正」，会用错误
-    /// 的尺寸把窗口二次平移，导致右/下系列布局错位（回归根因）。因此这里
-    /// **不做任何回读驱动的二次写入**，只把目标 frame 交给 WindowServer / App。
-    @discardableResult
-    private func write(_ target: CGRect, to window: AXUIElement) -> Bool {
-        // 不可调整尺寸的窗口：AXSize 不可设置，写入会被忽略；改为把当前尺寸居中。
-        if !isSizeSettable(window), let currentSize = currentFrame(of: window)?.size {
-            let centered = WindowLayoutGeometry.centered(size: currentSize, in: target)
-            return setPosition(centered.origin, on: window)
+    // Shrink first so moving down cannot push the old full-height
+    // window into the Dock. Grow after positioning on the target screen.
+    private func write(_ frame: CGRect, before: CGRect, resize: Bool, to window: AXUIElement) -> Bool {
+        var origin = screenToAX(frame).origin
+        guard let point = AXValueCreate(.cgPoint, &origin) else { return false }
+        func setSize(_ size: CGSize) -> Bool {
+            var size = size
+            guard let value = AXValueCreate(.cgSize, &size) else { return false }
+            return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success
         }
-        return setFrame(target, on: window)
-    }
-
-    /// AX 坐标以主屏左上角为原点、y 向下；NSScreen 以左下为原点、y 向上。
-    /// 统一用主显示器（`NSScreen.screens.first`，Apple 保证为全局原点所在屏，
-    /// 即 AX 坐标系的真实原点）而非 `NSScreen.main`——菜单栏 app 中
-    /// `NSScreen.main` 是「key window 所在屏」，可能解析到副屏导致基准错误。
-    @discardableResult
-    private func setFrame(_ frame: CGRect, on window: AXUIElement) -> Bool {
-        let ax = screenToAX(frame)
-        var point = ax.origin
-        var size = ax.size
-        let positionValue = AXValueCreate(.cgPoint, &point)
-        let sizeValue = AXValueCreate(.cgSize, &size)
-        guard let positionValue, let sizeValue else { return false }
-        let okPos = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
-        let okSize = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
-        return okPos == .success && okSize == .success
-    }
-
-    @discardableResult
-    private func setPosition(_ origin: CGPoint, on window: AXUIElement) -> Bool {
-        let main = NSScreen.screens.first?.frame ?? .zero
-        var point = CGPoint(x: origin.x - main.minX, y: main.maxY - origin.y)
-        guard let value = AXValueCreate(.cgPoint, &point) else { return false }
-        return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) == .success
+        let smaller = CGSize(width: min(frame.width, before.width), height: min(frame.height, before.height))
+        if resize && smaller != before.size && !setSize(smaller) { return false }
+        guard AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, point) == .success else { return false }
+        return !resize || frame.size == smaller || setSize(frame.size)
     }
 
     private func isSizeSettable(_ window: AXUIElement) -> Bool {
@@ -351,7 +318,7 @@ private extension CGRect {
     }
 }
 
-private func approximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat) -> Bool {
+func approximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat) -> Bool {
     abs(lhs.minX - rhs.minX) <= tolerance
         && abs(lhs.minY - rhs.minY) <= tolerance
         && abs(lhs.width - rhs.width) <= tolerance

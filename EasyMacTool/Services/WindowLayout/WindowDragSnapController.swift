@@ -104,7 +104,7 @@ final class WindowDragSnapController {
                 if abs(current.x - candidate.start.x) > 2 || abs(current.y - candidate.start.y) > 2 {
                     self.moved = true
                     if let id = candidate.windowID {
-                        Task { await WindowLayoutRecords.shared.forget(id: id) }
+                        WindowLayoutManager.shared.forget(id: id)
                     }
                     self.updatePreview(at: self.latest ?? point)
                 } else if let next = self.latest {

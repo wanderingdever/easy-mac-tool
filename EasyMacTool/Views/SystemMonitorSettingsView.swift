@@ -10,7 +10,7 @@ struct SystemMonitorSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
                 if settings.systemMonitorEnabled {
-                    MonitorPreview(metrics: orderedMetrics.filter { settings.menuBarMetrics[$0.settingsKey] == true },
+                    MonitorPreview(visibility: MonitorVisibility(settings), metrics: orderedMetrics.filter { settings.menuBarMetrics[$0.settingsKey] == true },
                                    unit: TemperatureUnit(rawValue: settings.temperatureUnit) ?? .celsius)
                     samplingSection
                     menuBarMetricsSection
@@ -39,7 +39,7 @@ struct SystemMonitorSettingsView: View {
                         .scaledSystemFont(DesignTokens.SettingsTypography.formLabel)
                         .foregroundStyle(.primary)
                         .frame(width: DesignTokens.Settings.formLabelWidth, alignment: .leading)
-                    Picker("刷新间隔", selection: intervalBinding) {
+                    Picker("刷新间隔", selection: $settings.monitorInterval) {
                         Text("1 秒").tag(1)
                         Text("2 秒").tag(2)
                         Text("5 秒").tag(5)
@@ -66,18 +66,6 @@ struct SystemMonitorSettingsView: View {
                 }
             }
         }
-    }
-
-    private var intervalBinding: Binding<Int> {
-        Binding(
-            get: { settings.monitorInterval },
-            set: { newValue in
-                if settings.monitorInterval != newValue {
-                    settings.monitorInterval = newValue
-                    SystemMonitor.shared.setInterval(seconds: newValue)
-                }
-            }
-        )
     }
 
     // MARK: - Menu bar metrics
@@ -163,7 +151,7 @@ struct SystemMonitorSettingsView: View {
 
     private var showSectionsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(title: "监控内容", systemImage: "chart.bar")
+            SettingsSectionHeader(title: "弹窗监控内容", systemImage: "chart.bar")
             SettingsCard {
                 SettingsToggleRow(
                     title: "CPU 使用率与温度",
@@ -177,7 +165,7 @@ struct SystemMonitorSettingsView: View {
                 SettingsRowDivider()
                 SettingsToggleRow(
                     title: "内存",
-                    description: "显示内存占用与压力状态。",
+                    description: "显示内存用量与使用率，活动应用列表始终保留。",
                     isOn: $settings.monitorShowMemory)
                 SettingsRowDivider()
                 SettingsToggleRow(
@@ -187,13 +175,16 @@ struct SystemMonitorSettingsView: View {
                 SettingsRowDivider()
                 SettingsToggleRow(
                     title: "磁盘",
-                    description: "显示磁盘 IO 与占用。",
+                    description: "显示主磁盘空间占用率。",
                     isOn: $settings.monitorShowDisk)
                 SettingsRowDivider()
                 SettingsToggleRow(
                     title: "功耗",
                     description: "显示整机功耗。",
                     isOn: $settings.monitorShowPower)
+                SettingsRowDivider()
+                SettingsToggleRow(title: "风扇转速", description: "显示风扇每分钟转数。",
+                                  isOn: $settings.monitorShowFan)
             }
         }
     }
@@ -210,6 +201,7 @@ private struct MenuBarMetricDrag: Codable, Transferable {
 
 private struct MonitorPreview: View {
     @ObservedObject private var monitor = SystemMonitor.shared
+    let visibility: MonitorVisibility
     let metrics: [MenuBarMetric]
     let unit: TemperatureUnit
 
@@ -225,7 +217,13 @@ private struct MonitorPreview: View {
                 }.frame(height: 26)
             }
             SettingsRowDivider()
-            MonitorSummary(snapshot: monitor.snapshot).frame(maxWidth: 350)
+            if visibility.enabled.isEmpty {
+                Text("已隐藏全部监控指标，弹窗仅显示活动应用内存。").foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 10) {
+                    SystemMonitorReadings(snapshot: monitor.snapshot, unit: unit, visibility: visibility)
+                }.frame(maxWidth: 350)
+            }
         }
     }
 

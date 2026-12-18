@@ -59,7 +59,9 @@ struct WindowSwitcherSettingsView: View {
                 )
                 SettingsToggleRow(
                     title: "触控板滑动切换",
-                    description: "三指左右滑动呼出切换器；已打开时继续滑动切换选中项。",
+                    description: settings.windowSwitcherEnabled
+                        ? "三指左右滑动呼出切换器，已打开时滑动切换选中项。"
+                        : "窗口切换已关闭，开启右上角总开关后手势才会生效。",
                     isOn: $settings.trackpadSwipeEnabled
                 )
                 Picker("展示模式", selection: $settings.switcherStyle) {

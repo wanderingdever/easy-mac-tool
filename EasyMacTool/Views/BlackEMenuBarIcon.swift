@@ -6,6 +6,7 @@ import SwiftUI
 /// 镂空闪电透过 alpha 通道呈现，与应用内 Aurora 品牌图标形态一致。
 struct BlackEMenuBarIcon: View {
     @Environment(\.openWindow) private var openWindow
+    static let menuTitle = "EasyMacTool"
     private static let iconImage: NSImage = BlackEIconRenderer.render()
 
     var body: some View {
@@ -13,7 +14,7 @@ struct BlackEMenuBarIcon: View {
             // label 始终挂载——监听 .openSettings 通知，即使菜单 popover
             // 未打开也能响应（AccessibilityChecker 在启动后 0.5s 发通知）。
             .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in
-                openWindow(id: "settings")
+                SettingsWindowSession.shared.open(using: openWindow)
             }
     }
 }
@@ -57,6 +58,7 @@ enum BlackEIconRenderer {
 
         image.unlockFocus()
         // isTemplate=true：菜单栏自动用单色渲染，深色模式白色、浅色模式黑色。
+        image.accessibilityDescription = BlackEMenuBarIcon.menuTitle
         image.isTemplate = true
         return image
     }

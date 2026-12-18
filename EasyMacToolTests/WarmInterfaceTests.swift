@@ -6,6 +6,32 @@ import Testing
 @Suite("暖白橙界面")
 @MainActor
 struct WarmInterfaceTests {
+    @Test func settingsFocusParticipatesInWindowHistory() {
+        let history = AppUsageTracker(observingWorkspace: false)
+        history.recordSwitch(to: 71, pid: 0, from: nil)
+        history.recordSettingsFocus(72)
+        history.recordSettingsFocus(72)
+        #expect(history.focusedWindowID == 72)
+        #expect(history.rank(ofWindow: 71) == 1)
+        #expect(history.rank(of: getpid()) == 0)
+        history.recordSwitch(to: 71, pid: 0, from: 72)
+        #expect(history.rank(ofWindow: 72) == 1)
+        history.recordSettingsFocus(72)
+        history.forgetSettingsWindow(72)
+        #expect(history.focusedWindowID == 71)
+        #expect(history.rank(ofWindow: 72) == Int.max)
+        #expect(history.rank(of: getpid()) == Int.max)
+    }
+
+    @Test func settingsCleanupIgnoresForeignAndInvalidWindows() {
+        let history = AppUsageTracker(observingWorkspace: false)
+        history.recordSwitch(to: 42, pid: 0, from: nil)
+        history.recordSettingsFocus(0)
+        history.forgetSettingsWindow(42)
+        #expect(history.focusedWindowID == 42)
+        #expect(history.rank(of: getpid()) == Int.max)
+    }
+
     @Test func compactHardwareReadingsPreserveUnits() {
         var sample = SystemSnapshot()
         var grid: MonitorHardwareGrid { MonitorHardwareGrid(snapshot: sample, unit: .fahrenheit) }
@@ -141,5 +167,70 @@ struct WarmInterfaceTests {
         hud.setPaused(true)
         hud.setPaused(false)
         hud.dismiss()
+    }
+}
+
+@MainActor
+@Suite("设置生效回归")
+struct ActiveSettingTests {
+    @Test func monitorFieldsPersistAndCompact() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let m = AppSettings(defaults: ModuleStore(root: root))
+        let fields: [(MonitorVisibility.Field, ReferenceWritableKeyPath<AppSettings, Bool>)] = [
+            (.cpu, \.monitorShowCPU), (.memory, \.monitorShowMemory), (.gpu, \.monitorShowGPU),
+            (.disk, \.monitorShowDisk), (.power, \.monitorShowPower), (.fan, \.monitorShowFan),
+            (.network, \.monitorShowNetwork)
+        ]
+        #expect(MonitorVisibility(m).hardware == [.cpu, .memory, .gpu, .disk, .power, .fan])
+        for (_, key) in fields { m[keyPath: key] = false }
+        #expect(MonitorVisibility(m).enabled.isEmpty)
+        for (field, key) in fields {
+            m[keyPath: key] = true
+            m.flushForTermination()
+            let visibility = MonitorVisibility(AppSettings(defaults: ModuleStore(root: root)))
+            #expect(visibility.enabled == [field])
+            #expect(visibility.hasTrends == [.cpu, .memory, .network].contains(field))
+            #expect(visibility.hardware.count == (field == .network ? 0 : 1))
+            m[keyPath: key] = false
+        }
+    }
+
+    @Test func touchDirectionRejectsDriftAndVerticalMotion() {
+        let origin = CGPoint(x: 0.5, y: 0.5)
+        #expect(TrackpadGestureMonitor.direction(from: origin, to: CGPoint(x: 0.49, y: 0.5)) == nil)
+        #expect(TrackpadGestureMonitor.direction(from: origin, to: CGPoint(x: 0.58, y: 0.7)) == nil)
+        #expect(TrackpadGestureMonitor.direction(from: origin, to: CGPoint(x: 0.42, y: 0.5)) == .left)
+        #expect(TrackpadGestureMonitor.direction(from: origin, to: CGPoint(x: 0.58, y: 0.5)) == .right)
+    }
+
+    @Test func compressedOutputKeepsPixelsAndCannotOverwriteLaterCopies() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let image = NSImage(size: NSSize(width: 120, height: 80))
+        image.lockFocus()
+        NSColor.orange.setFill()
+        NSRect(origin: .zero, size: image.size).fill()
+        image.unlockFocus()
+        let source = try #require(image.cgImagePreservingBacking())
+        ClipboardManager.copyToClipboard(image: image, pasteboard: board, quality: .compressed)
+        for _ in 0..<100 where board.data(forType: .png) == nil {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let png = try #require(board.data(forType: .png))
+        let tiff = try #require(ClipboardManager.historyTIFF(fromPNG: png))
+        let size = try #require(ClipboardItem.readPixelSize(from: tiff))
+        #expect(size.width == source.width && size.height == source.height)
+        ClipboardManager.copyToClipboard(image: image, pasteboard: board, quality: .compressed)
+        board.clearContents()
+        board.setString("later", forType: .string)
+        // File and clipboard jobs share the encoder's serial queue.
+        let file: EncodedImageOutput = try await withCheckedThrowingContinuation { continuation in
+            ImageOutputEncoder.encodeAsync(image: image, quality: .compressed) {
+                continuation.resume(with: $0)
+            }
+        }
+        #expect(file.data == png)
+        #expect(board.string(forType: .string) == "later")
     }
 }

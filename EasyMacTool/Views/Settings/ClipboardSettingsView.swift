@@ -273,7 +273,7 @@ struct ClipboardSettingsView: View {
                         Text("保留时长")
                             .scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
                             .foregroundStyle(.primary)
-                        Text("超过所选时长的记录会自动删除，与「最大保留」条数上限叠加生效。")
+                        Text("超过所选时长的未分组记录会自动删除。缩短时长会立即清理超期记录。")
                             .scaledSystemFont(11, relativeTo: .caption)
                             .foregroundStyle(DesignTokens.Aurora.muted)
                     }
@@ -290,13 +290,7 @@ struct ClipboardSettingsView: View {
                 SettingsToggleRow(
                     title: "跨会话保留历史",
                     description: "关闭后历史仅保留在本次运行中，并立即删除磁盘上的剪切板数据。",
-                    isOn: Binding(
-                        get: { settings.clipboardPersistentHistoryEnabled },
-                        set: { newValue in
-                            settings.clipboardPersistentHistoryEnabled = newValue
-                            ClipboardManager.shared.setPersistentHistoryEnabled(newValue)
-                        }
-                    )
+                    isOn: $settings.clipboardPersistentHistoryEnabled
                 )
                 SettingsRowDivider()
                 VStack(alignment: .leading, spacing: 4) {
