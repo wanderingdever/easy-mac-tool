@@ -8,6 +8,7 @@ nonisolated struct RecognizedTextToken: Equatable {
     let text: String
     /// Vision-normalized rectangle with bottom-left origin.
     let boundingBox: CGRect
+    var separatorBefore = ""
 }
 
 nonisolated struct RecognizedTextLine: Equatable {
@@ -23,69 +24,74 @@ nonisolated struct RecognizedTextLine: Equatable {
     }
 }
 
-/// Apple OCR helpers built on `VNRecognizeTextRequest` in accurate mode.
-nonisolated enum OCRService {
-    private static let preferredRecognitionLanguages = [
-        "zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"
-    ]
+/// Keep the native analysis available for selection. A pin owns this result
+/// only for its current image. No screenshots or text are cached on disk.
+struct OCRResult {
+    let analysis: ImageAnalysis?
+    let lines: [RecognizedTextLine]
 
-    /// Recognizes text in `image` and returns it as newline-joined lines,
-    /// ordered top-to-bottom then left-to-right. Returns an empty string when
-    /// nothing is found or the image cannot be decoded.
-    static func recognize(image: NSImage) async -> String {
-        await recognizeLines(image: image)
-            .map(\.text)
-            .joined(separator: "\n")
+    var text: String {
+        (analysis?.transcript ?? lines.map(\.text).joined(separator: "\n"))
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+}
 
-    /// Runs the same system Live Text analyzer used by Preview. The returned
-    /// analysis can be attached to `ImageAnalysisOverlayView` for native text
-    /// selection, menus, and keyboard copy.
-    static func analyzeText(image: NSImage) async -> ImageAnalysis? {
-        guard ImageAnalyzer.isSupported else { return nil }
-
-        let configuration = ImageAnalyzer.Configuration(.text)
-
-        do {
-            let analysis = try await ImageAnalyzer().analyze(
-                image,
-                orientation: .up,
-                configuration: configuration
-            )
-            return analysis.hasResults(for: .text) ? analysis : nil
-        } catch {
-            return nil
-        }
+nonisolated enum OCRService {
+    @MainActor static func recognize(image: NSImage) async -> String {
+        guard let source = image.cgImagePreservingBacking() else { return "" }
+        return await analyze(source).text
     }
 
-    /// Recognizes text in `image` and returns ordered text lines with their
-    /// source rectangles so result panels can draw per-line copy targets.
-    static func recognizeLines(image: NSImage) async -> [RecognizedTextLine] {
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return []
+    /// A successful empty result is final. Photographs without text should
+    /// not start a second, expensive recognition pass.
+    @MainActor static func analyze(_ source: CGImage, engine: PinTextPreferences.Engine = .automatic) async -> OCRResult {
+        let empty = OCRResult(analysis: nil, lines: [])
+        guard !Task.isCancelled else { return empty }
+        if engine != .vision, ImageAnalyzer.isSupported {
+            do {
+                let result = try await ImageAnalyzer().analyze(
+                    source, orientation: .up, configuration: .init(.text)
+                )
+                guard !Task.isCancelled, result.hasResults(for: .text) else { return empty }
+                return OCRResult(analysis: result, lines: [])
+            } catch {
+                guard !Task.isCancelled else { return empty }
+            }
         }
+        guard engine != .liveText else { return empty }
+        return OCRResult(analysis: nil, lines: await recognizeLines(in: source))
+    }
 
-        return await withCheckedContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, _ in
-                let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
-                continuation.resume(returning: Self.assembleLines(observations))
+    /// VNRequest.cancel() can be issued from another thread while perform runs.
+    private final class CancellableRequest: @unchecked Sendable {
+        let request = VNRecognizeTextRequest()
+    }
+
+    @concurrent private static func recognizeLines(in source: CGImage) async -> [RecognizedTextLine] {
+        let work = CancellableRequest()
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return [] }
+            let request = work.request
+            // On the supported macOS builds, Vision revision 3 can stall loading
+            // its multilingual models for tens of seconds. Keep revision 2 for
+            // the compatibility layer where available. Live Text uses its own model.
+            let compatibilityRevision = 2
+            if VNRecognizeTextRequest.supportedRevisions.contains(compatibilityRevision) {
+                request.revision = compatibilityRevision
             }
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
-            request.recognitionLanguages = preferredRecognitionLanguages
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
             request.automaticallyDetectsLanguage = true
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try handler.perform([request])
-                } catch {
-                    // perform() failing means the completion handler never
-                    // ran — resume here so the continuation isn't leaked.
-                    continuation.resume(returning: [])
-                }
+            do {
+                try VNImageRequestHandler(cgImage: source, options: [:]).perform([request])
+                guard !Task.isCancelled else { return [] }
+                return assembleLines(request.results ?? [])
+            } catch {
+                return []
             }
+        } onCancel: {
+            work.request.cancel()
         }
     }
 
@@ -124,6 +130,7 @@ nonisolated enum OCRService {
     ) -> [RecognizedTextToken] {
         var tokens: [RecognizedTextToken] = []
         var index = contentRange.lowerBound
+        var previousEnd = index
 
         while index < contentRange.upperBound {
             if rawText[index].isWhitespace {
@@ -146,7 +153,10 @@ nonisolated enum OCRService {
             guard let observation = try? candidate.boundingBox(for: range) else { continue }
             let text = String(rawText[range]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            tokens.append(RecognizedTextToken(text: text, boundingBox: observation.boundingBox))
+            let separator = String(rawText[previousEnd..<start].filter(\.isWhitespace))
+            tokens.append(RecognizedTextToken(text: text, boundingBox: observation.boundingBox,
+                                              separatorBefore: separator))
+            previousEnd = index
         }
 
         return tokens
@@ -189,6 +199,7 @@ final class OCRLineSelectionOverlayView: NSView {
     }
 
     private let imageSize: NSSize
+    var highlightsRegions = true { didSet { needsDisplay = true } }
     var showsLineBoxes = false {
         didSet {
             if !showsLineBoxes {
@@ -208,6 +219,18 @@ final class OCRLineSelectionOverlayView: NSView {
             needsDisplay = true
         }
     }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !selectedText.isEmpty else { return nil }
+        let menu = NSMenu()
+        let copy = menu.addItem(withTitle: "复制", action: #selector(copySelection), keyEquivalent: "")
+        copy.target = self
+        return menu
+    }
+
+    @objc private func copySelection() {
+        _ = copySelectedTextToClipboard()
+    }
+
     var onSelectText: ((String, [Int], Bool) -> Void)?
 
     private var selectedTokenRefs: Set<TokenRef> = [] {
@@ -218,7 +241,7 @@ final class OCRLineSelectionOverlayView: NSView {
         }
     }
     private var selectedLineIndices: Set<Int> = []
-    private var selectedText = ""
+    private(set) var selectedText = ""
     private var selectionStartPoint: NSPoint?
     private var selectionStartTokenRef: TokenRef?
     private var selectionStartLineIndex: Int?
@@ -239,13 +262,14 @@ final class OCRLineSelectionOverlayView: NSView {
         guard showsLineBoxes else { return }
 
         let imageRect = fittedImageRect()
-        let copyableRects = lines.enumerated().flatMap { index, line in
-            textBlockRects(for: index, line: line, in: imageRect)
+        if highlightsRegions {
+            let copyableRects = lines.enumerated().flatMap { index, line in
+                textBlockRects(for: index, line: line, in: imageRect)
+            }
+            guard !copyableRects.isEmpty else { return }
+            drawDimMask(excluding: copyableRects)
+            drawCopyableTextBackplates(copyableRects)
         }
-        guard !copyableRects.isEmpty else { return }
-
-        drawDimMask(excluding: copyableRects)
-        drawCopyableTextBackplates(copyableRects)
 
         for rect in selectedTextRects(in: imageRect) {
             drawSelectedTextRect(rect)
@@ -255,6 +279,16 @@ final class OCRLineSelectionOverlayView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard showsLineBoxes, !lines.isEmpty else { return }
         let point = convert(event.locationInWindow, from: nil)
+        beginSelection(at: point)
+    }
+
+    func select(from start: CGPoint, to end: CGPoint) {
+        guard showsLineBoxes, !lines.isEmpty else { return }
+        beginSelection(at: start)
+        finishSelection(at: end)
+    }
+
+    private func beginSelection(at point: CGPoint) {
         let imageRect = fittedImageRect()
         selectionStartPoint = point
         selectionStartTokenRef = tokenRef(at: point, in: imageRect)
@@ -269,13 +303,16 @@ final class OCRLineSelectionOverlayView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        finishSelection(at: convert(event.locationInWindow, from: nil))
+    }
+
+    private func finishSelection(at point: CGPoint) {
         defer {
             selectionStartPoint = nil
             selectionStartTokenRef = nil
             selectionStartLineIndex = nil
         }
         guard selectionStartPoint != nil else { return }
-        let point = convert(event.locationInWindow, from: nil)
         updateSelection(to: point, isFinal: true)
     }
 
@@ -292,19 +329,11 @@ final class OCRLineSelectionOverlayView: NSView {
             lines[lineIndex].tokens.indices.map { TokenRef(lineIndex: lineIndex, tokenIndex: $0) }
         }
 
-        if tokenRefs.isEmpty {
-            let lineIndices = Array(lines.indices)
-            guard !lineIndices.isEmpty else { return false }
-            selectedTokenRefs = []
-            selectedLineIndices = Set(lineIndices)
-            selectedText = lineIndices.map { lines[$0].text }.joined(separator: "\n")
-            onSelectText?(selectedText, lineIndices, false)
-        } else {
-            selectedTokenRefs = Set(tokenRefs)
-            selectedLineIndices = Set(tokenRefs.map(\.lineIndex))
-            selectedText = selectedText(for: tokenRefs)
-            onSelectText?(selectedText, Array(selectedLineIndices).sorted(), false)
-        }
+        guard !lines.isEmpty else { return false }
+        selectedTokenRefs = Set(tokenRefs)
+        selectedLineIndices = Set(lines.indices)
+        selectedText = lines.map(\.text).joined(separator: "\n")
+        onSelectText?(selectedText, Array(lines.indices), false)
         needsDisplay = true
         return !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -355,10 +384,18 @@ final class OCRLineSelectionOverlayView: NSView {
         lines.contains { !$0.tokens.isEmpty }
     }
 
-    private func clearSelection() {
+    func hasText(at point: NSPoint) -> Bool {
+        lineIndex(at: point, in: fittedImageRect()) != nil
+    }
+
+    func clearSelection() {
+        selectionStartPoint = nil
+        selectionStartTokenRef = nil
+        selectionStartLineIndex = nil
         selectedTokenRefs.removeAll()
         selectedLineIndices.removeAll()
         selectedText = ""
+        needsDisplay = true
     }
 
     private func selectionIndices(
@@ -517,33 +554,17 @@ final class OCRLineSelectionOverlayView: NSView {
                   let refs = grouped[lineIndex] else {
                 return nil
             }
-            let tokens = refs.sorted { $0.tokenIndex < $1.tokenIndex }.compactMap { ref -> String? in
-                guard lines[lineIndex].tokens.indices.contains(ref.tokenIndex) else { return nil }
-                return lines[lineIndex].tokens[ref.tokenIndex].text
+            let line = lines[lineIndex]
+            if refs.count == line.tokens.count { return line.text }
+            return refs.sorted { $0.tokenIndex < $1.tokenIndex }.reduce(into: "") { text, ref in
+                guard line.tokens.indices.contains(ref.tokenIndex) else { return }
+                let token = line.tokens[ref.tokenIndex]
+                if !text.isEmpty { text += token.separatorBefore }
+                text += token.text
             }
-            return joinTokenTexts(tokens)
         }
         .filter { !$0.isEmpty }
         .joined(separator: "\n")
-    }
-
-    private func joinTokenTexts(_ tokens: [String]) -> String {
-        tokens.reduce(into: "") { result, token in
-            guard !token.isEmpty else { return }
-            if let previous = result.last,
-               let first = token.first,
-               shouldInsertSpace(between: previous, and: first) {
-                result.append(" ")
-            }
-            result.append(token)
-        }
-    }
-
-    private func shouldInsertSpace(between previous: Character, and next: Character) -> Bool {
-        if previous.isCJKLike || next.isCJKLike { return false }
-        if "([{<“‘\"".contains(previous) { return false }
-        if ".,;:!?)]}>，。！？、；：”’\"".contains(next) { return false }
-        return true
     }
 
     private func textBlockRects(
@@ -828,7 +849,7 @@ private final class OCRPreviewView: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect {
-        imageView.bounds
+        CGRect(x: 0, y: 0, width: 1, height: 1)
     }
 
     func contentView(for overlayView: ImageAnalysisOverlayView) -> NSView? {
@@ -972,6 +993,7 @@ final class OCRTranslatePanel: NSPanel {
     private var isLiveTextMenuOpen = false
     private var recognizedLines: [RecognizedTextLine] = []
     private var recognizedText = ""
+    private var recognitionTask: Task<Void, Never>?
     private var ocrReady = false
     private var isPinned = false {
         didSet { pinButton?.setPinned(isPinned) }
@@ -1150,21 +1172,14 @@ final class OCRTranslatePanel: NSPanel {
     // MARK: OCR
 
     private func runOCR() {
-        Task { @MainActor in
-            async let liveTextAnalysis = OCRService.analyzeText(image: self.screenshot)
-            async let recognizedLines = OCRService.recognizeLines(image: self.screenshot)
-            let lines = await recognizedLines
-            if let analysis = await liveTextAnalysis {
-                let transcript = analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !transcript.isEmpty {
-                    self.applyOCRResult(text: transcript, lines: lines, liveTextAnalysis: analysis)
-                } else {
-                    self.applyOCRResult(text: Self.text(from: lines), lines: lines, liveTextAnalysis: nil)
-                }
-            } else {
-                self.applyOCRResult(text: Self.text(from: lines), lines: lines, liveTextAnalysis: nil)
-            }
-
+        guard let source = screenshot.cgImagePreservingBacking() else {
+            finishTextRecognition()
+            return
+        }
+        recognitionTask = Task { @MainActor [weak self] in
+            let result = await OCRService.analyze(source)
+            guard let self, !Task.isCancelled else { return }
+            self.applyOCRResult(text: result.text, lines: result.lines, liveTextAnalysis: result.analysis)
             self.ocrReady = true
             self.finishTextRecognition()
             self.refreshHeight()
@@ -1393,6 +1408,8 @@ final class OCRTranslatePanel: NSPanel {
     }
 
     func dismiss() {
+        recognitionTask?.cancel()
+        recognitionTask = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         if let outsideClickLocalMonitor {
             NSEvent.removeMonitor(outsideClickLocalMonitor)

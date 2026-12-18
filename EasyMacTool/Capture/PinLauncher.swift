@@ -29,8 +29,62 @@ final class PinWindow: NSWindow {
     }
 
     override func resignKey() {
+        (contentView as? PinContentView)?.ocrOverlay.draggingWithSpace = false
         super.resignKey()
         (contentView as? TextPinContentView)?.commitTextEditingIfNeeded()
+    }
+
+    // The native text overlay may be first responder, so resolve these
+    // gestures at the pin window, before the app's global Edit menu.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if (contentView as? PinContentView)?.handleOCRKeyEquivalent(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        guard let pin = contentView as? PinContentView else {
+            super.sendEvent(event)
+            return
+        }
+        let text = pin.ocrOverlay
+        switch event.type {
+        case .keyDown:
+            if event.keyCode == 53 {
+                if !text.clearSelection() { dismiss() }
+                return
+            }
+            if event.keyCode == 49, text.preferences.spaceToDrag,
+               event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+                text.draggingWithSpace = true
+                NSCursor.openHand.set()
+                return
+            }
+            if pin.handleOCRKeyEquivalent(event) { return }
+        case .keyUp:
+            if event.keyCode == 49, text.draggingWithSpace {
+                text.draggingWithSpace = false
+                NSCursor.arrow.set()
+                return
+            }
+        case .leftMouseDown:
+            if text.preferences.spaceToDrag, CGEventSource.keyState(.combinedSessionState, key: 49) {
+                text.draggingWithSpace = true
+            }
+            text.beginPointerSelection(at: text.convert(event.locationInWindow, from: nil))
+        case .scrollWheel:
+            text.cancelPointerSelection()
+            pin.scrollWheel(with: event)
+            return
+        case .magnify:
+            text.cancelPointerSelection()
+            pin.magnify(with: event)
+            return
+        default: break
+        }
+        super.sendEvent(event)
+        if event.type == .leftMouseUp {
+            text.endPointerSelection(at: text.convert(event.locationInWindow, from: nil), clicks: event.clickCount)
+        }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -46,6 +100,7 @@ final class PinWindow: NSWindow {
 
     /// Tears the window down and drops it from the manager so it deallocates.
     func dismiss() {
+        (contentView as? PinContentView)?.ocrOverlay.setImage(nil)
         orderOut(nil)
         contentView = nil
         PinWindowManager.shared.remove(self)
@@ -385,6 +440,12 @@ final class PinWindowManager {
     }
 
     /// 设置项变更后，让已存在的图片贴图跟随新的边框偏好。
+    func applyTextPreferences(_ preferences: PinTextPreferences) {
+        for window in windows {
+            (window.contentView as? PinContentView)?.ocrOverlay.apply(preferences)
+        }
+    }
+
     func applyBorderPreferenceToAll() {
         for case let pin as PinWindow in windows {
             pin.applyBorderPreference()
@@ -1132,7 +1193,7 @@ final class PinContentView: NSView, NSDraggingSource {
             prepareInteractivePreview(from: source, logicalSize: logicalSize)
             prepareImageDrag(from: source, logicalSize: logicalSize)
             zoomScale = 1.0
-            resetOCRSelection()
+            ocrOverlay.setImage(source)
             needsDisplay = true
             needsLayout = true
             updateImageInteractionGeometry()
@@ -1147,7 +1208,7 @@ final class PinContentView: NSView, NSDraggingSource {
     private weak var toolbarParentWindow: NSWindow?
     private nonisolated(unsafe) var pinGeometryObservers: [NSObjectProtocol] = []
     private var toolbarOffset: NSPoint?
-    private let ocrOverlay: OCRLineSelectionOverlayView
+    let ocrOverlay: PinTextOverlay
     private var zoomScale: CGFloat = 1.0 {
         didSet {
             toolbar.zoomScale = zoomScale
@@ -1189,21 +1250,15 @@ final class PinContentView: NSView, NSDraggingSource {
     /// 指针离开图片/操作栏后的回查定时器（穿过 8pt 空隙用）。
     private nonisolated(unsafe) var toolbarHideGraceTimer: Timer?
     private var toolbarIsSuppressedAfterAutoHide = false
-    private var isOCRSelectionEnabled = false {
-        didSet {
-            toolbar.isOCRActive = isOCRSelectionEnabled
-            refreshOCROverlayVisibility()
-        }
-    }
-    private var hasOCRResult = false
-    private var ocrRunID = UUID()
-    private var ocrRecognitionTask: Task<Void, Never>?
-
     override var acceptsFirstResponder: Bool { true }
 
-    override init(frame: NSRect) {
+    override convenience init(frame: NSRect) {
+        self.init(frame: frame, textOverlay: PinTextOverlay(size: frame.size))
+    }
+
+    init(frame: NSRect, textOverlay: PinTextOverlay) {
         baseImageSize = frame.size
-        ocrOverlay = OCRLineSelectionOverlayView(imageSize: frame.size)
+        ocrOverlay = textOverlay
         super.init(frame: frame)
         setupOCROverlay()
         setupToolbar()
@@ -1218,7 +1273,6 @@ final class PinContentView: NSView, NSDraggingSource {
         windowAnimationTimer?.invalidate()
         toolbarAutoHideTimer?.invalidate()
         toolbarHideGraceTimer?.invalidate()
-        ocrRecognitionTask?.cancel()
         dragPreparationTask?.cancel()
         for observer in pinGeometryObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -1226,20 +1280,8 @@ final class PinContentView: NSView, NSDraggingSource {
     }
 
     private func setupOCROverlay() {
-        ocrOverlay.isHidden = true
-        ocrOverlay.showsLineBoxes = false
-        ocrOverlay.onSelectText = { text, lineIndices, isFinal in
-            guard isFinal else { return }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(trimmed, forType: .string)
-            ToastWindow.show(
-                message: lineIndices.count == 1 ? L10n.ocrLineCopied : L10n.ocrCopied,
-                duration: 0.9
-            )
-        }
+        ocrOverlay.onMessage = { ToastWindow.show(message: $0, duration: 0.9) }
+        ocrOverlay.onBusyChange = { [weak self] busy in self?.toolbar.isOCRActive = busy }
         addSubview(ocrOverlay)
     }
 
@@ -1250,7 +1292,7 @@ final class PinContentView: NSView, NSDraggingSource {
             self?.editPinnedImage()
         }
         toolbar.onOCR = { [weak self] in
-            self?.toggleOCRSelection()
+            self?.ocrOverlay.copyAll()
         }
         toolbar.onCopy = { [weak self] in
             self?.copyPinnedImage()
@@ -1650,12 +1692,16 @@ final class PinContentView: NSView, NSDraggingSource {
     }
 
     override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
         guard !usesLowResolutionPreview else { return }
         let point = convert(event.locationInWindow, from: nil)
         guard imageHoverRect().contains(point) else { return }
 
-        if event.clickCount >= 2 {
+        // A native text responder may forward mouseDown up the responder chain.
+        // Never start NSWindow.performDrag while it is tracking a selection.
+        if !ocrOverlay.draggingWithSpace, ocrOverlay.hasText(at: ocrOverlay.convert(point, from: self)) { return }
+        window?.makeFirstResponder(self)
+        _ = ocrOverlay.clearSelection()
+        if event.clickCount >= 2, !ocrOverlay.draggingWithSpace {
             pinWindow?.dismiss()
             return
         }
@@ -1665,6 +1711,10 @@ final class PinContentView: NSView, NSDraggingSource {
 
     private func performPinWindowDrag(with event: NSEvent) {
         pinWindow?.performDrag(with: event)
+        // performDrag runs a nested tracking loop that may consume keyUp.
+        if !CGEventSource.keyState(.combinedSessionState, key: 49) {
+            ocrOverlay.draggingWithSpace = false
+        }
     }
 
     func draggingSession(
@@ -1772,6 +1822,10 @@ final class PinContentView: NSView, NSDraggingSource {
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
+        let point = ocrOverlay.convert(event.locationInWindow, from: nil)
+        if ocrOverlay.draggingWithSpace { NSCursor.openHand.set() }
+        else if ocrOverlay.hasText(at: point) { NSCursor.iBeam.set() }
+        else { NSCursor.arrow.set() }
         updateToolbarVisibility(for: event, animated: true)
     }
 
@@ -1830,85 +1884,19 @@ final class PinContentView: NSView, NSDraggingSource {
         return momentumEnded || event.phase.contains(.cancelled)
     }
 
-    private func toggleOCRSelection() {
-        guard image != nil else { return }
-        if isOCRSelectionEnabled {
-            isOCRSelectionEnabled = false
-            return
-        }
-
-        if hasOCRResult, ocrOverlay.lines.isEmpty {
-            ToastWindow.show(message: L10n.ocrNoText, duration: 0.9)
-            return
-        }
-
-        window?.makeFirstResponder(self)
-        isOCRSelectionEnabled = true
-        startOCRRecognitionIfNeeded()
-    }
-
-    private func startOCRRecognitionIfNeeded() {
-        guard !hasOCRResult, ocrRecognitionTask == nil, let image else { return }
-
-        ToastWindow.show(message: L10n.ocrRecognizing, duration: 0.8)
-        let runID = UUID()
-        ocrRunID = runID
-        let imageForOCR = image.copy() as? NSImage ?? image
-
-        ocrRecognitionTask = Task { @MainActor [weak self] in
-            let lines = await OCRService.recognizeLines(image: imageForOCR)
-            guard let self, self.ocrRunID == runID else { return }
-            self.ocrRecognitionTask = nil
-            self.hasOCRResult = true
-            self.ocrOverlay.lines = lines
-            if lines.isEmpty {
-                if self.isOCRSelectionEnabled {
-                    self.isOCRSelectionEnabled = false
-                    ToastWindow.show(message: L10n.ocrNoText, duration: 0.9)
-                }
-            } else {
-                self.refreshOCROverlayVisibility()
-            }
-        }
-    }
-
-    private func resetOCRSelection() {
-        ocrRunID = UUID()
-        ocrRecognitionTask?.cancel()
-        ocrRecognitionTask = nil
-        hasOCRResult = false
-        isOCRSelectionEnabled = false
-        ocrOverlay.lines = []
-        refreshOCROverlayVisibility()
-    }
-
     private func refreshOCROverlayVisibility() {
-        if usesLowResolutionPreview {
-            ocrOverlay.isHidden = true
-            return
-        }
-
+        ocrOverlay.isHidden = usesLowResolutionPreview
         updateOCROverlayFrame()
-        let showOverlay = isOCRSelectionEnabled && !ocrOverlay.lines.isEmpty
-        ocrOverlay.showsLineBoxes = showOverlay
-        ocrOverlay.isHidden = !showOverlay
     }
 
-    private func handleOCRKeyEquivalent(_ event: NSEvent) -> Bool {
-        guard isOCRSelectionEnabled,
-              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
+    fileprivate func handleOCRKeyEquivalent(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command else {
             return false
         }
-
-        switch event.charactersIgnoringModifiers {
-        case "a":
-            return ocrOverlay.selectAllText()
-        case "c":
-            guard ocrOverlay.copySelectedTextToClipboard() else { return false }
-            ToastWindow.show(message: L10n.ocrCopied, duration: 0.9)
-            return true
-        default:
-            return false
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a": return ocrOverlay.selectAll()
+        case "c": return ocrOverlay.copySelected()
+        default: return false
         }
     }
 
@@ -2314,7 +2302,7 @@ final class PinToolbarView: NSView {
     )
     private let ocrButton = PinToolbarIconButton(
         symbolName: "text.viewfinder",
-        accessibilityLabel: L10n.tipOCR,
+        accessibilityLabel: "复制全部文字",
         symbolPointSize: 14
     )
     private let copyButton = PinToolbarIconButton(
@@ -2364,7 +2352,7 @@ final class PinToolbarView: NSView {
         editButton.toolTip = L10n.pinToolbarEdit
         editButton.target = self
         editButton.action = #selector(editTapped)
-        ocrButton.toolTip = L10n.tipOCR
+        ocrButton.toolTip = "复制全部文字"
         ocrButton.target = self
         ocrButton.action = #selector(ocrTapped)
         copyButton.toolTip = L10n.pinToolbarCopy

@@ -13,6 +13,7 @@ struct CaptureSettingsView: View {
 
     // 通用区块：贴图跨桌面 / 窗口阴影 / 美化默认值 / 截图质量 / 录制保存偏好 / 录制音频 / 文件名规则。
     // 全部从 Defaults 读取，改动时同步写回（与 askSaveLocation 现有模式一致）。
+    @State private var pinText = PinTextPreferences.current
     @State private var pinAcrossSpaces = Defaults.pinAcrossSpaces
     @State private var pinShowsBorder = Defaults.pinShowsBorder
     @State private var windowShadowEnabled = Defaults.windowShadowEnabled
@@ -39,7 +40,7 @@ struct CaptureSettingsView: View {
     @FocusState private var filenameFocusTarget: FilenameField?
 
     private enum Page: String, CaseIterable {
-        case screenshot = "截图", recording = "录屏", save = "保存与命名", shortcuts = "快捷键", toolbar = "工具栏"
+        case screenshot = "截图", pin = "贴图", recording = "录屏", save = "保存与命名", shortcuts = "快捷键", toolbar = "工具栏"
     }
     @State private var page: Page = .screenshot
 
@@ -49,6 +50,7 @@ struct CaptureSettingsView: View {
                 SettingsTabs(pages: Page.allCases, selection: $page)
                 switch page {
                 case .screenshot: screenshotSection
+                case .pin: pinSection
                 case .recording: recordingSection
                 case .save: saveNamingSection
                 case .shortcuts: shortcutSection
@@ -146,19 +148,61 @@ struct CaptureSettingsView: View {
                         .frame(width: 44, alignment: .trailing)
                 }
             }
-            SettingsRowDivider()
-            SettingsToggleRow(
-                title: L10n.pinAcrossSpaces,
-                description: L10n.pinAcrossSpacesHint,
-                isOn: pinAcrossSpacesBinding
-            )
-            SettingsRowDivider()
-            SettingsToggleRow(
-                title: "钉图显示边框",
-                description: "开启后钉图外围会有一圈深色描边（窗口阴影）；关闭则图片直接贴住桌面。",
-                isOn: pinShowsBorderBinding
-            )
         }
+    }
+
+    private var pinSection: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Settings.contentSpacing) {
+            SettingsSectionHeader(title: "贴图文字", systemImage: "text.viewfinder")
+            SettingsCard(spacing: 10) {
+                SettingsToggleRow(title: "自动识别贴图中的文字",
+                                  description: "钉住后在本机识别。关闭后可点击贴图工具栏的「复制全部文字」开始识别。",
+                                  isOn: $pinText.automatic)
+                SettingsRowDivider()
+                SettingsToggleRow(title: "直接选择图片文字",
+                                  description: "拖选后按 ⌘C 复制，⌘A 全选。按 Esc 先取消选区，再关闭贴图。",
+                                  isOn: $pinText.selectable)
+                SettingsRowDivider()
+                SettingsToggleRow(title: "选中文字后自动复制",
+                                  description: "松开鼠标时用选中文字替换剪贴板内容。",
+                                  isOn: $pinText.copyOnSelection)
+                    .disabled(!pinText.selectable)
+                SettingsRowDivider()
+                SettingsToggleRow(title: "显示文字识别区域",
+                                  description: "高亮可以选择的文字区域。",
+                                  isOn: $pinText.highlight)
+                    .disabled(!pinText.selectable)
+                SettingsRowDivider()
+                HStack {
+                    Text("识别引擎").scaledSystemFont(DesignTokens.SettingsTypography.rowLabel)
+                    Spacer()
+                    Picker("识别引擎", selection: $pinText.engine) {
+                        ForEach(PinTextPreferences.Engine.allCases, id: \.self) { engine in
+                            Text(engine.title).tag(engine)
+                        }
+                    }.labelsHidden().frame(width: 190)
+                }
+            }
+            SettingsSectionHeader(title: "贴图窗口", systemImage: "pin")
+            SettingsCard(spacing: 10) {
+                SettingsToggleRow(title: "按住空格拖动贴图",
+                                  description: "按住空格可以从文字区域拖动整张图片。空白处可直接拖动。",
+                                  isOn: $pinText.spaceToDrag)
+                SettingsRowDivider()
+                SettingsToggleRow(
+                    title: L10n.pinAcrossSpaces,
+                    description: L10n.pinAcrossSpacesHint,
+                    isOn: pinAcrossSpacesBinding
+                )
+                SettingsRowDivider()
+                SettingsToggleRow(
+                    title: "钉图显示边框",
+                    description: "开启后钉图外围会有一圈深色描边（窗口阴影）；关闭则图片直接贴住桌面。",
+                    isOn: pinShowsBorderBinding
+                )
+            }
+        }
+        .onChange(of: pinText) { _, value in PinTextPreferences.current = value }
     }
 
     /// 录屏基础：开关、录制 HUD、录制倒计时、录制保存格式。
