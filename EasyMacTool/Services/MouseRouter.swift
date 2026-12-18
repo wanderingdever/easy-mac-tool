@@ -618,13 +618,14 @@ nonisolated final class InputRouter: @unchecked Sendable {
             let wheel = p.scroll
             if wheel.enabled && discrete {
                 let x = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
-                let shift = wheel.horizontalModifier != 0 && event.flags.rawValue & wheel.horizontalModifier == wheel.horizontalModifier
-                let horizontal = shift || (delta == 0 && x != 0)
-                if horizontal ? wheel.horizontalSlider : wheel.verticalSlider {
+                let horizontal = delta == 0 && x != 0
+                let override = horizontal ? wheel.overridesHorizontalAction(event.flags)
+                    : event.flags.matches(wheel.horizontalModifier) || (wheel.smooth && event.flags.matches(wheel.zoomModifier))
+                if !override && (horizontal ? wheel.horizontalSlider : wheel.verticalSlider) {
                     let positive = (x == 0 ? delta : x) > 0
                     if slider.adjust(event, time: start, up: positive != (horizontal ? wheel.invertSliderX : wheel.invertSliderY)) { return true }
                 }
-                if x != 0 && delta == 0 && !shift && wheel.horizontalMode == .action {
+                if horizontal && !override && wheel.horizontalMode == .action {
                     fire(MouseRule(action: (x > 0) != wheel.reverseHorizontal ? wheel.wheelLeft : wheel.wheelRight), at: event.location)
                     return true
                 }

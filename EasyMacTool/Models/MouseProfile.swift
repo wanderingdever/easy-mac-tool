@@ -67,6 +67,7 @@ nonisolated struct MouseRule: Identifiable, Codable, Equatable, Sendable {
         if action == .radialMenu {
             return (trigger == .click || trigger == .hold) && (1...31).contains(button)
         }
+        if action == .openFolder && (!app.hasPrefix("/") || app.contains("\0")) { return false }
         if action == .launch && app.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         if action == .shortcut && key > 127 { return false }
         if trigger == .key { return source <= 127 && !isPan }
@@ -154,14 +155,61 @@ nonisolated struct MouseConfiguration: Codable, Equatable, Sendable {
     }
 
     static func decode(_ data: Data) throws -> Self {
-        let value = try JSONDecoder().decode(Self.self, from: data)
-        let profiles = [value.global] + value.exceptions
-        guard value.version == 1, (4...160).contains(value.distance),
-              (0.15...2).contains(value.delay), (0.04...1).contains(value.interval),
-              profiles.count < 512, Set(profiles.map(\.id)).count == profiles.count,
-              profiles.allSatisfy({ $0.rules.count <= 512 && Set($0.rules.map(\.id)).count == $0.rules.count }) else {
-            throw CocoaError(.fileReadCorruptFile)
+        let decoder = JSONDecoder()
+        if let value = try? decoder.decode(Self.self, from: data), value.isValid {
+            return value.migratingScroll()
         }
+        // 旧版本存下的配置可能缺少后来新增的字段，直接解码会整份失败。
+        // 以当前默认结构为模板补齐缺失键（用户已存的值始终优先），再按同样
+        // 的规则校验，保证升级不会把原本能用的配置丢掉。
+        let stored = try JSONSerialization.jsonObject(with: data)
+        guard let root = stored as? [String: Any], root["version"] as? Int == 1,
+              root["global"] is [String: Any] else { throw CocoaError(.fileReadCorruptFile) }
+        let payload = try JSONSerialization.data(withJSONObject: Self.merged(Self.shape, stored))
+        let value = try decoder.decode(Self.self, from: payload)
+        guard value.isValid else { throw CocoaError(.fileReadCorruptFile) }
+        return value.migratingScroll()
+    }
+
+    private func migratingScroll() -> Self {
+        var value = self
+        value.global.scroll.migrateSideKeys()
+        for index in value.exceptions.indices { value.exceptions[index].scroll.migrateSideKeys() }
         return value
+    }
+
+    private var isValid: Bool {
+        let profiles = [global] + exceptions
+        return version == 1 && (4...160).contains(distance)
+            && (0.15...2).contains(delay) && (0.04...1).contains(interval)
+            && profiles.count < 512 && Set(profiles.map(\.id)).count == profiles.count
+            && profiles.allSatisfy { $0.rules.count <= 512 && Set($0.rules.map(\.id)).count == $0.rules.count }
+    }
+
+    /// 补齐缺失字段用的模板：每个结构至少放一个元素，这样旧数组里的元素
+    /// 也能按同样形状继承新增字段。
+    private static var shape: Any {
+        var value = Self()
+        value.global.rules = [MouseRule()]
+        value.exceptions = [value.global]
+        return (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(value))) ?? [:]
+    }
+
+    /// base 提供默认值，overlay 提供用户数据；对象递归合并，数组按首元素作模板。
+    private static func merged(_ base: Any, _ overlay: Any) -> Any {
+        if let base = base as? [String: Any], let overlay = overlay as? [String: Any] {
+            var result = base
+            if base["id"] != nil { result["id"] = UUID().uuidString }
+            // Template elements describe a shape only. They must never turn
+            // into extra exceptions or button mappings in a partial profile.
+            for key in ["exceptions", "rules"] where base[key] != nil && overlay[key] == nil { result[key] = [] }
+            if overlay["sideKeys"] == nil { result.removeValue(forKey: "sideKeys") }
+            for (key, value) in overlay { result[key] = merged(result[key] ?? value, value) }
+            return result
+        }
+        if let base = base as? [Any], let overlay = overlay as? [Any], let template = base.first {
+            return overlay.map { merged(template, $0) }
+        }
+        return overlay
     }
 }

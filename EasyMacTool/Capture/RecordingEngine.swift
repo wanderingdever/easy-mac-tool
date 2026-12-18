@@ -1018,10 +1018,8 @@ nonisolated final class RecordingEngine: NSObject, @unchecked Sendable {
         let date = formatter.string(from: Date())
         let token = ProcessInfo.processInfo.globallyUniqueString
             .replacingOccurrences(of: "/", with: "-")
-        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                  appropriateFor: nil, create: true)
-        let directory = support.appendingPathComponent("EasyMacTool/Recording Recovery", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = AppData.recovery
+        try AppData.create(directory)
         return directory.appendingPathComponent("EasyMacTool-recording-\(date)-\(token).mp4")
     }
 

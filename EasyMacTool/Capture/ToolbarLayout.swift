@@ -296,7 +296,7 @@ extension Defaults {
     /// callers can rely on every tool being present exactly once.
     static var toolbarLayout: ToolbarLayout {
         get {
-            guard let dict = UserDefaults.standard
+            guard let dict = ModuleStore.shared
                 .dictionary(forKey: "editor.toolbarLayout") as? [String: [String]]
             else {
                 return .default
@@ -304,7 +304,7 @@ extension Defaults {
             return ToolbarLayout(dictionary: dict).normalized()
         }
         set {
-            UserDefaults.standard.set(
+            ModuleStore.shared.set(
                 newValue.normalized().dictionary,
                 forKey: "editor.toolbarLayout"
             )

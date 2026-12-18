@@ -214,7 +214,7 @@ final class PhysicalKeyManager: ObservableObject {
     private var poll: Timer?
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: storage) {
+        if let data = ModuleStore.shared.data(forKey: storage) {
             do {
                 let saved = try JSONDecoder().decode([String: [PhysicalKeyRule]].self, from: data)
                 for rules in saved.values { _ = try PhysicalKeyPair.expand(rules) }
@@ -295,7 +295,7 @@ final class PhysicalKeyManager: ObservableObject {
                     try replace(on: service, with: requested, confirmedEmpty: empty)
                     if manual != nil {
                         plans[device.key] = rules.isEmpty ? nil : rules
-                        UserDefaults.standard.set(try JSONEncoder().encode(plans), forKey: storage)
+                        ModuleStore.shared.set(try JSONEncoder().encode(plans), forKey: storage)
                         message = rules.isEmpty ? "已撤销本工具的替换并删除规则。" : "已保存并验证 \(rules.count) 条规则。"
                     }
                 } catch { message = "\(device.label)  \(error.localizedDescription)" }

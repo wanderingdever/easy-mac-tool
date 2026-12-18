@@ -31,6 +31,27 @@ nonisolated struct ScrollProfile: Codable, Equatable, Sendable {
     var reverseShift = false
     var reverseZoom = false
     var modifierGain = 3.0
+    struct SideKeys: Codable, Equatable, Sendable {
+        var vertical: UInt64 = 0
+        var zoom: UInt64 = 0
+        var gain: UInt64 = 0
+        var multiplier = 3.0
+        var reverseVertical = false
+        var reverseZoom = false
+    }
+    // Older profiles applied temporary gain to both axes. Materialize a copy
+    // before either wheel is edited so future changes stay independent.
+    private var sideKeys: SideKeys? = SideKeys()
+    var thumb: SideKeys {
+        get { sideKeys ?? SideKeys(gain: gainModifier, multiplier: modifierGain) }
+        set { sideKeys = newValue }
+    }
+    mutating func migrateSideKeys() {
+        if sideKeys == nil { sideKeys = thumb }
+    }
+    func overridesHorizontalAction(_ flags: CGEventFlags) -> Bool {
+        flags.matches(thumb.vertical) || (smooth && flags.matches(thumb.zoom))
+    }
     var pointerEnabled = false
     var pointerSpeed = 1.0
     var pointerAcceleration = 0.0
@@ -75,7 +96,7 @@ nonisolated struct ScrollProfile: Codable, Equatable, Sendable {
     }
 }
 
-private extension CGEventFlags {
+extension CGEventFlags {
     nonisolated func matches(_ mask: UInt64) -> Bool {
         guard mask != 0, rawValue & mask == mask else { return false }
         return ModifierBits.groups.allSatisfy { group in
@@ -191,29 +212,46 @@ nonisolated final class ScrollEngine: @unchecked Sendable {
         var x = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
         guard x != 0 || y != 0 else { return false }
         var outputFlags = event.flags
-        let gain = modifierGain(&outputFlags, p)
-        if p.smooth, outputFlags.matches(p.zoomModifier), y != 0 {
-            reset()
-            return zoom(y * gain * (p.reverseZoom ? -1 : 1))
-        }
-        if outputFlags.matches(p.horizontalModifier) {
-            // Some system drivers convert Shift + vertical wheel to axis 2
-            // before the session tap. Never rotate the same event twice.
-            x = (x + y) * (p.reverseShift ? -1 : 1)
-            y = 0
-            outputFlags.subtract(CGEventFlags(rawValue: p.horizontalModifier))
-        } else {
-            if p.reverseVertical { y.negate() }
-            if p.reverseHorizontal { x.negate() }
-        }
-        x *= bounded(p.horizontalGain, 0.2...10)
-        if y == 0 && x != 0 && !event.flags.matches(p.horizontalModifier) {
-            switch p.horizontalMode {
-            case .scroll: break
-            case .vertical: y = x; x = 0
-            case .zoom: reset(); return zoom(x * gain)
-            case .action: return false // InputRouter dispatches the selected action
+        let gain: Double
+        if y == 0 {
+            let side = p.thumb
+            if outputFlags.matches(side.gain) {
+                outputFlags.subtract(CGEventFlags(rawValue: side.gain))
+                gain = bounded(side.multiplier, 0.1...10)
+            } else { gain = 1 }
+            x *= bounded(p.horizontalGain, 0.2...10)
+            if p.smooth, outputFlags.matches(side.zoom) {
+                reset()
+                return zoom(x * gain * (side.reverseZoom ? -1 : 1))
             }
+            if outputFlags.matches(side.vertical) {
+                outputFlags.subtract(CGEventFlags(rawValue: side.vertical))
+                y = x * (side.reverseVertical ? -1 : 1)
+                x = 0
+            } else {
+                if p.reverseHorizontal { x.negate() }
+                switch p.horizontalMode {
+                case .scroll: break
+                case .vertical: y = x; x = 0
+                case .zoom: reset(); return zoom(x * gain)
+                case .action: return false // InputRouter dispatches the selected action
+                }
+            }
+        } else {
+            gain = modifierGain(&outputFlags, p)
+            if p.smooth, outputFlags.matches(p.zoomModifier) {
+                reset()
+                return zoom(y * gain * (p.reverseZoom ? -1 : 1))
+            }
+            if outputFlags.matches(p.horizontalModifier) {
+                x = (x + y) * (p.reverseShift ? -1 : 1)
+                y = 0
+                outputFlags.subtract(CGEventFlags(rawValue: p.horizontalModifier))
+            } else {
+                if p.reverseVertical { y.negate() }
+                if p.reverseHorizontal { x.negate() }
+            }
+            x *= bounded(p.horizontalGain, 0.2...10)
         }
         let motion = SIMD2(x, y)
         let rate = begin(motion, flags: outputFlags, profile: p, pan: false)
@@ -364,20 +402,6 @@ struct MouseScrollSettingsView: View {
             Text("保留触控板、带惯性的滚动和连续像素输入。部分鼠标的高分辨率模式也会产生连续输入。")
                 .font(.caption).foregroundStyle(.secondary)
             if profile.enabled {
-                SettingsToggleRow(title: "反转垂直滚动", isOn: $profile.reverseVertical)
-                SettingsToggleRow(title: "反转水平滚动", isOn: $profile.reverseHorizontal)
-                slider("水平速度倍率", $profile.horizontalGain, 0.2...10, step: 0.1)
-                Picker("水平滚轮 / 拇指轮", selection: $profile.horizontalMode) {
-                    ForEach(ScrollProfile.Horizontal.allCases, id: \.self) { Text($0.rawValue) }
-                }
-                if profile.horizontalMode == .action {
-                    wheelAction("向左", $profile.wheelLeft)
-                    wheelAction("向右", $profile.wheelRight)
-                }
-                SettingsToggleRow(title: "滚轮调整指针下的辅助功能滑块", isOn: $profile.verticalSlider)
-                if profile.verticalSlider { SettingsToggleRow(title: "反转滑块调整方向", isOn: $profile.invertSliderY) }
-                SettingsToggleRow(title: "横滚调整辅助功能滑块", isOn: $profile.horizontalSlider)
-                if profile.horizontalSlider { SettingsToggleRow(title: "反转横滚调整方向", isOn: $profile.invertSliderX) }
                 SettingsToggleRow(title: "平滑滚动", isOn: $profile.smooth)
                 SettingsToggleRow(title: "滚动加速", isOn: $profile.accelerated)
                 slider(profile.smooth ? "速度（像素 / 基准帧）" : "速度（行 / 格）", $profile.speed, 1...30, step: 1)
@@ -390,27 +414,37 @@ struct MouseScrollSettingsView: View {
             }
         }
         if profile.enabled {
-            InputSettingsSection(title: "修饰键滚动", icon: "keyboard") {
+            InputSettingsSection(title: "主滚轮 · 垂直", icon: "arrow.up.arrow.down") {
+                SettingsToggleRow(title: "反转垂直滚动", isOn: $profile.reverseVertical)
+                SettingsToggleRow(title: "滚轮调整指针下的辅助功能滑块", isOn: $profile.verticalSlider)
+                if profile.verticalSlider { SettingsToggleRow(title: "反转滑块调整方向", isOn: $profile.invertSliderY) }
                 modifier("切换为水平滚动", $profile.horizontalModifier)
                 if profile.horizontalModifier != 0 {
                     SettingsToggleRow(title: "反转修饰键水平滚动", isOn: $profile.reverseShift)
                 }
-                if profile.smooth {
-                    modifier("应用缩放", $profile.zoomModifier)
-                    if profile.zoomModifier != 0 {
-                        SettingsToggleRow(title: "反转缩放方向", isOn: $profile.reverseZoom)
-                        Text("通过 ⌘= 和 ⌘− 调整前台应用的缩放比例，效果取决于应用对快捷键的支持。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                wheelModifiers(zoom: $profile.zoomModifier, reverse: $profile.reverseZoom,
+                               gain: $profile.gainModifier, multiplier: $profile.modifierGain,
+                               axis: profile.horizontalModifier)
+            }
+            InputSettingsSection(title: "横滚轮 · 拇指轮", icon: "arrow.left.arrow.right") {
+                SettingsToggleRow(title: "反转水平滚动", isOn: $profile.reverseHorizontal)
+                slider("水平速度倍率", $profile.horizontalGain, 0.2...10, step: 0.1)
+                Picker("水平滚轮 / 拇指轮", selection: $profile.horizontalMode) {
+                    ForEach(ScrollProfile.Horizontal.allCases, id: \.self) { Text($0.rawValue) }
                 }
-                modifier("临时变速", $profile.gainModifier)
-                if profile.gainModifier != 0 {
-                    slider("临时速度倍率", $profile.modifierGain, 0.1...10, step: 0.1)
+                if profile.horizontalMode == .action {
+                    wheelAction("向左", $profile.wheelLeft)
+                    wheelAction("向右", $profile.wheelRight)
                 }
-                if modifierConflict {
-                    Text("修饰键重复时，临时变速优先，其次是缩放和水平滚动。")
-                        .font(.caption).foregroundStyle(.orange)
+                SettingsToggleRow(title: "横滚调整辅助功能滑块", isOn: $profile.horizontalSlider)
+                if profile.horizontalSlider { SettingsToggleRow(title: "反转横滚调整方向", isOn: $profile.invertSliderX) }
+                modifier("切换为垂直滚动", $profile.thumb.vertical)
+                if profile.thumb.vertical != 0 {
+                    SettingsToggleRow(title: "反转修饰键垂直滚动", isOn: $profile.thumb.reverseVertical)
                 }
+                wheelModifiers(zoom: $profile.thumb.zoom, reverse: $profile.thumb.reverseZoom,
+                               gain: $profile.thumb.gain, multiplier: $profile.thumb.multiplier,
+                               axis: profile.thumb.vertical)
             }
         }
         InputSettingsSection(title: "指针", icon: "cursorarrow") {
@@ -430,7 +464,7 @@ struct MouseScrollSettingsView: View {
 
     private func wheelAction(_ label: String, _ value: Binding<MouseAction>) -> some View {
         Picker(label, selection: value) {
-            ForEach(MouseAction.allCases.filter { ![.shortcut,.launch,.pan,.twoFingerScroll,.radialMenu].contains($0) }, id: \.self) {
+            ForEach(MouseAction.allCases.filter { ![.shortcut,.launch,.openFolder,.pan,.twoFingerScroll,.radialMenu].contains($0) }, id: \.self) {
                 Text($0.title)
             }
         }
@@ -447,11 +481,20 @@ struct MouseScrollSettingsView: View {
             .font(.caption).foregroundStyle(.secondary)
     }
 
-    private var modifierConflict: Bool {
-        let active = [profile.horizontalModifier, profile.smooth ? profile.zoomModifier : 0,
-                      profile.gainModifier].filter { $0 != 0 }
-        return active.indices.contains { i in
-            active.prefix(i).contains { ModifierBits.overlaps($0, active[i]) }
+    @ViewBuilder private func wheelModifiers(zoom: Binding<UInt64>, reverse: Binding<Bool>,
+                                             gain: Binding<UInt64>, multiplier: Binding<Double>, axis: UInt64) -> some View {
+        if profile.smooth { modifier("应用缩放", zoom) }
+        if profile.smooth && zoom.wrappedValue != 0 {
+            SettingsToggleRow(title: "反转缩放方向", isOn: reverse)
+            Text("通过 ⌘= 和 ⌘− 调整前台应用的缩放比例。")
+                .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
+        }
+        modifier("临时变速", gain)
+        if gain.wrappedValue != 0 { slider("临时速度倍率", multiplier, 0.1...10, step: 0.1) }
+        let active = [axis, profile.smooth ? zoom.wrappedValue : 0, gain.wrappedValue].filter { $0 != 0 }
+        if active.indices.contains(where: { i in active.prefix(i).contains { ModifierBits.overlaps($0, active[i]) } }) {
+            Text("当前滚轮的修饰键重复，临时变速优先，其次是缩放和切换方向。")
+                .font(.caption).foregroundStyle(.orange)
         }
     }
 

@@ -25,13 +25,13 @@ struct PinTextPreferences: Codable, Equatable {
 
     static var current: Self {
         get {
-            guard let data = UserDefaults.standard.data(forKey: key),
+            guard let data = ModuleStore.shared.data(forKey: key),
                   let value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
             return value
         }
         set {
             guard let data = try? JSONEncoder().encode(newValue) else { return }
-            UserDefaults.standard.set(data, forKey: key)
+            ModuleStore.shared.set(data, forKey: key)
             PinWindowManager.shared.applyTextPreferences(newValue)
         }
     }
@@ -54,6 +54,7 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
     private(set) var result: OCRResult?
     private var selectionChanged = false
     private var pointerStart: CGPoint?
+    private var geometry: Task<OCRResult, Never>?
     private var retryTask: Task<Void, Never>?
     var draggingWithSpace = false
     var onBusyChange: ((Bool) -> Void)?
@@ -81,11 +82,14 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
 
     deinit {
         task?.cancel()
+        geometry?.cancel()
         retryTask?.cancel()
     }
 
     func setImage(_ image: CGImage?) {
         cancel()
+        geometry?.cancel()
+        geometry = nil
         source = image
         result = nil
         selectionChanged = false
@@ -178,9 +182,31 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
         return view
     }
 
+    /// Shared between optional visual hints and a failed native drag.
+    /// Primary recognition never waits for geometry.
+    private func textGeometry(_ image: CGImage) -> Task<OCRResult, Never> {
+        if let geometry { return geometry }
+        let request = Task { @MainActor [weak self, analyze] in
+            let output = await analyze(image, .vision)
+            if !Task.isCancelled, let self, self.result?.analysis != nil, !output.lines.isEmpty {
+                self.fallback.lines = output.lines
+                self.updateVisibility()
+            }
+            return output
+        }
+        geometry = request
+        return request
+    }
+
     private func updateVisibility() {
         live?.isHidden = !preferences.selectable || result?.analysis == nil
-        live?.selectableItemsHighlighted = preferences.highlight
+        // VisionKit's own highlighter darkens the entire image. Keep its
+        // selection UI but draw only the text runs on our transparent layer.
+        live?.selectableItemsHighlighted = false
+        live?.setSupplementaryInterfaceHidden(true, animated: false)
+        if preferences.highlight, preferences.selectable, result?.analysis != nil, let source, geometry == nil {
+            _ = textGeometry(source)
+        }
         fallback.isHidden = !preferences.selectable || fallback.lines.isEmpty
         fallback.showsLineBoxes = !fallback.isHidden
         fallback.highlightsRegions = preferences.highlight
@@ -211,7 +237,15 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
 
     func hasText(at point: CGPoint) -> Bool {
         guard !isHidden, preferences.selectable, bounds.contains(point) else { return false }
-        if let live, !live.isHidden { return live.hasText(at: live.convert(point, from: self)) }
+        if let live, !live.isHidden {
+            let p = live.convert(point, from: self)
+            if live.hasText(at: p) || live.analysisHasText(at: p) { return true }
+            // A narrow tolerance keeps descenders and the ends of small
+            // lines selectable without turning all whitespace into a target.
+            for (x, y): (CGFloat, CGFloat) in [(0, -3), (0, 3), (-4, 0), (4, 0)] {
+                if live.hasText(at: CGPoint(x: p.x + x, y: p.y + y)) { return true }
+            }
+        }
         return !fallback.isHidden && fallback.hasText(at: fallback.convert(point, from: self))
     }
 
@@ -224,12 +258,13 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
 
     var selectedText: String {
         guard preferences.selectable else { return "" }
-        if let live, !live.isHidden { return live.selectedText }
+        if let live, !live.isHidden, !live.selectedText.isEmpty { return live.selectedText }
         return fallback.selectedText
     }
 
     func selectAll() -> Bool {
         cancelPointerSelection()
+        fallback.clearSelection()
         guard preferences.selectable else { return false }
         if let live, !live.isHidden {
             let text = live.text
@@ -254,6 +289,7 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
     func beginPointerSelection(at point: CGPoint) {
         cancelPointerSelection()
         guard !draggingWithSpace, live?.isHidden == false, hasText(at: point) else { return }
+        fallback.clearSelection()
         pointerStart = point
     }
 
@@ -269,12 +305,10 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
             finishPointerSelection()
             return
         }
-        // Only request geometry if a deliberate text gesture produced no
-        // native range. A simple click must never trigger another OCR pass.
         guard preferences.engine == .automatic, let source,
-              clicks >= 2 || hypot(point.x - start.x, point.y - start.y) >= 5 else { return }
+              clicks >= 2 || hypot(point.x - start.x, point.y - start.y) >= 3 else { return }
         let originalBounds = bounds
-        retryTask = Task { @MainActor [weak self, analyze] in
+        retryTask = Task { @MainActor [weak self] in
             defer { if !Task.isCancelled { self?.pendingSelectionCopy = nil } }
             // Allow VisionKit to finish updating the range on mouse-up.
             await Task.yield()
@@ -285,7 +319,7 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
                 return
             }
             self?.onBusyChange?(true)
-            let retry = await analyze(source, .vision)
+            guard let retry = await self?.textGeometry(source).value else { return }
             guard !Task.isCancelled, let self else { return }
             self.retryTask = nil
             self.onBusyChange?(false)
@@ -294,16 +328,8 @@ final class PinTextOverlay: NSView, ImageAnalysisOverlayViewDelegate {
                 return
             }
             guard self.bounds == originalBounds, !retry.lines.isEmpty, !self.isHidden else { return }
-            self.fallback.lines = retry.lines
             self.layoutSubtreeIfNeeded()
-            guard self.fallback.hasText(at: start) else {
-                self.fallback.lines = []
-                return
-            }
-            self.live?.isHidden = true
-            self.live?.analysis = nil
-            self.result = retry
-            self.updateVisibility()
+            guard self.fallback.hasText(at: start) else { return }
             self.fallback.select(from: start, to: point)
         }
     }

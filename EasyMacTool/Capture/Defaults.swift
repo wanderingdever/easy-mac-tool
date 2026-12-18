@@ -378,8 +378,8 @@ enum L10n {
 }
 
 struct Defaults {
-    private static var defaults: UserDefaults {
-        UserDefaults.standard
+    private static var defaults: ModuleStore {
+        ModuleStore.shared
     }
 
     static var doubleTapInterval: TimeInterval {

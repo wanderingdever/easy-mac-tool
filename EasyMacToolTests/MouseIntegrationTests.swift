@@ -28,6 +28,28 @@ struct MouseIntegrationTests {
         #expect(throws: (any Error).self) { try MouseConfiguration.decode(JSONEncoder().encode(value)) }
     }
 
+    @Test func legacyProfileKeepsWorkingWhenNewFieldsAppear() throws {
+        var value = MouseConfiguration(enabled: true)
+        value.global.rules = [MouseRule(button: 5, action: .radialMenu),
+                              MouseRule(button: 3, action: .back)]
+        value.global.scroll.duration = 20
+        // 模拟旧版本存下的配置：缺少后来新增的字段，解码时按默认值补齐。
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+        object.removeValue(forKey: "inertia")
+        var global = try #require(object["global"] as? [String: Any])
+        global.removeValue(forKey: "inheritKeys")
+        var rules = try #require(global["rules"] as? [[String: Any]])
+        rules[0].removeValue(forKey: "bidirectional")
+        global["rules"] = rules
+        object["global"] = global
+        let restored = try MouseConfiguration.decode(try JSONSerialization.data(withJSONObject: object))
+        #expect(restored.enabled)
+        #expect(restored.global.rules.map(\.action) == [.radialMenu, .back])
+        #expect(restored.inertia)
+        #expect(restored.global.inheritKeys)
+        #expect(restored.global.scroll.duration == 20)
+    }
+
     @Test func holdRepeatsAndCancelsClick() {
         let rule = MouseRule(trigger:.hold, repeating:true)
         var g = MouseGesture(button:3,rules:[rule],origin:.zero,began:1)

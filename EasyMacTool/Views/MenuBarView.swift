@@ -15,7 +15,7 @@ struct MenuBarView: View {
                 permissionWarningRow
             }
             if settings.systemMonitorEnabled {
-                SystemMonitorPanel(monitor: monitor,
+                SystemMonitorPanel(snapshot: monitor.snapshot, apps: monitor.topMemoryApps,
                                    unit: TemperatureUnit(rawValue: settings.temperatureUnit) ?? .celsius)
                     .padding(.top, 8)
             }
@@ -28,7 +28,7 @@ struct MenuBarView: View {
             }
         }
         .padding(12)
-        .frame(width: settings.systemMonitorEnabled ? 320 : 216)
+        .frame(width: settings.systemMonitorEnabled ? 360 : 216)
         .foregroundStyle(DesignTokens.Colors.foreground)
         .background(DesignTokens.Aurora.cardSurface)
         .animation(reduceMotion ? nil : DesignTokens.Aurora.standard,
@@ -123,65 +123,53 @@ private struct IconButton: View {
     }
 }
 
-private struct SystemMonitorPanel: View {
-    @ObservedObject var monitor: SystemMonitor
+struct SystemMonitorPanel: View {
+    let snapshot: SystemSnapshot
+    let apps: [ActiveAppMemoryInfo]
     let unit: TemperatureUnit
     @State private var pendingTermination: ActiveAppMemoryInfo?
+    @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 26
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            MonitorSummary(snapshot: monitor.snapshot)
-            valueRow(icon: "thermometer.medium", label: "CPU 温度", value: temperatureText(monitor.snapshot.cpuTemperature))
-            valueRow(icon: "memorychip", label: "内存", value: memoryText)
+        VStack(alignment: .leading, spacing: 10) {
+            MonitorSummary(snapshot: snapshot)
             SettingsRowDivider()
-            // 活动应用内存（超出高度可滚动）
-            VStack(alignment: .leading, spacing: 4) {
+            MonitorHardwareGrid(snapshot: snapshot, unit: unit)
+            SettingsRowDivider()
+            VStack(spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "memorychip")
-                        .font(.system(size: 10, weight: .semibold))
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(DesignTokens.Aurora.tint)
+                        .frame(width: 18)
                     Text("活动应用内存")
-                        .scaledSystemFont(10, weight: .semibold, relativeTo: .caption2)
-                        .foregroundStyle(DesignTokens.Aurora.muted)
+                        .scaledSystemFont(12, weight: .semibold)
+                    Spacer()
+                    if !apps.isEmpty {
+                        Text("\(apps.count) 个应用")
+                            .scaledSystemFont(11, relativeTo: .caption)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
+                            .monospacedDigit()
+                    }
                 }
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(monitor.topMemoryApps) { app in
-                            ActiveAppRow(app: app) {
-                                pendingTermination = app
-                            }
+                    LazyVStack(spacing: 0) {
+                        ForEach(apps) { app in
+                            ActiveAppRow(app: app) { pendingTermination = app }
+                                .frame(height: rowHeight)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(height: 120)   // 固定高度，约 5 行，超出滚动
-            }
-
-            Rectangle()
-                .fill(DesignTokens.Aurora.insetSeparator)
-                .frame(height: 1)
-
-            VStack(alignment: .leading, spacing: 4) {
-                if monitor.snapshot.gpuUsage != nil || monitor.snapshot.gpuTemperature != nil {
-                    valueRow(icon: "rectangle.connected.to.line.below",
-                             label: "GPU",
-                             value: gpuCombinedText)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: rowHeight * CGFloat(apps.isEmpty ? 7 : min(7, apps.count)))
+                .overlay {
+                    if apps.isEmpty {
+                        Text("暂无应用内存数据")
+                            .font(.caption)
+                            .foregroundStyle(DesignTokens.Aurora.muted)
+                    }
                 }
-                if let disk = primaryDisk(from: monitor.snapshot.disk) {
-                    valueRow(icon: "internaldrive",
-                             label: "磁盘占用",
-                             value: MetricFormat.percent(disk.usedFraction))
-                }
-                if let watts = monitor.snapshot.power?.systemWatts {
-                    valueRow(icon: "powerplug.fill",
-                             label: "功耗",
-                             value: MetricFormat.watts(watts))
-                }
-                if !monitor.snapshot.fanSpeeds.isEmpty {
-                    valueRow(icon: "fanblades",
-                             label: "风扇转速",
-                             value: monitor.snapshot.fanSpeeds.map { String(Int($0.rounded())) }.joined(separator: "/"))
-                }
+                .padding(.horizontal, -6)
             }
         }
         .alert("退出应用？", isPresented: Binding(
@@ -198,58 +186,98 @@ private struct SystemMonitorPanel: View {
         } message: {
             Text("将请求 \(pendingTermination?.name ?? "该应用") 退出，请先确认未保存的内容。")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
+    }
+}
+
+struct MonitorHardwareGrid: View {
+    let snapshot: SystemSnapshot
+    let unit: TemperatureUnit
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(spacing: 8) {
+                reading("thermometer.medium", "CPU 温度", temperature(snapshot.cpuTemperature))
+                reading("display", "GPU", gpuText)
+                reading("bolt", "功耗", snapshot.power?.systemWatts.map(MetricFormat.watts))
+            }
+            .frame(maxWidth: .infinity)
+            Rectangle().fill(DesignTokens.Aurora.insetSeparator).frame(width: 1)
+            VStack(spacing: 8) {
+                reading("memorychip", "内存", memoryText)
+                reading("internaldrive", "磁盘占用", diskText)
+                reading("fanblades", "风扇转速", fanText, detail: fanDetail)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, 2)
     }
 
-    private func valueRow(icon: String, label: String, value: String) -> some View {
-        HStack(spacing: 8) {
+    private func reading(_ icon: String, _ label: String, _ value: String?, detail: String? = nil) -> some View {
+        HStack(spacing: 5) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(DesignTokens.Aurora.tint)
                 .frame(width: 16)
+                .accessibilityHidden(true)
             Text(label)
                 .scaledSystemFont(11, weight: .medium, relativeTo: .caption)
                 .foregroundStyle(DesignTokens.Aurora.muted)
+                .fixedSize()
             Spacer(minLength: 0)
-            Text(value)
-                .scaledSystemFont(11, weight: .semibold, design: .monospaced,
-                                  relativeTo: .caption)
+            Text(value ?? "—")
+                .scaledSystemFont(12, weight: .semibold, relativeTo: .caption)
                 .monospacedDigit()
-                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .foregroundStyle(value == nil ? DesignTokens.Aurora.muted : DesignTokens.Colors.foreground)
         }
+        .frame(minHeight: 16)
+        .accessibilityElement(children: .combine)
+        .help(label + "  " + (detail ?? value ?? "暂无数据"))
     }
 
-    private func temperatureText(_ value: Double?) -> String {
-        guard let value else { return "--" }
-        return MetricFormat.temperatureCompact(value, unit: unit)
+    private func temperature(_ value: Double?) -> String? {
+        value.map { MetricFormat.temperatureCompact($0, unit: unit) }
     }
 
-    private func usageText(_ value: Double?) -> String {
-        guard let value else { return "--" }
-        return MetricFormat.percent(value)
+    var gpuText: String? {
+        let parts = [snapshot.gpuUsage.map(MetricFormat.percent), temperature(snapshot.gpuTemperature)].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private var gpuCombinedText: String {
-        let usage = monitor.snapshot.gpuUsage.map { usageText($0) }
-        let temp = monitor.snapshot.gpuTemperature.map { temperatureText($0) }
-        switch (usage, temp) {
-        case let (u?, t?): return "\(u)｜\(t)"
-        case let (u?, nil): return u
-        case let (nil, t?): return t
-        case (nil, nil): return "--"
-        }
+    var memoryText: String? {
+        guard let used = snapshot.memoryUsed, let total = snapshot.memoryTotal, total > 0 else { return nil }
+        let usedText = MetricFormat.bytes(used)
+        let totalText = MetricFormat.bytes(total)
+        let suffix = " " + MetricFormat.scale(Double(total)).unit
+        let amount = usedText.hasSuffix(suffix) ? String(usedText.dropLast(suffix.count)) : usedText
+        return amount + " / " + totalText
     }
 
-    private var memoryText: String {
-        let used = monitor.snapshot.memoryUsed
-        let total = monitor.snapshot.memoryTotal
-        guard let used, let total, total > 0 else { return "--" }
-        return "\(MetricFormat.bytes(used)) / \(MetricFormat.bytes(total))"
+    private var diskText: String? {
+        guard let devices = snapshot.disk?.devices,
+              let disk = devices.first(where: { $0.isInternal }) ?? devices.first,
+              let total = disk.totalBytes, total > 0, disk.usedBytes != nil else { return nil }
+        return MetricFormat.percent(disk.usedFraction)
     }
 
-    private func primaryDisk(from reading: DiskReading?) -> DiskDeviceReading? {
-        guard let devices = reading?.devices, !devices.isEmpty else { return nil }
-        return devices.first(where: { $0.isInternal }) ?? devices.first
+    private var fans: [Double] {
+        snapshot.fanSpeeds.filter { $0.isFinite && $0 >= 0 }
+    }
+
+    var fanText: String? {
+        let speeds = fans
+        guard let first = speeds.first else { return nil }
+        if speeds.count == 1 { return String(format: "%.0f rpm", first) }
+        if speeds.count == 2 { return String(format: "%.0f / %.0f", first, speeds[1]) }
+        return String(format: "%.0f–%.0f", speeds.min() ?? first, speeds.max() ?? first)
+    }
+
+    private var fanDetail: String? {
+        let speeds = fans
+        return speeds.isEmpty ? nil : speeds.map { String(format: "%.0f", $0) }.joined(separator: " / ") + " rpm"
     }
 }
 
@@ -294,7 +322,7 @@ struct MonitorSummary: View {
     }
 }
 
-/// 活动应用内存行：图标 + 名称 + 内存大小；hover 时行尾出现关闭按钮，点击退出该应用。
+/// 悬停时在内存数值左侧显示退出按钮，保持数值列对齐。
 private struct ActiveAppRow: View {
     let app: ActiveAppMemoryInfo
     let onRequestTermination: () -> Void
@@ -306,38 +334,40 @@ private struct ActiveAppRow: View {
             if let icon = app.icon {
                 Image(nsImage: icon)
                     .resizable()
-                    .frame(width: 16, height: 16)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                    .frame(width: 18, height: 18)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             } else {
                 Image(systemName: "app")
-                    .frame(width: 16, height: 16)
+                    .frame(width: 18, height: 18)
                     .foregroundStyle(DesignTokens.Aurora.muted)
             }
             Text(app.name)
-                .scaledSystemFont(11, weight: .medium, relativeTo: .caption)
-                .foregroundStyle(.primary)
+                .scaledSystemFont(12, weight: .medium, relativeTo: .caption)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .help(app.name)
             Spacer(minLength: 0)
+            Button(action: onRequestTermination) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DesignTokens.Aurora.tint)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出" + app.name)
+            .help("请求退出" + app.name)
+            .opacity(isHovered ? 1 : 0)
+            .allowsHitTesting(isHovered)
             Text(MetricFormat.bytes(app.memoryBytes))
-                .scaledSystemFont(11, weight: .semibold, design: .monospaced,
-                                  relativeTo: .caption)
+                .scaledSystemFont(12, weight: .medium, relativeTo: .caption)
                 .monospacedDigit()
                 .foregroundStyle(isHovered ? DesignTokens.Colors.foreground : DesignTokens.Aurora.muted)
-            if isHovered {
-                Button {
-                    onRequestTermination()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DesignTokens.Aurora.tint)
-                }
-                .buttonStyle(.plain)
-                .help("关闭将直接退出应用，请注意保存数据")
-            }
+                .fixedSize()
+                .frame(minWidth: 60, alignment: .trailing)
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 6)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(isHovered
@@ -345,6 +375,6 @@ private struct ActiveAppRow: View {
                       : AnyShapeStyle(.clear))
         )
         .auroraHover($isHovered)
-        .accessibilityLabel(app.name)
+        .accessibilityElement(children: .contain)
     }
 }

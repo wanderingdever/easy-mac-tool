@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import os
 
-/// App-wide settings, persisted to `UserDefaults` as JSON. Shared with both the
+/// App-wide settings, persisted to the settings module as JSON. Shared with both the
 /// SwiftUI settings window (via `@EnvironmentObject`) and the runtime services
 /// (`HotkeyManager`, `WindowEnumerator`, `ScreenCaptureManager`).
 @MainActor
@@ -106,7 +106,7 @@ final class AppSettings: ObservableObject {
     /// 拖动窗口到屏幕边缘时吸附并显示预览。关闭后不安装全局鼠标监听（零开销）。
     @Published var windowSnapEnabled: Bool = false { didSet { debouncePersist() } }
 
-    private let defaults: UserDefaults
+    private let defaults: any SettingsBacking
     private let storageKey = "appSettings.v1"
     /// 防抖 persist：0.5 秒内多次变更只执行最后一次，避免在视图更新周期中
     /// 同步 IO 以及频繁 persist 的性能开销。
@@ -114,7 +114,7 @@ final class AppSettings: ObservableObject {
     /// Suppresses observer-triggered persistence while applying one decoded snapshot.
     private var isLoading = false
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: any SettingsBacking = ModuleStore.shared) {
         self.defaults = defaults
         isLoading = true
         load()
@@ -391,7 +391,7 @@ final class AppSettings: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
-    /// 退出时强制同步 flush：取消防抖 WorkItem，立即同步写入 UserDefaults。
+    /// 退出时强制同步 flush：取消防抖 WorkItem，立即同步写入设置文件。
     /// 由 AppDelegate.applicationWillTerminate 调用，确保 0.5s 防抖窗口内的
     /// 变更在进程终止前落盘。
     func flushForTermination() {

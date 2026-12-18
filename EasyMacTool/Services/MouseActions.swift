@@ -7,7 +7,7 @@ import Foundation
 
 /// Raw values are stored in EasyMacTool profiles.
 nonisolated enum MouseAction: String, Codable, CaseIterable, Sendable {
-    case switcher, radialMenu, back, forward, shortcut, launch, clipboard
+    case switcher, radialMenu, back, forward, shortcut, launch, openFolder, clipboard
     case missionControl, appExpose, nextSpace, previousSpace, showDesktop, launchpad
     case zoomWindow, fullscreen, minimize, closeWindow, hideApp
     case leftClick, rightClick, middleClick, doubleClick, tripleClick
@@ -26,6 +26,7 @@ nonisolated enum MouseAction: String, Codable, CaseIterable, Sendable {
         case .forward: "前进"
         case .shortcut: "发送快捷键"
         case .launch: "打开应用"
+        case .openFolder: "打开文件夹"
         case .clipboard: "剪贴板历史"
         case .missionControl: "调度中心（macOS）"
         case .appExpose: "当前应用的全部窗口"
@@ -84,6 +85,14 @@ enum ActionDispatcher {
     private static let worker = DispatchQueue(label: "com.easy.EasyMacTool.mouse.system")
     private static let marker = HotkeyManager.syntheticMarker
 
+    static func folderURL(_ path: String) -> URL? {
+        guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        guard let info = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+              info.isDirectory == true, info.isPackage != true else { return nil }
+        return url
+    }
+
     static func perform(_ action: MouseAction, key: UInt16, flags: UInt64, app: String) {
         switch action {
         case .switcher, .radialMenu, .clipboard, .pan, .twoFingerScroll, .none:
@@ -109,6 +118,11 @@ enum ActionDispatcher {
         case .launchpad:
             openApplication("/System/Applications/" + (ifAvailableApps() ? "Apps.app" : "Launchpad.app"))
         case .launch: openApplication(app)
+        case .openFolder:
+            guard let url = folderURL(app), NSWorkspace.shared.open(url) else {
+                ToastWindow.show(message: "无法打开文件夹，请检查目录和访问权限")
+                return
+            }
         case .fullscreen: keys(3, [.maskCommand, .maskControl])
         case .minimize: keys(46, .maskCommand)
         case .closeWindow: keys(13, .maskCommand)

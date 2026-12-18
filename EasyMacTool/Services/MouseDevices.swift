@@ -765,10 +765,10 @@ private nonisolated final class MouseTransport: @unchecked Sendable {
             // A receiver's slot can be reassigned to an unrelated mouse.
             let endpoint = LogiEndpoint(write: { LogiEndpoint.writeReport($0, to: device) }, address: slot, queue: queue,
                 name: receiver ? "\(name) · 通道 \(slot)" : "\(name) · \(transport)",
-                restore: receiver ? nil : UserDefaults.standard.object(forKey: preference) as? Bool,
+                restore: receiver ? nil : ModuleStore.shared.object(forKey: preference) as? Bool,
                 hasThumbRules: hasThumbRules,
                 preference: { value in
-                    if !receiver { UserDefaults.standard.set(value, forKey: preference) }
+                    if !receiver { ModuleStore.shared.set(value, forKey: preference) }
                 },
                 update: { [weak self] _ in self?.publish() },
                 button: { [weak self] slot, down in

@@ -55,11 +55,11 @@ enum TCCDiagnostics {
     /// 所有必需权限齐全时记录「上次验证通过时间」。
     static func markVerifiedIfAllGranted() {
         guard AccessibilityChecker.missingPermissions.isEmpty else { return }
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastVerifiedKey)
+        ModuleStore.shared.set(Date().timeIntervalSince1970, forKey: lastVerifiedKey)
     }
 
     static var lastVerifiedAt: Date? {
-        let value = UserDefaults.standard.double(forKey: lastVerifiedKey)
+        let value = ModuleStore.shared.double(forKey: lastVerifiedKey)
         guard value > 0 else { return nil }
         return Date(timeIntervalSince1970: value)
     }
@@ -212,7 +212,7 @@ enum TCCDiagnostics {
     private static let initialPromptKey = "emt.hasPromptedInitialPermissions"
 
     static var hasPromptedInitialPermissions: Bool {
-        get { UserDefaults.standard.bool(forKey: initialPromptKey) }
-        set { UserDefaults.standard.set(newValue, forKey: initialPromptKey) }
+        get { ModuleStore.shared.bool(forKey: initialPromptKey) }
+        set { ModuleStore.shared.set(newValue, forKey: initialPromptKey) }
     }
 }

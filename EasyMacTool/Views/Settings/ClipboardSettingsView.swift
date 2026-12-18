@@ -21,6 +21,11 @@ struct ClipboardSettingsView: View {
                 hotkeySection
                 behaviorSection
                 privacySection
+                SettingsCard(spacing: 8) {
+                    StoragePathRow(title: "剪切板数据目录", url: ClipboardManager.storageDirectory)
+                    Text("历史记录保存在 metadata.json，图片保存在 images。清理历史请使用下方按钮。")
+                        .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
+                }
                 historySection
             }
             .padding(DesignTokens.Settings.contentPadding)

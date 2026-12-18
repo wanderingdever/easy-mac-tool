@@ -169,7 +169,7 @@ struct CaptureSettingsView: View {
                     .disabled(!pinText.selectable)
                 SettingsRowDivider()
                 SettingsToggleRow(title: "显示文字识别区域",
-                                  description: "高亮可以选择的文字区域。",
+                                  description: "仅在可选文字上显示淡橙色蒙层，图片其他部分保持原样。",
                                   isOn: $pinText.highlight)
                     .disabled(!pinText.selectable)
                 SettingsRowDivider()

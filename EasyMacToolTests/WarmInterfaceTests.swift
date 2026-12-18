@@ -1,10 +1,46 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import EasyMacTool
 
 @Suite("暖白橙界面")
 @MainActor
 struct WarmInterfaceTests {
+    @Test func compactHardwareReadingsPreserveUnits() {
+        var sample = SystemSnapshot()
+        var grid: MonitorHardwareGrid { MonitorHardwareGrid(snapshot: sample, unit: .fahrenheit) }
+        #expect(grid.memoryText == nil)
+        #expect(grid.gpuText == nil)
+        #expect(grid.fanText == nil)
+        sample.memoryTotal = 32 << 30
+        sample.memoryUsed = 512 << 20
+        #expect(grid.memoryText == "512 MB / 32 GB")
+        sample.memoryUsed = 23 << 30
+        #expect(grid.memoryText == "23 / 32 GB")
+        sample.gpuUsage = 0.5
+        sample.gpuTemperature = 100
+        #expect(grid.gpuText == "50% · 212°")
+        sample.fanSpeeds = [.nan, -1, 1250]
+        #expect(grid.fanText == "1250 rpm")
+        sample.fanSpeeds = [1250, 2300]
+        #expect(grid.fanText == "1250 / 2300")
+        sample.fanSpeeds.append(1000)
+        #expect(grid.fanText == "1000–2300")
+    }
+
+    @Test func menuShowsSevenFullRowsBeforeScrolling() {
+        func height(_ count: Int) -> CGFloat {
+            let apps = (1...count).map {
+                ActiveAppMemoryInfo(pid: Int32($0), name: "App", bundleID: nil, icon: nil, memoryBytes: 1 << 30)
+            }
+            let panel = SystemMonitorPanel(snapshot: SystemSnapshot(), apps: apps, unit: .celsius)
+            return NSHostingView(rootView: panel.padding(12).frame(width: 360)).fittingSize.height
+        }
+        let seven = height(7)
+        #expect(height(6) < seven)
+        #expect(height(15) == seven)
+    }
+
     @Test func accessiblePalette() throws {
         func luminance(_ color: NSColor, _ appearance: NSAppearance) throws -> Double {
             let rgb = try #require(AdaptiveChrome.resolvedColor(color, for: appearance).usingColorSpace(.sRGB))

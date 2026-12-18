@@ -56,6 +56,7 @@ extension MouseRule {
         if switchesApplications { return "切换应用（系统 ⌘Tab）" }
         if action == .shortcut { return KeyComboFormatter.format(keyCode: key, modifiers: CGEventFlags(rawValue: flags)) }
         if action == .launch { return app }
+        if action == .openFolder { return "打开文件夹 · " + (app as NSString).abbreviatingWithTildeInPath }
         return action.title
     }
 }
@@ -437,6 +438,7 @@ struct MouseRuleEditor: View {
         if rule.action == .radialMenu && rule.button == 0 {
             return "请选择左键以外的鼠标按键呼出径向菜单。"
         }
+        if rule.action == .openFolder && !rule.app.hasPrefix("/") { return "请选择要在访达中打开的文件夹。" }
         if !rule.valid { return "请检查按键、触发方式和动作。左键单独使用时只允许按住滚动。" }
         if keyboard, let reason = AppSettings.shared.shortcutConflictMessage(keyCode: rule.source, modifiers: CGEventFlags(rawValue: rule.modifiers)) { return reason }
         if existing.contains(where: { $0.id != rule.id && $0.overlaps(rule) }) { return "触发条件重复，或与径向菜单、平移手势冲突。" }
@@ -467,7 +469,8 @@ struct MouseRuleEditor: View {
                         Picker("动作", selection: $rule.action) {
                             ForEach(MouseAction.allCases.filter { !keyboard || ![.pan, .twoFingerScroll, .radialMenu].contains($0) }, id:\.self) { action in Text(action.title).tag(action) }
                         }
-                        .onChange(of: rule.action) { _, action in
+                        .onChange(of: rule.action) { previous, action in
+                            if previous == .openFolder || action == .openFolder { rule.app = ""; rule.repeating = false }
                             if action == .radialMenu {
                                 if rule.trigger != .hold { rule.trigger = .click }
                                 rule.repeating = false
@@ -504,7 +507,22 @@ struct MouseRuleEditor: View {
                         if rule.action == .launch {
                             TextField("应用名称或标识符",text: $rule.app)
                         }
-                        if rule.action != .radialMenu && (rule.trigger == .hold || rule.trigger.isDirection || keyboard) {
+                        if rule.action == .openFolder {
+                            LabeledContent("访达目录") {
+                                Text(rule.app.isEmpty ? "尚未选择" : (rule.app as NSString).abbreviatingWithTildeInPath)
+                                    .lineLimit(1).truncationMode(.middle).help(rule.app)
+                                Button("选择文件夹…") {
+                                    let panel = NSOpenPanel()
+                                    panel.canChooseDirectories = true
+                                    panel.canChooseFiles = false
+                                    panel.allowsMultipleSelection = false
+                                    panel.prompt = "选择"
+                                    if !rule.app.isEmpty { panel.directoryURL = URL(fileURLWithPath: rule.app) }
+                                    if panel.runModal() == .OK, let url = panel.url { rule.app = url.path }
+                                }
+                            }
+                        }
+                        if rule.action != .radialMenu && rule.action != .openFolder && (rule.trigger == .hold || rule.trigger.isDirection || keyboard) {
                             SettingsToggleRow(title: "允许连发", isOn: $rule.repeating)
                         }
                         if !keyboard && rule.action != .radialMenu { SettingsToggleRow(title: "执行前激活指针下的应用", isOn: $rule.focus) }

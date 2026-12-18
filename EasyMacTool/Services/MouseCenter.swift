@@ -4,13 +4,14 @@ import Combine
 @MainActor
 final class MouseCenter: ObservableObject {
     static let shared = MouseCenter()
-    // Keep the old profile intact for rollback. Old builds cannot decode
-    // the new radialMenu action. Deleting a migrated rule must be durable.
+    // 存储键改名时必须保留旧位置的数据：旧键与磁盘镜像都参与读取，任何一次
+    // 写入前先把当前可用的配置留成恢复点，避免升级或偏好域重建时静默丢配置。
     private let storage = "input.settings.v2"
     private let backup = "input.previous.v2"
-    private var previousData: Data? {
-        UserDefaults.standard.data(forKey: backup) ?? UserDefaults.standard.data(forKey: "input.previous.v1")
-    }
+    private let legacy = "input.settings.v1"
+    private static let folder = AppData.input
+    private static let mirror = folder.appendingPathComponent("input.json")
+    private static let mirrorBackup = folder.appendingPathComponent("input.previous.json")
     private var subscriptions = Set<AnyCancellable>()
     private var connected = false
     private var lastRecovery = 0.0
@@ -20,7 +21,7 @@ final class MouseCenter: ObservableObject {
     @Published var config = MouseConfiguration() {
         didSet {
             guard oldValue != config else { return }
-            if let data = try? JSONEncoder().encode(config) { UserDefaults.standard.set(data, forKey: storage) }
+            persist(config)
             publish()
         }
     }
@@ -34,26 +35,77 @@ final class MouseCenter: ObservableObject {
     @Published var foreground = ""
     @Published var conflicts = ""
     var canRestore: Bool { previousData != nil }
+    private var previousData: Data? {
+        let defaults = ModuleStore.shared
+        return defaults.data(forKey: backup)
+            ?? defaults.data(forKey: "input.previous.v1")
+            ?? (try? Data(contentsOf: Self.mirrorBackup))
+    }
 
     private init() {
-        let defaults = UserDefaults.standard
+        let defaults = ModuleStore.shared
         let current = defaults.data(forKey: storage)
-        let bytes = current ?? defaults.data(forKey: "input.settings.v1")
-        do {
-            var saved = try bytes.map(MouseConfiguration.decode) ?? MouseConfiguration()
-            if current == nil {
-                if !defaults.bool(forKey: "input.nativeThumbSwipe.v1"), saved.migrateThumbSwipe(),
-                   previousData == nil { defaults.set(bytes, forKey: backup) }
+        let decoded = current.flatMap { try? MouseConfiguration.decode($0) }
+        var value = decoded
+        var source = current
+        var fromMirror = false
+        if value == nil {
+            // 当前键读不到或解不开（偏好域被重建、存储键变更、旧配置缺字段）：
+            // 优先使用最近的磁盘镜像，再尝试旧键和上次备份。
+            let candidates: [(mirror: Bool, bytes: Data?)] = [
+                (true, try? Data(contentsOf: Self.mirror)),
+                (false, defaults.data(forKey: legacy)),
+                (true, previousData)
+            ]
+            for candidate in candidates {
+                guard let bytes = candidate.bytes,
+                      let restored = try? MouseConfiguration.decode(bytes) else { continue }
+                value = restored
+                source = bytes
+                fromMirror = candidate.mirror
+                break
+            }
+        }
+        var loaded = value ?? MouseConfiguration()
+        let missing = current == nil
+        let damaged = current != nil && decoded == nil
+        if damaged { defaults.set(current, forKey: "input.unreadable") }
+        if missing || damaged {
+            if value != nil, let source { keep(source) }
+            if missing, !defaults.bool(forKey: "input.nativeThumbSwipe.v1") {
+                _ = loaded.migrateThumbSwipe()
+                defaults.set(true, forKey: "input.nativeThumbSwipe.v1")
+            }
+            // 从镜像恢复的配置已经包含迁移结果，不再重复插入径向规则。
+            if missing, !fromMirror {
                 let layout = AppSettings.shared
                 let legacyEnabled = layout.windowLayoutEnabled && layout.windowLayoutRadialEnabled
-                saved.migrateRadialMenu(enabled: legacyEnabled || defaults.data(forKey: "appSettings.v1") == nil)
-                defaults.set(try JSONEncoder().encode(saved), forKey: storage)
+                loaded.migrateRadialMenu(enabled: legacyEnabled || defaults.data(forKey: "appSettings.v1") == nil)
             }
-            config = saved
-        } catch {
-            message = "配置读取失败，已暂停。原数据保存在 input.unreadable。"
-            if let bytes { defaults.set(bytes, forKey: "input.unreadable") }
+            persist(loaded)
+            if damaged, value == nil { message = "配置读取失败，已暂停。原数据保存在 input.unreadable。" }
+            if value != nil { message = "已从本机备份恢复鼠标与键盘配置。" }
+        } else if let data = try? JSONEncoder().encode(loaded) {
+            Self.write(data, to: Self.mirror)
         }
+        config = loaded
+    }
+
+    private func persist(_ value: MouseConfiguration) {
+        guard let data = try? JSONEncoder().encode(value) else { return }
+        ModuleStore.shared.set(data, forKey: storage)
+        Self.write(data, to: Self.mirror)
+    }
+
+    private func keep(_ data: Data) {
+        ModuleStore.shared.set(data, forKey: backup)
+        Self.write(data, to: Self.mirrorBackup)
+    }
+
+    private static func write(_ data: Data, to url: URL) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
     }
 
     func start() {
@@ -146,7 +198,7 @@ final class MouseCenter: ObservableObject {
     }
 
     func replace(_ new: MouseConfiguration) {
-        if let data = try? JSONEncoder().encode(config) { UserDefaults.standard.set(data, forKey: backup) }
+        if let data = try? JSONEncoder().encode(config) { keep(data) }
         config = new
         message = "已保存，原配置可恢复。"
     }

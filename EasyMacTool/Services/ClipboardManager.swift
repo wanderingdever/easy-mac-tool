@@ -257,14 +257,7 @@ final class ClipboardManager: ObservableObject {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first != nil
     }
 
-    /// 持久化根目录：~/Library/Application Support/EasyMacTool/Clipboard/
-    /// 仅在 storageIsAvailable 为 true 时调用。
-    /// 防御性编程：极端沙盒/容器环境下 urls 可能返回空数组，回退到临时目录。
-    private static var storageDirectory: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return appSupport.appendingPathComponent("EasyMacTool/Clipboard", isDirectory: true)
-    }
+    static var storageDirectory: URL { AppData.clipboard }
     private static var metadataURL: URL {
         storageDirectory.appendingPathComponent("metadata.json", isDirectory: false)
     }

@@ -267,7 +267,6 @@ final class OCRLineSelectionOverlayView: NSView {
                 textBlockRects(for: index, line: line, in: imageRect)
             }
             guard !copyableRects.isEmpty else { return }
-            drawDimMask(excluding: copyableRects)
             drawCopyableTextBackplates(copyableRects)
         }
 
@@ -364,7 +363,7 @@ final class OCRLineSelectionOverlayView: NSView {
 
     private func updateSelection(to point: NSPoint, isFinal: Bool) {
         guard let start = selectionStartPoint else { return }
-        if hasTokenBoxes {
+        if hasTokenBoxes, selectionStartLineIndex == nil {
             let refs = selectionTokenRefs(from: start, to: point, startTokenRef: selectionStartTokenRef)
             selectedTokenRefs = Set(refs)
             selectedLineIndices = Set(refs.map(\.lineIndex))
@@ -449,12 +448,16 @@ final class OCRLineSelectionOverlayView: NSView {
     }
 
     private func lineIndex(at point: NSPoint, in imageRect: NSRect) -> Int? {
-        for index in lines.indices.reversed() {
-            if lineHitRect(at: index, in: imageRect).contains(point) {
-                return index
-            }
+        // Do not let the padded rect of a neighbouring line win over
+        // the actual glyph under the pointer, especially on a scaled pin.
+        var best: (index: Int, distance: CGFloat)?
+        for index in lines.indices {
+            let rect = displayRect(for: lines[index].boundingBox, in: imageRect)
+            guard rect.insetBy(dx: -5, dy: -4).contains(point) else { continue }
+            let score = distance(from: point, to: rect) + abs(rect.midY - point.y) * 0.01
+            if score < (best?.distance ?? .infinity) { best = (index, score) }
         }
-        return nil
+        return best?.index
     }
 
     private func nearestLineIndex(to point: NSPoint, in imageRect: NSRect) -> Int? {
@@ -470,18 +473,24 @@ final class OCRLineSelectionOverlayView: NSView {
     }
 
     private func tokenRef(at point: NSPoint, in imageRect: NSRect) -> TokenRef? {
-        for ref in orderedTokenRefs().reversed() where tokenHitRect(ref, in: imageRect).contains(point) {
-            return ref
+        guard let line = lineIndex(at: point, in: imageRect) else { return nil }
+        return closestToken(in: line, to: point, imageRect: imageRect)
+    }
+
+    private func closestToken(in line: Int, to point: CGPoint, imageRect: CGRect) -> TokenRef? {
+        var best: (ref: TokenRef, distance: CGFloat)?
+        for index in lines[line].tokens.indices {
+            let ref = TokenRef(lineIndex: line, tokenIndex: index)
+            let rect = tokenDisplayRect(ref, in: imageRect)
+            let score = distance(from: point, to: rect) + abs(point.x - rect.midX) * 0.001
+            if score < (best?.distance ?? .infinity) { best = (ref, score) }
         }
-        return nil
+        return best?.ref
     }
 
     private func nearestTokenRef(to point: NSPoint, in imageRect: NSRect) -> TokenRef? {
-        orderedTokenRefs().min { lhs, rhs in
-            let leftDistance = distance(from: point, to: tokenHitRect(lhs, in: imageRect))
-            let rightDistance = distance(from: point, to: tokenHitRect(rhs, in: imageRect))
-            return leftDistance < rightDistance
-        }
+        guard let line = nearestLineIndex(to: point, in: imageRect) else { return nil }
+        return closestToken(in: line, to: point, imageRect: imageRect)
     }
 
     private func tokenHitRect(_ ref: TokenRef, in imageRect: NSRect) -> NSRect {
@@ -573,14 +582,14 @@ final class OCRLineSelectionOverlayView: NSView {
         in imageRect: NSRect
     ) -> [NSRect] {
         guard !line.tokens.isEmpty else {
-            return [lineHitRect(at: lineIndex, in: imageRect).insetBy(dx: -3, dy: -2)]
+            return [displayRect(for: line.boundingBox, in: imageRect).insetBy(dx: -1, dy: -1)]
         }
 
         let rects = line.tokens.indices.map {
             tokenDisplayRect(TokenRef(lineIndex: lineIndex, tokenIndex: $0), in: imageRect)
-                .insetBy(dx: -3, dy: -2)
+                .insetBy(dx: -1, dy: -1)
         }
-        return mergedInlineRects(rects)
+        return mergedInlineRects(rects, maxGap: 3)
     }
 
     private func selectedTextRects(in imageRect: NSRect) -> [NSRect] {
@@ -627,32 +636,19 @@ final class OCRLineSelectionOverlayView: NSView {
         return merged
     }
 
-    private func drawDimMask(excluding rects: [NSRect]) {
-        NSColor.black.withAlphaComponent(0.28).setFill()
-        bounds.fill()
-
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current?.compositingOperation = .destinationOut
-        NSColor.black.setFill()
-        for rect in rects where rect.width > 1 && rect.height > 1 {
-            NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
-        }
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
     private func drawCopyableTextBackplates(_ rects: [NSRect]) {
         let path = NSBezierPath()
         for rect in rects where rect.width > 1 && rect.height > 1 {
             path.append(NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5))
         }
-        NSColor.white.withAlphaComponent(0.24).setFill()
+        WarmPalette.accent.withAlphaComponent(0.105).setFill()
         path.fill()
     }
 
     private func drawSelectedTextRect(_ rect: NSRect) {
         guard rect.width > 1, rect.height > 1 else { return }
         let path = NSBezierPath(roundedRect: rect, xRadius: 2.5, yRadius: 2.5)
-        NSColor.selectedTextBackgroundColor.withAlphaComponent(0.55).setFill()
+        NSColor.selectedTextBackgroundColor.withAlphaComponent(0.36).setFill()
         path.fill()
     }
 }
@@ -739,7 +735,7 @@ private final class OCRPreviewView: NSView, ImageAnalysisOverlayViewDelegate {
             let overlay = ImageAnalysisOverlayView()
             overlay.delegate = self
             overlay.preferredInteractionTypes = .automaticTextOnly
-            overlay.selectableItemsHighlighted = true
+            overlay.selectableItemsHighlighted = false
             overlay.trackingImageView = imageView
             overlay.autoresizingMask = [.width, .height]
             overlay.isHidden = true

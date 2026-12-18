@@ -6,6 +6,7 @@ struct AboutView: View {
     @State private var showCrashLog = false
 
     var body: some View {
+        ScrollView {
         VStack(spacing: 0) {
             Spacer()
 
@@ -37,10 +38,19 @@ struct AboutView: View {
                 Link("查看版本发布记录", destination: url).foregroundStyle(DesignTokens.Aurora.tint).padding(.top, 12)
             }
 
+            SettingsCard(spacing: 8) {
+                StoragePathRow(title: "应用数据根目录", url: AppData.root)
+                Text("Settings 通用配置 · MouseKeyboard 鼠标与键盘 · Capture 截图与贴图 · Clipboard 剪切板 · Permissions 权限提示记录 · Backups 迁移备份")
+                    .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
+                Text("手动清理前请退出软件。删除模块目录会重置对应数据。请保留仍需找回的录屏文件。")
+                    .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
+                if let error = ModuleStore.shared.migrationError { Text(error).foregroundStyle(DesignTokens.Colors.error) }
+            }.padding(.top, 18)
             crashLogSection
                 .padding(.top, 28)
 
             Spacer()
+        }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(EdgeInsets(top: 32, leading: 48, bottom: 36, trailing: 48))
