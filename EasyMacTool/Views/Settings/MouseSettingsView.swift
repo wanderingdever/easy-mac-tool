@@ -53,6 +53,7 @@ extension MouseRule {
     }
     var targetTitle: String {
         if action == .radialMenu && trigger == .hold { return "径向菜单 · \(radialDelay) ms" }
+        if action == .switcher { return panelTitle }
         if switchesApplications { return "切换应用（系统 ⌘Tab）" }
         if action == .shortcut { return KeyComboFormatter.format(keyCode: key, modifiers: CGEventFlags(rawValue: flags)) }
         if action == .launch { return app }
@@ -488,6 +489,17 @@ struct MouseRuleEditor: View {
                             Text(rule.trigger == .click && rule.modifiers != 0
                                 ? "先按住修饰键，再按鼠标键立即呼出。可拖动后松开鼠标确认，也可点一下鼠标、移动选择后松开修饰键确认。"
                                 : "移动选择布局后松开鼠标键。未移动直接松开会关闭菜单。")
+                                .font(.caption).foregroundStyle(DesignTokens.Aurora.muted).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if rule.action == .switcher {
+                            Picker("窗口面板", selection: $rule.panelBehavior) {
+                                Text("保持打开（按住）").tag(ShortcutConfig.ReleaseBehavior.hold)
+                                Text("聚焦").tag(ShortcutConfig.ReleaseBehavior.focus)
+                            }
+                            .pickerStyle(.segmented)
+                            Text(rule.panelBehavior == .hold
+                                ? "松开后面板保持打开，点击窗口或按 Enter 确认，Esc 取消。"
+                                : "触发时直接切换到下一个窗口。面板已打开时，聚焦当前选中的窗口。")
                                 .font(.caption).foregroundStyle(DesignTokens.Aurora.muted).fixedSize(horizontal: false, vertical: true)
                         }
                         if rule.action == .shortcut || rule.action == .switcher {

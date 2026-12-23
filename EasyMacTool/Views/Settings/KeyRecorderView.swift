@@ -5,8 +5,7 @@ import SwiftUI
 /// A single button-like key-combo recorder matching `设置 · 剪切板.html`'s
 /// `.key-recorder`: bordered box, mono font, inset shadow, shows the current
 /// combo (e.g. ⌘⇧V); click to start recording, click again / Esc / 10s
-/// timeout to cancel. While recording, the global CGEventTap is disabled so
-/// key presses are not intercepted by the switcher.
+/// timeout to cancel.
 struct KeyRecorderView: View {
     @Binding var shortcut: CaptureShortcut
     var defaultShortcut = CaptureShortcut()
@@ -18,15 +17,9 @@ struct KeyRecorderView: View {
     /// 吞键风险）。默认 false：全局快捷键仍要求至少一个修饰键或功能键。
     var allowsBareKey: Bool = false
 
-    @State private var isRecording = false
-    @State private var monitor: Any?
+    @State private var recordingID: UUID?
+    private var isRecording: Bool { recordingID != nil }
     @State private var rejectionMessage: String?
-    /// 录制超时 timer：10 秒后自动取消录制，防止 isRecording 卡住
-    /// （如设置窗口在录制期间被非正常关闭，.onDisappear 未触发）。
-    /// isRecording 卡住会导致 HotkeyManager 所有按键 pass through，
-    /// 包括 Cmd+Shift+V 呼出剪切板快捷键。
-    @State private var recordingTimeout: Timer?
-
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
@@ -162,73 +155,28 @@ struct KeyRecorderView: View {
     }
 
     private func startRecording() {
-        // 防重入守卫：SwiftUI 重绘是异步的，用户在按钮变为「取消」前可能连点
-        // 两次，导致旧 monitor 引用被覆盖而永久泄漏。泄漏的 monitor 会持续
-        // 拦截按键并悄悄修改快捷键，用户难以察觉。
-        guard monitor == nil else { return }
-        // 全局互斥：已有其他录制器在录制时，本录制器不介入。
-        if isGlobalRecording.wrappedValue { return }
-        rejectionMessage = nil
-        isRecording = true
+        guard !isRecording, !isGlobalRecording.wrappedValue,
+              let id = HotkeyManager.shared.beginRecording(receive: record, cancel: stopRecording) else { return }
+        rejectionMessage = HotkeyManager.shared.isTapHealthy ? nil : "仅能录入当前窗口收到的按键，系统快捷键可能仍会执行。"
+        recordingID = id
         isGlobalRecording.wrappedValue = true
-        // Disable the global event tap so it doesn't intercept the key being
-        // recorded. The recorder needs to see the raw keypress.
-        // 引用计数语义：多个录制器同时处于录制态时互不干扰。
-        HotkeyManager.shared.beginRecording()
+    }
 
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
-            // Ignore bare modifier presses; wait for the actual key.
-            if event.type == .flagsChanged { return event }
-            guard event.type == .keyDown else { return event }
-
-            // Esc cancels recording without recording a combo.
-            if event.keyCode == 53 {
-                stopRecording()
-                return nil
-            }
-
-            let nsFlags = event.modifierFlags.intersection([.command, .option, .shift, .control])
-            // Require at least one modifier unless the key is a function key.
-            // Function keys are the only bare keys safe as global shortcuts.
-            // 编辑器内快捷键（allowsBareKey）放宽：仅在编辑器窗口生效，
-            // 允许无修饰的字母/回车等裸键。
-            let keyCode = CGKeyCode(event.keyCode)
-            guard !nsFlags.isEmpty || allowsBareKey || KeyComboFormatter.isFunctionKey(keyCode) else {
-                NSSound.beep()
-                return nil
-            }
-            let cgFlags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue) & ModifierBits.deviceMask)
-            applyShortcut(CaptureShortcut(keyCode: keyCode, modifiers: cgFlags))
-            return nil
+    private func record(_ event: RecorderKey) {
+        guard !event.isModifier else { return }
+        let flags = CGEventFlags(rawValue: event.flags & ModifierBits.deviceMask)
+        let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskShift, .maskControl]
+        guard !flags.intersection(modifiers).isEmpty || allowsBareKey || KeyComboFormatter.isFunctionKey(event.keyCode) else {
+            NSSound.beep()
+            return
         }
-        // 10 秒超时自动取消录制。防止设置窗口在录制期间被 Cmd+W 关闭、
-        // .onDisappear 未触发导致 isRecording 永久为 true、所有快捷键失效。
-        // 用 Timer + RunLoop.main.add(.common) 替代 Timer.scheduledTimer：
-        // 后者仅加入 .default 模式，若录制期间有 NSMenu 模态会话（如右键菜单），
-        // 定时器不触发会导致 isRecording 永久卡住。
-        let t = Timer(timeInterval: 10, repeats: false) { _ in
-            Task { @MainActor in stopRecording() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        recordingTimeout = t
+        applyShortcut(CaptureShortcut(keyCode: event.keyCode, modifiers: flags))
     }
 
     private func stopRecording() {
-        recordingTimeout?.invalidate()
-        recordingTimeout = nil
-        if let monitor = monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-        // 配对守卫：只有本录制器确实 beginRecording 过（isRecording == true）
-        // 才调用 endRecording。否则两种场景会触发 HotkeyManager 的
-        // "beginRecording/endRecording not paired" 断言：
-        // 1. .onDisappear 在视图销毁时调用 stopRecording，但用户从未开始录制；
-        // 2. 录制中按 Esc，本地 monitor 与 .onExitCommand 各触发一次 stopRecording。
-        guard isRecording else { return }
-        isRecording = false
+        guard let recordingID else { return }
+        HotkeyManager.shared.endRecording(recordingID)
+        self.recordingID = nil
         isGlobalRecording.wrappedValue = false
-        // Re-enable the global event tap（引用计数 -1，归零才恢复拦截）。
-        HotkeyManager.shared.endRecording()
     }
 }

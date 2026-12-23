@@ -5,6 +5,34 @@ import Testing
 
 @Suite("Shortcut and window layout policies")
 struct ShortcutAndWindowLayoutTests {
+    @Test func recordingConsumesShortcutUntilPhysicalRelease() {
+        var gate = RecordingGate()
+        let session = UUID()
+        gate.session = session
+        #expect(gate.route(.flagsChanged, key: 54, repeated: false) == .deliver(session))
+        #expect(gate.route(.keyDown, key: 48, repeated: false) == .deliver(session))
+        gate.session = nil
+        #expect(gate.route(.keyDown, key: 48, repeated: true) == .consume)
+        #expect(gate.route(.keyUp, key: 48, repeated: false) == .consume)
+        #expect(gate.route(.keyDown, key: 48, repeated: false) == .normal)
+        #expect(gate.route(.keyUp, key: 48, repeated: false) == .normal)
+    }
+
+    @Test func recordingIgnoresRepeatsAndSeparatesConsecutiveSessions() {
+        var gate = RecordingGate()
+        let first = UUID(), second = UUID()
+        gate.session = first
+        #expect(gate.route(.keyDown, key: 9, repeated: true) == .consume)
+        #expect(gate.route(.keyUp, key: 9, repeated: false) == .normal)
+        #expect(gate.route(.keyDown, key: 53, repeated: false) == .deliver(first))
+        gate.session = second
+        #expect(gate.route(.keyUp, key: 53, repeated: false) == .consume)
+        #expect(gate.route(.keyDown, key: 9, repeated: false) == .deliver(second))
+        gate.session = nil
+        // A lost key-up must not suppress the next fresh press.
+        #expect(gate.route(.keyDown, key: 9, repeated: false) == .normal)
+    }
+
     @MainActor @Test func zeroKeyCodeIsAAndLegacyClearedBindingsStayCleared() throws {
         let settings = CaptureSettings()
         let screenshot = settings.shortcut(for: .screenshot)

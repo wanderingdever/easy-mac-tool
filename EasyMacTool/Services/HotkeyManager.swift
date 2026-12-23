@@ -40,7 +40,6 @@ private enum VK {
 /// main run loop.
 private final class RouteMirror: @unchecked Sendable {
     private let lock = NSLock()
-    private nonisolated(unsafe) var _isRecording = false
     /// True while a switcher session is open *or in flight* (shortcut pressed,
     /// panel not yet shown). The tap must keep routing key/flags events to the
     /// main thread during that window so release detection (flick) still works.
@@ -60,7 +59,6 @@ private final class RouteMirror: @unchecked Sendable {
 
     nonisolated init() {}
 
-    nonisolated var isRecording: Bool { lock.lock(); defer { lock.unlock() }; return _isRecording }
     nonisolated var sessionActive: Bool {
         lock.lock(); defer { lock.unlock() }
         if let deadline = _speculativeSessionDeadline,
@@ -92,7 +90,6 @@ private final class RouteMirror: @unchecked Sendable {
     nonisolated var switcherPermissionsReady: Bool { lock.lock(); defer { lock.unlock() }; return _switcherPermissionsReady }
     nonisolated var layoutPermissionReady: Bool { lock.lock(); defer { lock.unlock() }; return _layoutPermissionReady }
 
-    nonisolated func setRecording(_ value: Bool) { lock.lock(); defer { lock.unlock() }; _isRecording = value }
     nonisolated func setSessionActive(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
         _sessionActive = value
@@ -147,6 +144,42 @@ private struct RoutedEvent: Sendable {
     let isAutorepeat: Bool
 }
 
+nonisolated struct RecorderKey: Sendable {
+    let keyCode: CGKeyCode
+    let flags: UInt64
+    let isModifier: Bool
+}
+
+/// Tap-thread routing. Keep matching releases and repeats private even after
+/// the UI commits a shortcut on the first key down.
+nonisolated struct RecordingGate: Sendable {
+    enum Decision: Equatable {
+        case normal, consume, deliver(UUID)
+    }
+
+    static let timeout: TimeInterval = 10
+    private var deadline = ContinuousClock.Instant.now
+    var session: UUID? {
+        didSet { if session != nil { deadline = .now + .seconds(Self.timeout) } }
+    }
+    private var held = Set<CGKeyCode>()
+
+    mutating func route(_ type: CGEventType, key: CGKeyCode, repeated: Bool) -> Decision {
+        // Fail open even if the main run loop cannot service its timer.
+        if session != nil && ContinuousClock.now >= deadline { session = nil }
+        if type == .keyUp {
+            return held.remove(key) != nil ? .consume : .normal
+        }
+        if type == .keyDown {
+            if repeated { return held.contains(key) || session != nil ? .consume : .normal }
+            // A fresh press also recovers from a lost release.
+            if session == nil { held.remove(key) } else { held.insert(key) }
+        }
+        guard let session else { return .normal }
+        return .deliver(session)
+    }
+}
+
 /// Owns the `CGEventTap` that intercepts the system Cmd+Tab and routes semantic
 /// events to `onEvent`.
 ///
@@ -197,22 +230,31 @@ final class HotkeyManager {
         Self.enqueueOnTap(loop) { [input] in input.vendorMotion(dx, dy) }
     }
 
-    static func mousePanelShortcut(_ shortcuts: [ShortcutConfig]) -> ShortcutConfig? {
+    static func mousePanelShortcut(_ shortcuts: [ShortcutConfig], behavior: ShortcutConfig.ReleaseBehavior = .hold) -> ShortcutConfig? {
         guard var shortcut = shortcuts.first(where: { $0.keyCode == VK.tab && $0.modifiers == .maskAlternate })
                 ?? shortcuts.first(where: { !$0.isUnset }) else { return nil }
-        // The thumb click has already ended. No keyboard modifier is held.
-        shortcut.releaseBehavior = .hold
+        shortcut.releaseBehavior = behavior
         return shortcut
     }
 
-    func mouseSwitch() {
+    func mouseSwitch(_ behavior: ShortcutConfig.ReleaseBehavior) {
+        guard !isRecording else { return }
         guard let settings, settings.windowSwitcherEnabled,
-              let shortcut = Self.mousePanelShortcut(settings.shortcuts) else {
+              let shortcut = Self.mousePanelShortcut(settings.shortcuts, behavior: behavior) else {
             MouseCenter.shared.message = "请先启用窗口切换并设置快捷键，或选择系统 ⌘Tab。"
             return
         }
-        if isSwitcherOpen { onEvent?(.next); return }
-        onEvent?(.open(shortcut))
+        if isSwitcherOpen { resetActiveShortcut() }
+        guard let onEvent else { return }
+        Self.dispatchMousePanel(shortcut, visible: isSwitcherOpen, send: onEvent)
+    }
+
+    static func dispatchMousePanel(_ shortcut: ShortcutConfig, visible: Bool, send: (HotkeyEvent) -> Void) {
+        // Click rules fire on mouse-up. There will be no keyboard modifier release.
+        // The coordinator queues activation while the window list is loading.
+        if !visible { send(.open(shortcut)) }
+        if shortcut.releaseBehavior == .focus { send(.activate) }
+        else if visible { send(.next) }
     }
 
     func dismissForSystemAction() {
@@ -248,11 +290,13 @@ final class HotkeyManager {
     /// 由 OverlayPanelController.init 注册，供 isSwitcherOpen 查询。
     private weak var switcherPanel: OverlayPanel?
 
-    /// When true, the event tap passes ALL events through without processing.
-    /// 计算属性：基于 recordingSessions 引用计数。
-    private(set) var isRecording: Bool = false
-    /// 录制会话引用计数：每次 beginRecording +1，endRecording -1。
-    private var recordingSessions = 0
+    private nonisolated let recordingGate = OSAllocatedUnfairLock(initialState: RecordingGate())
+    private var recordingID: UUID?
+    private var receiveKey: ((RecorderKey) -> Void)?
+    private var localRecorder: Any?
+    private var recordingObservers: [NSObjectProtocol] = []
+    private var recordingTimeout: Timer?
+    var isRecording: Bool { recordingID != nil }
 
     /// The shortcut whose key combo opened the switcher, so we can detect its
     /// hold-modifier release and apply the configured release behavior.
@@ -301,33 +345,63 @@ final class HotkeyManager {
         Self.routeMirror.setSessionActive(activeShortcut != nil || isSwitcherOpen)
     }
 
-    func beginRecording() {
-        recordingSessions += 1
-        isRecording = true
-        // 录制优先于尚未被主 actor 确认的 speculative 切换器会话。
-        // 清掉镜像会话，避免录制开始后 tap 继续吞无修饰键直到超时。
+    func beginRecording(receive: @escaping (RecorderKey) -> Void,
+                        cancel: @escaping () -> Void) -> UUID? {
+        guard !isRecording, NSApp.isActive, let window = NSApp.keyWindow else { return nil }
+        let id = UUID()
+        recordingID = id
         activeShortcut = nil
         updateSessionMirror()
-        Self.routeMirror.setRecording(true)
+        receiveKey = { [weak window] key in
+            guard let window, window.isKeyWindow, NSApp.isActive else { cancel(); return }
+            if !key.isModifier && key.keyCode == VK.escape { cancel() } else { receive(key) }
+        }
+        recordingGate.withLock { $0.session = id }
         if let loop = lifecycleLock.withLock({ tapRunLoop }) {
             Self.enqueueOnTap(loop) { [input] in input.reset() }
         }
+
+        // Local-only events and fallback when Accessibility is unavailable.
+        localRecorder = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self, recordingID == id else { return event }
+            let modifier = event.type == .flagsChanged
+            if modifier && isTapHealthy { return event }
+            if modifier || !event.isARepeat {
+                receiveKey?(RecorderKey(keyCode: event.keyCode, flags: UInt64(event.modifierFlags.rawValue),
+                                        isModifier: modifier))
+            }
+            return modifier ? event : nil
+        }
+        let finish: @MainActor @Sendable () -> Void = { [weak self] in
+            guard self?.recordingID == id else { return }
+            cancel()
+        }
+        for (name, object) in [(NSWindow.didResignKeyNotification, window as AnyObject),
+                               (NSWindow.willCloseNotification, window),
+                               (NSApplication.willResignActiveNotification, NSApp as AnyObject)] {
+            recordingObservers.append(NotificationCenter.default.addObserver(
+                forName: name, object: object, queue: .main
+            ) { _ in MainActor.assumeIsolated { finish() } })
+        }
+        let timeout = Timer(timeInterval: RecordingGate.timeout, repeats: false) { _ in
+            MainActor.assumeIsolated { finish() }
+        }
+        RunLoop.main.add(timeout, forMode: .common)
+        recordingTimeout = timeout
+        return id
     }
 
-    func endRecording() {
-        // A recorder can disappear while SwiftUI is tearing down its view tree,
-        // and a late local-monitor callback may then call stop a second time.
-        // Do not turn that benign teardown race into a process-wide assertion
-        // trap; the recorder state is already the desired inactive state.
-        guard recordingSessions > 0 else {
-            Self.logger.warning("Ignoring unmatched endRecording() call")
-            isRecording = false
-            Self.routeMirror.setRecording(false)
-            return
-        }
-        recordingSessions = max(0, recordingSessions - 1)
-        isRecording = recordingSessions > 0
-        Self.routeMirror.setRecording(isRecording)
+    func endRecording(_ id: UUID) {
+        guard recordingID == id else { return }
+        recordingGate.withLock { $0.session = nil }
+        recordingID = nil
+        receiveKey = nil
+        if let localRecorder { NSEvent.removeMonitor(localRecorder) }
+        localRecorder = nil
+        recordingObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        recordingObservers.removeAll()
+        recordingTimeout?.invalidate()
+        recordingTimeout = nil
     }
 
     /// 把当前 settings 的快捷键路由信息同步进镜像（tap 线程只读）。
@@ -543,18 +617,29 @@ final class HotkeyManager {
             return Unmanaged.passUnretained(event) // AutoScroller
         }
         if type == .keyUp || type == .keyDown || type == .flagsChanged {
-            let allowed = !Self.routeMirror.isRecording && !Self.routeMirror.sessionActive &&
-                Self.routeMirror.layoutPermissionReady
+            let code = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            let repeated = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            switch recordingGate.withLock({ $0.route(type, key: code, repeated: repeated) }) {
+            case .consume: return nil
+            case .deliver(let id):
+                let key = RecorderKey(keyCode: code, flags: event.flags.rawValue, isModifier: type == .flagsChanged)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.recordingID == id else { return }
+                    self.receiveKey?(key)
+                }
+                // Preserve system modifier state, suppress the actual shortcut.
+                return key.isModifier ? Unmanaged.passUnretained(event) : nil
+            case .normal: break
+            }
+            let allowed = !Self.routeMirror.sessionActive && Self.routeMirror.layoutPermissionReady
             if input.routeKeyboardMenu(type, event, allowStart: allowed) { return nil }
+        } else if recordingGate.withLock({ $0.session != nil }) {
+            return Unmanaged.passUnretained(event)
         }
         if type == .keyUp { return input.keyUp(event) ? nil : Unmanaged.passUnretained(event) }
-        if type != .keyDown && type != .flagsChanged && !Self.routeMirror.isRecording {
+        if type != .keyDown && type != .flagsChanged {
             if input.route(type, event) { return nil }
             if event.type != type { return Unmanaged.passUnretained(event) }
-        }
-        // 录制快捷键时放行所有键。
-        if Self.routeMirror.isRecording {
-            return Unmanaged.passUnretained(event)
         }
 
         if type == .flagsChanged { input.modifiersChanged(event.flags, at: event.location) }

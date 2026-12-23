@@ -23,6 +23,14 @@ nonisolated struct MouseRule: Identifiable, Codable, Equatable, Sendable {
     var enabled = true
     var bidirectional = false
     var radialDelayMS: Int?
+    // Missing in legacy profiles. Mouse bindings never inherit keyboard release settings.
+    var panelRelease: ShortcutConfig.ReleaseBehavior?
+    var panelBehavior: ShortcutConfig.ReleaseBehavior {
+        get { panelRelease ?? .hold }
+        set { panelRelease = newValue }
+    }
+
+    var panelTitle: String { panelBehavior == .hold ? "窗口面板 · 保持打开" : "窗口面板 · 聚焦" }
     var radialDelay: Int { trigger == .click ? 0 : min(1500, max(100, radialDelayMS ?? 180)) }
 
     static func controlMiddleMenu(side: UInt64 = 0) -> Self {

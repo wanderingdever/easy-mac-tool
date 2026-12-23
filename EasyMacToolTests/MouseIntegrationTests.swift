@@ -95,6 +95,41 @@ struct MouseIntegrationTests {
         router.detach()
     }
 
+    @Test @MainActor func thumbPanelReleaseSurvivesStorageAndDispatch() throws {
+        for mode in [ShortcutConfig.ReleaseBehavior?.none, .hold, .focus] {
+            let rule = MouseRule(button: 5, action: .switcher, panelRelease: mode)
+            var swipe = MouseRule(button: 5, trigger: .right)
+            swipe.useSystemAppSwitcher()
+            let config = MouseConfiguration(enabled: true, global: InputProfile(rules: [rule, swipe]))
+            let restored = try MouseConfiguration.decode(JSONEncoder().encode(config))
+            let actions = MappedActions()
+            let router = InputRouter(deliver: { actions.record($0) })
+            router.configure(restored, profile: restored.resolve(""))
+            for down in [true, false] { router.vendor(5, down: down, point: .zero, flags: []) }
+            router.vendor(5, down: true, point: .zero, flags: [])
+            router.vendorMotion(80, 0)
+            router.vendor(5, down: false, point: .zero, flags: [])
+            router.detach()
+            #expect(actions.rules == [rule, swipe])
+            let clicked = try #require(actions.rules.first)
+            let shortcut = try #require(HotkeyManager.mousePanelShortcut(ShortcutConfig.defaults, behavior: clicked.panelBehavior))
+            #expect(shortcut.releaseBehavior == (mode ?? .hold))
+            for visible in [false, true] {
+                var events: [String] = []
+                HotkeyManager.dispatchMousePanel(shortcut, visible: visible) { event in
+                    switch event {
+                    case .open: events.append("open")
+                    case .activate: events.append("focus")
+                    case .next: events.append("next")
+                    default: Issue.record("Unexpected panel action")
+                    }
+                }
+                let expected = mode == .focus ? (visible ? ["focus"] : ["open", "focus"]) : (visible ? ["next"] : ["open"])
+                #expect(events == expected)
+            }
+        }
+    }
+
     @Test func vendorMotionTimeoutAndReconnect() throws {
         let router = InputRouter(deliver: { _ in })
         let config = MouseConfiguration(enabled:true,global:InputProfile(rules:[

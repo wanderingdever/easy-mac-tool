@@ -145,7 +145,7 @@ struct ShortcutConfig: Codable, Identifiable, Hashable {
     var isSecondaryPreset: Bool
 
     /// What to do when the hold-modifier is released while the switcher is open.
-    enum ReleaseBehavior: String, Codable, CaseIterable, Identifiable {
+    nonisolated enum ReleaseBehavior: String, Codable, CaseIterable, Identifiable, Sendable {
         case focus   // 释放后聚焦
         case hold    // 按住（需按 Enter 确认）
         var id: String { rawValue }

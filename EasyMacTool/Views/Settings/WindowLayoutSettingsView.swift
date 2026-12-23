@@ -166,11 +166,10 @@ private struct KeyTriggerRecorderView: View {
     @Binding var trigger: RadialKeyTrigger
     @Binding var isGlobalRecording: Bool
 
-    @State private var isRecording = false
-    @State private var monitor: Any?
+    @State private var recordingID: UUID?
+    private var isRecording: Bool { recordingID != nil }
     @State private var currentMods: UInt64 = 0
     @State private var rejection: String?
-    @State private var recordingTimeout: Timer?
 
     var body: some View {
         HStack(spacing: 6) {
@@ -226,65 +225,52 @@ private struct KeyTriggerRecorderView: View {
     }
 
     private func startRecording() {
-        guard monitor == nil else { return }
-        if isGlobalRecording { return }
-        isRecording = true
-        isGlobalRecording = true
+        guard !isRecording, !isGlobalRecording,
+              let id = HotkeyManager.shared.beginRecording(receive: record, cancel: stopRecording) else { return }
         currentMods = 0
-        HotkeyManager.shared.beginRecording()
-        rejection = nil
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
-            let held = UInt64(event.modifierFlags.rawValue) & ModifierBits.deviceMask
-            if event.type == .keyDown {
-                defer { stopRecording() }
-                guard event.keyCode != 53 else { return nil }
-                let settings = AppSettings.shared
-                let flags = CGEventFlags(rawValue: held)
-                if let reason = AppSettings.globalShortcutConflictDescription(
-                    keyCode: event.keyCode, modifiers: flags, switcherShortcuts: settings.shortcuts,
-                    clipboardShortcut: settings.clipboardShortcut, layoutShortcuts: settings.windowLayoutShortcuts,
-                    excludingWindowShortcutID: nil, capture: settings.captureSettings) {
-                    rejection = reason
-                    return nil
-                }
-                let key = MouseRule(modifiers: held, trigger: .key, source: event.keyCode)
-                let config = MouseCenter.shared.config
-                if ([config.global] + config.exceptions).contains(where: { profile in
-                    profile.resolvedRules.contains { $0.overlaps(key) }
-                }) {
-                    rejection = "已被键盘映射使用"
-                    return nil
-                }
-                trigger = RadialKeyTrigger(modifiersRaw: held, keyCode: event.keyCode)
-                return nil
+        rejection = HotkeyManager.shared.isTapHealthy ? nil : "仅能录入当前窗口收到的按键，系统快捷键可能仍会执行。"
+        recordingID = id
+        isGlobalRecording = true
+    }
+
+    private func record(_ event: RecorderKey) {
+        let held = event.flags & ModifierBits.deviceMask
+        if !event.isModifier {
+            defer { stopRecording() }
+            let settings = AppSettings.shared
+            let flags = CGEventFlags(rawValue: held)
+            if let reason = AppSettings.globalShortcutConflictDescription(
+                keyCode: event.keyCode, modifiers: flags, switcherShortcuts: settings.shortcuts,
+                clipboardShortcut: settings.clipboardShortcut, layoutShortcuts: settings.windowLayoutShortcuts,
+                excludingWindowShortcutID: nil, capture: settings.captureSettings) {
+                rejection = reason
+                return
             }
-            if held != 0 {
-                // Keep the largest chord when keys are released one by one.
-                if held.nonzeroBitCount >= currentMods.nonzeroBitCount { currentMods = held }
-            } else if currentMods != 0 {
-                trigger = RadialKeyTrigger(modifiersRaw: currentMods)
-                stopRecording()
+            let key = MouseRule(modifiers: held, trigger: .key, source: event.keyCode)
+            let config = MouseCenter.shared.config
+            if ([config.global] + config.exceptions).contains(where: { profile in
+                profile.resolvedRules.contains { $0.overlaps(key) }
+            }) {
+                rejection = "已被键盘映射使用"
+                return
             }
-            return event
+            trigger = RadialKeyTrigger(modifiersRaw: held, keyCode: event.keyCode)
+            return
         }
-        let timeout = Timer(timeInterval: 10, repeats: false) { _ in
-            Task { @MainActor in stopRecording() }
+        if held != 0 {
+            // Keep the largest chord when keys are released one by one.
+            if held.nonzeroBitCount >= currentMods.nonzeroBitCount { currentMods = held }
+        } else if currentMods != 0 {
+            trigger = RadialKeyTrigger(modifiersRaw: currentMods)
+            stopRecording()
         }
-        RunLoop.main.add(timeout, forMode: .common)
-        recordingTimeout = timeout
     }
 
     private func stopRecording() {
-        recordingTimeout?.invalidate()
-        recordingTimeout = nil
-        if let monitor = monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-        guard isRecording else { return }
-        isRecording = false
+        guard let recordingID else { return }
+        HotkeyManager.shared.endRecording(recordingID)
+        self.recordingID = nil
         isGlobalRecording = false
-        HotkeyManager.shared.endRecording()
     }
 }
 

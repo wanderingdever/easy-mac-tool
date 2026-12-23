@@ -217,14 +217,14 @@ final class MouseCenter: ObservableObject {
     func perform(_ rule: MouseRule, at point: CGPoint) {
         guard config.enabled else { return }
         if rule.trigger != .key {
-            lastMouseAction = "\(rule.button) 号键 · \(rule.trigger.rawValue) → \(rule.switchesApplications ? "系统 ⌘Tab" : rule.action.title)"
+            lastMouseAction = "\(rule.button) 号键 · \(rule.trigger.rawValue) → \(rule.action == .switcher ? rule.panelTitle : (rule.switchesApplications ? "系统 ⌘Tab" : rule.action.title))"
         }
         if rule.focus { Self.raise(at: point) }
         if rule.switchesApplications || rule.action == .missionControl {
             HotkeyManager.shared.dismissForSystemAction()
         }
         switch rule.action {
-        case .switcher: HotkeyManager.shared.mouseSwitch()
+        case .switcher: HotkeyManager.shared.mouseSwitch(rule.panelBehavior)
         case .clipboard: HotkeyManager.shared.onEvent?(.clipboard)
         case .none,.pan,.twoFingerScroll: break
         default: ActionDispatcher.perform(rule.action, key: rule.key, flags: rule.flags, app: rule.app)
