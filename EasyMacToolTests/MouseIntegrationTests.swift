@@ -95,6 +95,23 @@ struct MouseIntegrationTests {
         router.detach()
     }
 
+    @Test @MainActor func outsideClicksMustBelongToCurrentPanel() {
+        let frame = CGRect(x: 20, y: 20, width: 300, height: 200)
+        #expect(!OverlayPanelController.shouldDismiss(click: 1, presentedAt: 2, location: .zero, frame: frame))
+        #expect(!OverlayPanelController.shouldDismiss(click: 3, presentedAt: nil, location: .zero, frame: frame))
+        #expect(!OverlayPanelController.shouldDismiss(click: 3, presentedAt: 2, location: CGPoint(x: 30, y: 30), frame: frame))
+        #expect(OverlayPanelController.shouldDismiss(click: 3, presentedAt: 2, location: .zero, frame: frame))
+    }
+
+    @Test @MainActor func transientEmptyRefreshDoesNotDismissPanel() async {
+        for batch in [[[1]], [[], [2]], [[], []]] {
+            var samples = batch
+            let result = await WindowStateStore.confirmedRefresh(delay: .zero) { samples.removeFirst() }
+            #expect(result == batch.last)
+            #expect(samples.isEmpty)
+        }
+    }
+
     @Test @MainActor func thumbPanelReleaseSurvivesStorageAndDispatch() throws {
         for mode in [ShortcutConfig.ReleaseBehavior?.none, .hold, .focus] {
             let rule = MouseRule(button: 5, action: .switcher, panelRelease: mode)
@@ -118,7 +135,7 @@ struct MouseIntegrationTests {
                 var events: [String] = []
                 HotkeyManager.dispatchMousePanel(shortcut, visible: visible) { event in
                     switch event {
-                    case .open: events.append("open")
+                    case .openMousePanel: events.append("open")
                     case .activate: events.append("focus")
                     case .next: events.append("next")
                     default: Issue.record("Unexpected panel action")

@@ -26,6 +26,10 @@ final class MouseCenter: ObservableObject {
         }
     }
     @Published var message = ""
+    @Published private(set) var lastPanelState = "尚未触发"
+    func reportPanel(_ state: String) {
+        lastPanelState = Date.now.formatted(date: .omitted, time: .standard) + " · " + state
+    }
     @Published private(set) var lastMouseAction = "尚未触发"
     @Published var stats = InputHealthMonitor.Stats()
     @Published var status = "未启用"

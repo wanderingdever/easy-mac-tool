@@ -55,7 +55,15 @@ final class OverlayPanelController: ObservableObject {
     var onSelectChanged: ((WindowItem?) -> Void)?
     /// 点击面板外部时由 AppCoordinator 执行完整关闭流程（停 capture、清
     /// activeShortcut）。不能只调 dismiss——会漏掉 AppCoordinator 的清理。
-    var onDismiss: (() -> Void)?
+    var onDismiss: ((String) -> Void)?
+    private var presentedAt: TimeInterval?
+    private var retriedPresentation = false
+
+    static func shouldDismiss(click: TimeInterval, presentedAt: TimeInterval?,
+                              location: CGPoint, frame: CGRect) -> Bool {
+        guard let presentedAt, click >= presentedAt else { return false }
+        return !frame.contains(location)
+    }
 
     var selectedItem: WindowItem? {
         guard items.indices.contains(selectedIndex) else { return nil }
@@ -117,6 +125,8 @@ final class OverlayPanelController: ObservableObject {
         }
 
         positionPanel()
+        retriedPresentation = false
+        presentedAt = ProcessInfo.processInfo.systemUptime
         panel.orderFrontRegardless()
         // 同步 event tap 路由镜像：面板已可见，tap 线程需将该会话路由到主线程。
         HotkeyManager.shared.syncSwitcherVisibility()
@@ -133,6 +143,7 @@ final class OverlayPanelController: ObservableObject {
     }
 
     func dismiss() {
+        presentedAt = nil
         if let monitor = globalMonitor {
             NSEvent.removeMonitor(monitor)
             globalMonitor = nil
@@ -176,20 +187,14 @@ final class OverlayPanelController: ObservableObject {
         // 覆盖旧 monitor 引用导致 NSEvent monitor 永久泄漏。
         if globalMonitor != nil { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
-            [weak self] _ in
-            guard let self else { return }
-            // globalMonitor 回调虽在主线程触发，但闭包是 @Sendable 非隔离，
-            // 直接访问 panel.frame / NSEvent.mouseLocation / onDismiss
-            // （均 @MainActor 隔离）在 Swift 6 严格并发下编译失败。
-            // 用 Task { @MainActor } 派回主 actor。读取 mouseLocation 和
-            // panelFrame 也移入 Task 内，确保全部在主 actor 执行。
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let mouseLocation = NSEvent.mouseLocation
-                let panelFrame = self.panel.frame
-                // 检查鼠标位置是否在 panel frame 内：若在 panel 内则不 dismiss
-                if panelFrame.contains(mouseLocation) { return }
-                self.onDismiss?()
+            [weak self] event in
+            // AppKit delivers global monitor callbacks on the main thread. Check
+            // the original click, not the pointer position in a later session.
+            MainActor.assumeIsolated {
+                guard let self, self.panel.isVisible,
+                      Self.shouldDismiss(click: event.timestamp, presentedAt: self.presentedAt,
+                                         location: event.locationInWindow, frame: self.panel.frame) else { return }
+                self.onDismiss?("点击面板外部")
             }
         }
     }
@@ -203,10 +208,29 @@ final class OverlayPanelController: ObservableObject {
     private func startAXWatchTimer() {
         axWatchTimer?.invalidate()
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !AccessibilityChecker.isTrusted {
-                    self.onDismiss?()
+            MainActor.assumeIsolated {
+                guard let self, let started = self.presentedAt else { return }
+                guard AccessibilityChecker.isTrusted else {
+                    self.onDismiss?("辅助功能权限失效")
+                    return
+                }
+                guard !self.panel.isVisible else { return }
+                // Explicit dismissals invalidate this timer. Recover once if
+                // AppKit ordered the panel out while the session was starting.
+                guard HotkeyManager.shared.mousePanelHeld, !self.retriedPresentation,
+                      ProcessInfo.processInfo.systemUptime - started < 2,
+                      !NSApp.isHidden, !self.items.isEmpty else {
+                    self.onDismiss?("面板已被系统隐藏")
+                    return
+                }
+                self.retriedPresentation = true
+                self.panel.orderFrontRegardless()
+                self.panel.makeKey()
+                HotkeyManager.shared.syncSwitcherVisibility()
+                if self.panel.isVisible {
+                    MouseCenter.shared.reportPanel("面板被隐藏后已恢复")
+                } else {
+                    self.onDismiss?("系统未能显示面板")
                 }
             }
         }
@@ -246,7 +270,7 @@ final class OverlayPanelController: ObservableObject {
         items.remove(at: idx)
         if items.isEmpty {
             // 所有窗口都关闭/最小化：关闭切换器
-            onDismiss?()
+            onDismiss?("最后一个窗口已移除")
             return
         }
         if let adjusted = SelectionResolver.indexAfterRemoval(

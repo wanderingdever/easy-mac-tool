@@ -59,6 +59,20 @@ final class WindowStateStore: ObservableObject {
         eventSource.stop()
     }
 
+    // Space changes and capture-service interruptions can return a transient
+    // empty snapshot. Keep the displayed selection until a second sample.
+    static func confirmedRefresh<Item>(
+        delay: Duration = .milliseconds(300),
+        read: () async -> [Item]
+    ) async -> [Item]? {
+        let first = await read()
+        guard !Task.isCancelled else { return nil }
+        if !first.isEmpty { return first }
+        do { try await Task.sleep(for: delay) } catch { return nil }
+        guard !Task.isCancelled else { return nil }
+        return await read()
+    }
+
     private func scheduleRefresh() {
         guard let filter = activeFilter else { return }
         refreshTask?.cancel()
@@ -70,12 +84,14 @@ final class WindowStateStore: ObservableObject {
                   let self,
                   self.activeFilter?.id == filter.id else { return }
 
-            let items = await self.enumerator.snapshot(
-                filter: filter,
-                preferredScreenFrame: self.activeScreenFrame,
-                refreshFrontmost: false
-            )
-            guard !Task.isCancelled,
+            let items = await Self.confirmedRefresh {
+                await self.enumerator.snapshot(
+                    filter: filter,
+                    preferredScreenFrame: self.activeScreenFrame,
+                    refreshFrontmost: false
+                )
+            }
+            guard let items, !Task.isCancelled,
                   self.generation == currentGeneration,
                   self.activeFilter?.id == filter.id else { return }
 

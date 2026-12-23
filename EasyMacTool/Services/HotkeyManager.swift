@@ -6,6 +6,7 @@ import os
 /// High-level hotkey events the rest of the app reacts to.
 enum HotkeyEvent {
     case open(ShortcutConfig)  // first press of a configured shortcut key combo
+    case openMousePanel(ShortcutConfig)
     case next                  // subsequent forward cycle
     case prev                  // subsequent backward cycle
     case activate              // commit selection (Enter / modifier release)
@@ -244,7 +245,9 @@ final class HotkeyManager {
             MouseCenter.shared.message = "请先启用窗口切换并设置快捷键，或选择系统 ⌘Tab。"
             return
         }
-        if isSwitcherOpen { resetActiveShortcut() }
+        if isSwitcherOpen {
+            setActiveShortcut(shortcut, mouseHold: behavior == .hold)
+        }
         guard let onEvent else { return }
         Self.dispatchMousePanel(shortcut, visible: isSwitcherOpen, send: onEvent)
     }
@@ -252,7 +255,7 @@ final class HotkeyManager {
     static func dispatchMousePanel(_ shortcut: ShortcutConfig, visible: Bool, send: (HotkeyEvent) -> Void) {
         // Click rules fire on mouse-up. There will be no keyboard modifier release.
         // The coordinator queues activation while the window list is loading.
-        if !visible { send(.open(shortcut)) }
+        if !visible { send(.openMousePanel(shortcut)) }
         if shortcut.releaseBehavior == .focus { send(.activate) }
         else if visible { send(.next) }
     }
@@ -325,7 +328,10 @@ final class HotkeyManager {
     }
 
     /// 设置当前打开切换器的快捷键。由 AppCoordinator.openSwitcher 调用。
-    func setActiveShortcut(_ shortcut: ShortcutConfig?) {
+    private(set) var mousePanelHeld = false
+
+    func setActiveShortcut(_ shortcut: ShortcutConfig?, mouseHold: Bool = false) {
+        mousePanelHeld = mouseHold && shortcut?.releaseBehavior == .hold
         activeShortcut = shortcut
         updateSessionMirror()
     }
@@ -350,8 +356,7 @@ final class HotkeyManager {
         guard !isRecording, NSApp.isActive, let window = NSApp.keyWindow else { return nil }
         let id = UUID()
         recordingID = id
-        activeShortcut = nil
-        updateSessionMirror()
+        resetActiveShortcut()
         receiveKey = { [weak window] key in
             guard let window, window.isKeyWindow, NSApp.isActive else { cancel(); return }
             if !key.isModifier && key.keyCode == VK.escape { cancel() } else { receive(key) }
@@ -743,6 +748,8 @@ final class HotkeyManager {
     }
 
     private func handleFlagsChanged(flags: CGEventFlags) {
+        // A mouse-opened panel borrows a keyboard filter, never its release trigger.
+        guard !mousePanelHeld else { return }
         // 修饰键释放检测。activeShortcut 只在按住修饰键打开时被设置，所以
         // “需要的修饰键不再被按住”即等于“释放”——无需跨事件跟踪 oldFlags。
         if let shortcut = activeShortcut {
@@ -804,6 +811,14 @@ final class HotkeyManager {
             }) {
                 if isAutorepeat { return }
                 onEvent?(.capture(action))
+                return
+            }
+        }
+
+        if mousePanelHeld {
+            if keyCode == VK.escape { onEvent?(.cancel); return }
+            if let navigation = matchShortcut(keyCode: keyCode, modifiers: modifiers) {
+                onEvent?(navigation.isBackward ? .prev : .next)
                 return
             }
         }

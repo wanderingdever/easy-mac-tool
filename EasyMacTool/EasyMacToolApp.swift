@@ -316,8 +316,8 @@ final class AppCoordinator {
                                                previewSize: self?.panelController.previewSize ?? .small)
         }
         // 点击面板外部时关闭切换器，避免常驻遮挡。
-        panelController.onDismiss = { [weak self] in
-            self?.closeSwitcher()
+        panelController.onDismiss = { [weak self] reason in
+            self?.closeSwitcher(reason)
         }
         // Start clipboard history tracking.
         clipboardManager.historyLimit = settings.clipboardHistoryLimit
@@ -434,6 +434,8 @@ final class AppCoordinator {
 
     private func handle(_ event: HotkeyEvent) {
         switch event {
+        case .openMousePanel(let shortcut):
+            openSwitcher(with: shortcut, mouseHold: shortcut.releaseBehavior == .hold)
         case .open(let shortcut):
             openSwitcher(with: shortcut)
         case .next:
@@ -448,7 +450,7 @@ final class AppCoordinator {
             if clipboardPanelController.isPresented {
                 clipboardPanelController.dismiss()
             } else if panelController.isPresented || openTask != nil {
-                closeSwitcher()
+                closeSwitcher("取消操作")
             }
         case .close:
             if let item = panelController.selectedItem {
@@ -504,7 +506,7 @@ final class AppCoordinator {
         }
     }
 
-    private func openSwitcher(with shortcut: ShortcutConfig) {
+    private func openSwitcher(with shortcut: ShortcutConfig, mouseHold: Bool = false) {
         // 新打开请求：使旧会话失效（含权限缺失提前返回的路径——旧会话的 openTask
         // 不应在权限已失效时继续 present），并清除上一次的轻点标记。
         openSession += 1
@@ -549,7 +551,7 @@ final class AppCoordinator {
         // 但此时旧切换器可能仍打开（isSwitcherOpen=true）。先关闭旧切换器，
         // 避免重复 present、captureManager 状态混乱。
         if panelController.isPresented {
-            closeSwitcher()
+            closeSwitcher("重新打开")
         }
         // 对称处理：剪贴板面板仍打开时先关闭，避免双面板并存。
         if clipboardPanelController.isPresented {
@@ -558,12 +560,13 @@ final class AppCoordinator {
         // Cancel any previous openTask to prevent a dismissed panel from
         // re-presenting after the (slow) snapshot completes.
         openTask?.cancel()
-        HotkeyManager.shared.setActiveShortcut(shortcut)
+        HotkeyManager.shared.setActiveShortcut(shortcut, mouseHold: mouseHold)
+        let session = openSession
         openTask = Task {
             // 捕获当前会话：释放修饰键（.hold 清空 activeShortcut / .focus 轻点）
             // 不再使打开失效，只有显式关闭（closeSwitcher）或更新的打开请求
             // （openSwitcher 递增 openSession）才使本会话失效。
-            let session = openSession
+            guard !Task.isCancelled, session == openSession else { return }
             let screenFrame = panelController.preferredScreenFrame(for: settings.displayTarget)
             let items = await windowStateStore.load(
                 filter: shortcut,
@@ -575,6 +578,8 @@ final class AppCoordinator {
                 return
             }
             guard !items.isEmpty else {
+                if mouseHold { MouseCenter.shared.reportPanel("没有可显示的窗口") }
+                openTask = nil
                 HotkeyManager.shared.setActiveShortcut(nil)
                 return
             }
@@ -597,6 +602,7 @@ final class AppCoordinator {
                 panelController.dismiss()
                 return
             }
+            if mouseHold { MouseCenter.shared.reportPanel("保持打开中") }
             // 轻点（tap-to-switch）：.focus 模式下用户释放修饰键时本会话仍处于
             // snapshot 阶段（commitSelection 已记录 pendingActivationSession）。
             // 面板已备好，立即激活下一个窗口并关闭——类 Windows Alt+Tab 轻点。
@@ -610,7 +616,7 @@ final class AppCoordinator {
                 }
                 let target = items[targetIndex]
                 activator.activate(target)
-                closeSwitcher()
+                closeSwitcher("加载时确认")
                 return
             }
             captureManager.startCapture(for: items, previewSize: shortcut.previewSize)
@@ -635,7 +641,7 @@ final class AppCoordinator {
                     self?.applyLiveState()
                 },
                 onEmpty: { [weak self] in
-                    self?.closeSwitcher()
+                    self?.closeSwitcher("窗口列表持续为空")
                 }
             )
         }
@@ -648,7 +654,7 @@ final class AppCoordinator {
                                                 pid: item.pid,
                                                 from: AppUsageTracker.shared.focusedWindowID)
             activator.activate(item)
-            closeSwitcher()
+            closeSwitcher("确认选中窗口")
         } else if openTask != nil, !panelController.isPresented {
             // 轻点（tap-to-switch）：.focus 模式释放修饰键时 openTask 仍在异步
             // snapshot 中（面板尚未 present，selectedItem 为 nil）。
@@ -664,7 +670,8 @@ final class AppCoordinator {
         }
     }
 
-    private func closeSwitcher() {
+    private func closeSwitcher(_ reason: String) {
+        if HotkeyManager.shared.mousePanelHeld { MouseCenter.shared.reportPanel(reason) }
         // Cancel the in-flight openTask: if snapshot is still running,
         // prevent it from presenting after the user dismissed the panel.
         openTask?.cancel()
@@ -700,7 +707,7 @@ final class AppCoordinator {
                                             pid: item.pid,
                                             from: AppUsageTracker.shared.focusedWindowID)
         activator.activate(item)
-        closeSwitcher()
+        closeSwitcher("点击窗口")
     }
 
     // MARK: - Clipboard
@@ -716,7 +723,7 @@ final class AppCoordinator {
             // Esc 一次只关其一，且 isSwitcherOpen 仍为 true 导致 Tab/方向键
             // 继续被切换器吞掉，用户感觉键盘行为错乱。
             if panelController.isPresented {
-                closeSwitcher()
+                closeSwitcher("打开剪切板")
             }
             // Keep the manager's limit in sync with settings.
             clipboardManager.historyLimit = settings.clipboardHistoryLimit

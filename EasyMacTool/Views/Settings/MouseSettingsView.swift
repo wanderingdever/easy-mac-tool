@@ -393,6 +393,7 @@ struct MouseSettingsView: View {
             InputSettingsSection(title: "运行诊断", icon: "waveform.path.ecg") {
                 LabeledContent("输入监听", value: center.status)
                 LabeledContent("最近匹配的鼠标动作", value: center.lastMouseAction)
+                LabeledContent("窗口面板 · 保持打开", value: center.lastPanelState)
                 LabeledContent("中键按下 · 罗技硬件 / macOS", value: "\(center.stats.wheelHID) / \(center.stats.wheelQuartz)")
                 Text("按下滚轮本身查看计数。滚动和切换滚轮模式不会计入。")
                     .font(.caption).foregroundStyle(DesignTokens.Aurora.muted)
